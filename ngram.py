@@ -92,7 +92,7 @@ class NGram:
 
     @torch.no_grad()
     def query(self, tokens, positions, leave_one_out):
-        """log p(tokens[i] | the tokens before it) for each position i, and features of each context.
+        """log p(tokens[i] | the tokens before it) for each position i.
 
         leave_one_out marks positions that build() counted: their own occurrence is taken out of the counts, so a
         training position is scored as if it had not been seen."""
@@ -101,20 +101,49 @@ class NGram:
         out = leave_one_out.long()
         p = (self.unigram[targets] - out + 1).double() / (self.total - out + self.vocab)
         top = max_orders(tokens, positions, self.order, self.eot)
-        features = []
         for n in range(2, self.order + 1):
-            use = top >= n
             context = pack(tokens, positions, n - 1)
             pair = lookup(self.keys[n], self.counts[n], (context << BITS) | targets)
             total = lookup(self.contexts[n], self.context_totals[n], context)
             types = lookup(self.contexts[n], self.context_types[n], context)
-            taken = out * use
+            taken = out * (top >= n)
             types = (types - taken * (pair == 1)).double()
             pair, total = (pair - taken).double(), (total - taken).double()
-            known = use & (total > 0)
+            known = (top >= n) & (total > 0)
             d = self.discount[n]
-            mixed = ((pair - d).clamp(min=0) + d * types * p) / total.clamp(min=1)
-            p = torch.where(known, mixed, p)
-            features += [torch.log1p(total * known), torch.log1p(types * known)]
-        stacked = torch.stack(features, 1) if features else torch.zeros(len(positions), 0, dtype=torch.double)
-        return p.log().float(), (0.1 * stacked).float()
+            p = torch.where(known, ((pair - d).clamp(min=0) + d * types * p) / total.clamp(min=1), p)
+        return p.log().float()
+
+    @torch.no_grad()
+    def distribution(self, tokens, positions, leave_one_out):
+        """p(y | the tokens before position i) for every y in the vocabulary, as a [len(positions), vocab] tensor.
+        leave_one_out works as in query(): the occurrence of tokens[i] at position i is taken out of the counts."""
+        tokens, positions = tokens.long(), positions.long()
+        targets = tokens[positions]
+        out = leave_one_out.long()
+        rows = torch.arange(len(positions))
+        p = (self.unigram.float() + 1).repeat(len(positions), 1)
+        p[rows, targets] -= out.float()
+        p /= (self.total - out + self.vocab).float()[:, None]
+        top = max_orders(tokens, positions, self.order, self.eot)
+        for n in range(2, self.order + 1):
+            keys = self.keys[n]
+            context = pack(tokens, positions, n - 1)
+            pair = lookup(keys, self.counts[n], (context << BITS) | targets)
+            total = lookup(self.contexts[n], self.context_totals[n], context)
+            types = lookup(self.contexts[n], self.context_types[n], context)
+            taken = out * (top >= n)
+            types, total = types - taken * (pair == 1), total - taken
+            known = (top >= n) & (total > 0)
+            d = self.discount[n]
+            p *= torch.where(known, d * types.float() / total.clamp(min=1).float(), 1.0)[:, None]
+            # The counted continuations of a context are one contiguous run of the sorted keys.
+            low = torch.searchsorted(keys, context << BITS)
+            lengths = torch.where(known, torch.searchsorted(keys, (context + 1) << BITS) - low, 0)
+            owner = torch.repeat_interleave(rows, lengths)
+            entry = low[owner] + torch.arange(len(owner)) - (lengths.cumsum(0) - lengths)[owner]
+            successors = keys[entry] & ((1 << BITS) - 1)
+            counts = self.counts[n][entry].long() - taken[owner] * (successors == targets[owner])
+            p.index_put_((owner, successors), (counts.float() - d).clamp(min=0) / total[owner].float(),
+                         accumulate=True)
+        return p

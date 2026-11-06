@@ -1,9 +1,10 @@
 """Train a language model on TinyStories for a fixed CPU-time budget and report bits per byte on the validation
 stories.
 
---kind dense  a plain Transformer.
---kind mix    a count-based n-gram model plus a Transformer. A learned gate mixes their next-token probabilities,
-              so the network is trained mostly where the counts are wrong. The counting time is part of the budget.
+--kind dense     a plain Transformer.
+--kind residual  a count-based n-gram model plus a Transformer that learns its residual: the network's logits are
+                 added to the n-gram log-probabilities over the whole vocabulary, so where the counts already predict
+                 well the network has little to learn. The counting time is part of the budget.
 """
 import argparse
 import itertools
@@ -31,16 +32,18 @@ def load_stories(path, tokenizer, limit=None):
     return sequences, [len(text.encode("utf-8")) + 1 for text in texts]
 
 
-def ngram_scores(ngram, sequences):
-    """The n-gram model's log-probability and context features at every position of the concatenated stories."""
+def ngram_bits_per_byte(ngram, sequences, sizes):
+    """Bits per byte of the n-gram model alone over whole stories."""
     tokens = torch.cat(sequences)
     starts = torch.tensor([0] + [len(s) for s in sequences]).cumsum(0)
     positions = torch.cat([torch.arange(a + 1, b) for a, b in zip(starts[:-1].tolist(), starts[1:].tolist())])
-    logp = torch.zeros(len(tokens))
-    features = torch.zeros(len(tokens), 2 * (ngram.order - 1))
-    for chunk in positions.split(1 << 20):
-        logp[chunk], features[chunk] = ngram.query(tokens, chunk, torch.zeros(len(chunk), dtype=torch.bool))
-    return logp, features, positions
+    no = torch.zeros(1 << 20, dtype=torch.bool)
+    bits = -sum(ngram.query(tokens, chunk, no[:len(chunk)]).double().sum().item() for chunk in positions.split(1 << 20))
+    return bits / math.log(2) / sum(sizes)
+
+
+def prior(ngram, tokens, positions, leave_one_out):
+    return ngram.distribution(tokens, positions, leave_one_out).clamp_min(1e-30).log()
 
 
 @torch.no_grad()
@@ -49,8 +52,8 @@ def evaluate(model, sequences, sizes, length, ngram=None, batch=16):
     with up to `length` tokens of context from its own story."""
     was_training = model.training
     model.eval()
+    tokens = torch.cat(sequences)
     starts = torch.tensor([0] + [len(s) for s in sequences]).cumsum(0)
-    scores = ngram_scores(ngram, sequences) if ngram is not None else None
     windows = []
     for k, sequence in enumerate(sequences):
         begin, scored = 0, 1
@@ -67,7 +70,7 @@ def evaluate(model, sequences, sizes, length, ngram=None, batch=16):
         width = max(end - begin for _, begin, end, _ in group)
         inputs = torch.zeros(len(group), width, dtype=torch.long)
         targets = torch.zeros(len(group), width, dtype=torch.long)
-        index = torch.zeros(len(group), width, dtype=torch.long)
+        index = torch.ones(len(group), width, dtype=torch.long)  # padding points at a real target, then is masked
         mask = torch.zeros(len(group), width, dtype=torch.bool)
         for row, (k, begin, end, scored) in enumerate(group):
             span = torch.arange(begin + 1, end + 1)
@@ -75,10 +78,12 @@ def evaluate(model, sequences, sizes, length, ngram=None, batch=16):
             targets[row, :end - begin] = sequences[k][begin + 1:end + 1]
             index[row, :end - begin] = starts[k] + span
             mask[row, :end - begin] = span >= scored
-        logits, gate = model(inputs, None if scores is None else scores[1][index])
+        extra = None
+        if ngram is not None:
+            flat = index.flatten()
+            extra = prior(ngram, tokens, flat, torch.zeros(len(flat), dtype=torch.bool)).view(*index.shape, -1)
+        logits = model(inputs, extra)
         logp = -F.cross_entropy(logits.flatten(0, 1), targets.flatten(), reduction="none").view_as(targets)
-        if scores is not None:
-            logp = torch.logaddexp(F.logsigmoid(gate) + scores[0][index], F.logsigmoid(-gate) + logp)
         bits -= logp[mask].sum().item() / math.log(2)
     model.train(was_training)
     return bits / sum(sizes)
@@ -100,7 +105,7 @@ def learning_rate(peak, fraction, warmup=0.01):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--kind", choices=["dense", "mix"], required=True)
+    parser.add_argument("--kind", choices=["dense", "residual"], required=True)
     parser.add_argument("--data", default="data")
     parser.add_argument("--out", required=True)
     parser.add_argument("--hours", type=float, default=24.0)
@@ -133,19 +138,18 @@ def main():
         with open(os.path.join(args.out, "log.jsonl"), "a") as file:
             file.write(json.dumps(fields) + "\n")
 
-    clock, ngram, features, lookback, count_end = 0.0, None, 0, 0, 0
-    if args.kind == "mix":
+    clock, ngram, lookback, count_end = 0.0, None, 0, 0
+    if args.kind == "residual":
         began = time.perf_counter()
         ngram = NGram(args.order, vocab, eot)
         count_end = min(len(train), args.count_tokens)
         ngram.build(lambda a, b: torch.from_numpy(train[a:b].astype(np.int64)), count_end)
         clock = time.perf_counter() - began
-        features, lookback = 2 * (args.order - 1), args.order - 1
-        logp, _, positions = ngram_scores(ngram, probe[0])
+        lookback = args.order - 1
         log(event="counted", seconds=round(clock, 1), sizes=ngram.sizes(), discount=ngram.discount,
-            probe_ngram_bpb=-logp[positions].sum().item() / math.log(2) / sum(probe[1]))
+            probe_ngram_bpb=ngram_bits_per_byte(ngram, *probe))
 
-    model = Transformer(vocab, args.width, args.depth, args.heads, args.length, features)
+    model = Transformer(vocab, args.width, args.depth, args.heads, args.length, prior=ngram is not None)
     decay = [p for p in model.parameters() if p.dim() == 2]
     rest = [p for p in model.parameters() if p.dim() != 2]
     optimizer = torch.optim.AdamW([{"params": decay, "weight_decay": 0.1}, {"params": rest, "weight_decay": 0.0}],
@@ -164,27 +168,22 @@ def main():
 
     budget = args.hours * 3600
     next_eval = (math.floor(clock / (args.eval_hours * 3600)) + 1) * args.eval_hours * 3600
-    last_checkpoint, recent, recent_ngram, recent_gate, recent_time = time.time(), [], [], [], 0.0
+    last_checkpoint, recent, recent_ngram, recent_time = time.time(), [], [], 0.0
     while clock < budget:
         began = time.perf_counter()
         for group in optimizer.param_groups:
             group["lr"] = learning_rate(args.lr, clock / budget)
         rows, offsets = sample(train, args.batch, args.length, lookback, generator)
         inputs, targets = rows[:, lookback:lookback + args.length], rows[:, lookback + 1:]
-        context = None
+        extra = None
         if ngram is not None:
             span = torch.arange(args.length)
             positions = (torch.arange(args.batch)[:, None] * rows.shape[1] + lookback + 1 + span).flatten()
             counted = ((offsets[:, None] + 1 + span) < count_end).flatten()
-            logp_ngram, context = ngram.query(rows.flatten(), positions, counted)
-            logp_ngram, context = logp_ngram.view_as(targets), context.view(*targets.shape, -1)
-        logits, gate = model(inputs, context)
-        logp = -F.cross_entropy(logits.flatten(0, 1), targets.flatten(), reduction="none").view_as(targets)
-        if ngram is not None:
-            logp = torch.logaddexp(F.logsigmoid(gate) + logp_ngram, F.logsigmoid(-gate) + logp)
-            recent_ngram.append(-logp_ngram.mean().item() / math.log(2))
-            recent_gate.append(torch.sigmoid(gate).mean().item())
-        loss = -logp.mean()
+            extra = prior(ngram, rows.flatten(), positions, counted).view(*targets.shape, -1)
+            recent_ngram.append(-extra.gather(-1, targets[..., None]).mean().item() / math.log(2))
+        logits = model(inputs, extra)
+        loss = F.cross_entropy(logits.flatten(0, 1), targets.flatten())
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
@@ -199,9 +198,9 @@ def main():
                           tokens_per_second=round(len(recent) * targets.numel() / recent_time))
             if recent_ngram:
                 fields.update(ngram_bits_per_token=round(sum(recent_ngram) / len(recent_ngram), 4),
-                              gate=round(sum(recent_gate) / len(recent_gate), 3))
+                              prior_weight=round(model.prior_weight.item(), 3))
             log(**fields)
-            recent, recent_ngram, recent_gate, recent_time = [], [], [], 0.0
+            recent, recent_ngram, recent_time = [], [], 0.0
         if clock >= next_eval or clock >= budget:
             log(event="probe", clock_hours=round(clock / 3600, 3), tokens=seen,
                 bpb=evaluate(model, *probe, args.length, ngram))
@@ -216,8 +215,7 @@ def main():
     result = dict(kind=args.kind, bits_per_byte=bpb, hours=clock / 3600, steps=step, tokens=seen,
                   parameters=sum(p.numel() for p in model.parameters()), args=vars(args))
     if ngram is not None:
-        logp, _, positions = ngram_scores(ngram, valid)
-        result["ngram_bits_per_byte"] = -logp[positions].sum().item() / math.log(2) / sum(sizes)
+        result["ngram_bits_per_byte"] = ngram_bits_per_byte(ngram, valid, sizes)
     log(event="result", **result)
     torch.save(model.state_dict(), os.path.join(args.out, "model.pt"))
     with open(os.path.join(args.out, "result.json"), "w") as file:

@@ -1,5 +1,5 @@
-"""A small causal Transformer: rotary positions, tied input and output embeddings, and an optional gate that
-mixes its next-token probabilities with another model's."""
+"""A small causal Transformer: rotary positions, tied input and output embeddings, and optionally another model's
+log-probabilities added to its logits, so that it learns the residual of that model."""
 import math
 
 import torch
@@ -36,12 +36,12 @@ class Block(nn.Module):
 
 
 class Transformer(nn.Module):
-    def __init__(self, vocab, width, depth, heads, length, features=0):
+    def __init__(self, vocab, width, depth, heads, length, prior=False):
         super().__init__()
         self.embed = nn.Embedding(vocab, width)
         self.blocks = nn.ModuleList(Block(width, heads) for _ in range(depth))
         self.norm = nn.LayerNorm(width)
-        self.gate = nn.Linear(width + features, 1) if features else None
+        self.prior_weight = nn.Parameter(torch.ones(())) if prior else None
         cos, sin = rotary(length, width // heads)
         self.register_buffer("cos", cos, persistent=False)
         self.register_buffer("sin", sin, persistent=False)
@@ -49,17 +49,13 @@ class Transformer(nn.Module):
             if parameter.dim() == 2:
                 std = 0.02 / math.sqrt(2 * depth) if name.endswith(("out.weight", "down.weight")) else 0.02
                 nn.init.normal_(parameter, std=std)
-        if self.gate is not None:
-            nn.init.zeros_(self.gate.weight)
-            nn.init.zeros_(self.gate.bias)
 
-    def forward(self, tokens, features=None):
-        """Next-token logits, and the gate's logit (the log-odds of trusting the other model) when there is a gate."""
+    def forward(self, tokens, prior=None):
+        """Next-token logits; `prior` (log-probabilities over the vocabulary, one row per position) is added with a
+        learned weight."""
         length = tokens.shape[1]
         x = self.embed(tokens)
         for block in self.blocks:
             x = block(x, self.cos[:length], self.sin[:length])
-        hidden = self.norm(x)
-        logits = hidden @ self.embed.weight.T
-        gate = None if self.gate is None else self.gate(torch.cat([hidden, features], -1)).squeeze(-1)
-        return logits, gate
+        logits = self.norm(x) @ self.embed.weight.T
+        return logits if prior is None else logits + self.prior_weight * prior
