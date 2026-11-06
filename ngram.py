@@ -53,28 +53,32 @@ class NGram:
     @torch.no_grad()
     def build(self, read, end, chunk=1 << 23):
         """Count the targets at positions [1, end) of a token stream that starts with an end-of-text token.
-        read(a, b) returns the tokens at positions a..b-1."""
+        read(a, b) returns the tokens at positions a..b-1. Each order is counted in its own pass over the stream,
+        so only one order's partial counts are in memory at a time."""
         self.unigram = torch.zeros(self.vocab, dtype=torch.long)
         self.total = end - 1
-        parts = {n: [] for n in range(2, self.order + 1)}
-        for start in range(1, end, chunk):
-            stop = min(end, start + chunk)
-            back = min(start, self.order - 1)
-            tokens = read(start - back, stop).long()
-            positions = torch.arange(back, back + stop - start)
-            targets = tokens[positions]
-            self.unigram += torch.bincount(targets, minlength=self.vocab)
-            top = max_orders(tokens, positions, self.order, self.eot)
-            for n, part in parts.items():
-                use = top >= n
-                keys = (pack(tokens, positions[use], n - 1) << BITS) | targets[use]
-                part.append(torch.unique(keys, sorted=True, return_counts=True))
-                if len(part) >= 8:
-                    part[:] = [merge(part)]
         self.keys, self.counts, self.discount = {}, {}, {}
         self.contexts, self.context_totals, self.context_types = {}, {}, {}
-        for n, part in parts.items():
+        for n in range(1, self.order + 1):
+            part = []
+            for start in range(1, end, chunk):
+                stop = min(end, start + chunk)
+                back = min(start, self.order - 1)
+                tokens = read(start - back, stop).long()
+                positions = torch.arange(back, back + stop - start)
+                targets = tokens[positions]
+                if n == 1:
+                    self.unigram += torch.bincount(targets, minlength=self.vocab)
+                    continue
+                use = max_orders(tokens, positions, self.order, self.eot) >= n
+                keys = (pack(tokens, positions[use], n - 1) << BITS) | targets[use]
+                part.append(torch.unique(keys, sorted=True, return_counts=True))
+                if len(part) >= 4:
+                    part[:] = [merge(part)]
+            if n == 1:
+                continue
             keys, counts = merge(part) if len(part) > 1 else part[0]
+            del part
             contexts, inverse, types = torch.unique_consecutive(keys >> BITS, return_inverse=True, return_counts=True)
             totals = torch.zeros(len(contexts), dtype=torch.long).index_add_(0, inverse, counts)
             ones, twos = (counts == 1).sum().item(), (counts == 2).sum().item()
