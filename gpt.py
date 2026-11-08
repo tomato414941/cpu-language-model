@@ -26,6 +26,8 @@ class GPTConfig:
     train_length: int = 256    # inputs longer than this are attended in chunks of 128 queries
     mlp_ratio: int = 2
     head_group: int = 512
+    ngram_orders: tuple = ()   # orders of the hashed n-gram tables added to the input (2: the token before and the token)
+    ngram_rows: int = 0        # rows of each n-gram table
 
 
 def norm(x):
@@ -57,6 +59,24 @@ def attention(q, k, v, window, chunk_above):
         mask = (i[None, :] <= i[:, None]) & (i[:, None] - i[None, :] <= window)
         y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=gqa)
     return y.transpose(1, 2)
+
+
+def _hash32(x):
+    """A 32-bit integer mix of each element of an int64 tensor of values under 2**32."""
+    x = ((x >> 16) ^ x) * 0x45D9F3B & 0xFFFFFFFF
+    x = ((x >> 16) ^ x) * 0x45D9F3B & 0xFFFFFFFF
+    return (x >> 16) ^ x
+
+
+def ngram_rows(idx, order, rows, pad):
+    """The table row of the n-gram that ends at each position: the `order` tokens up to and including it, hashed, with
+    `pad` standing for the tokens before the start of a row."""
+    B, T = idx.shape
+    padded = torch.cat([torch.full((B, order - 1), pad, dtype=idx.dtype), idx], 1)
+    h = torch.full_like(idx, 0x9E3779B1 * order & 0xFFFFFFFF)
+    for k in range(order):
+        h = _hash32(h ^ padded[:, k:k + T])
+    return h % rows
 
 
 def has_ve(layer_idx, n_layer):
@@ -172,6 +192,11 @@ class GPT(nn.Module):
             "h": nn.ModuleList([Block(config) for _ in range(config.n_layer)]),
         })
         self.lm_head = HierarchicalHead(config.n_embd, config.vocab_size, config.head_group)
+        # Hashed n-gram tables, added to the normalized input embedding. Their gradients are sparse, so that an update
+        # reads and writes only the rows a batch used, and they start at zero, so that adding them to a trained model
+        # leaves its predictions unchanged.
+        self.ngrams = nn.ModuleList([nn.Embedding(config.ngram_rows, config.n_embd, sparse=True)
+                                     for _ in config.ngram_orders] if config.ngram_rows else [])
         self.resid_lambdas = nn.Parameter(torch.ones(config.n_layer))
         self.x0_lambdas = nn.Parameter(torch.zeros(config.n_layer))
         head_dim = config.n_embd // config.n_head
@@ -193,6 +218,8 @@ class GPT(nn.Module):
                 torch.nn.init.uniform_(weight, -s, s)
             torch.nn.init.zeros_(block.attn.c_proj.weight)
             torch.nn.init.zeros_(block.mlp.c_proj.weight)
+        for table in self.ngrams:
+            torch.nn.init.zeros_(table.weight)
         self.resid_lambdas.fill_(1.0)
         self.x0_lambdas.fill_(0.1)
         for ve in self.value_embeds.values():
@@ -207,11 +234,16 @@ class GPT(nn.Module):
     def estimate_flops(self, sequence_len):
         """Estimated FLOPs per token (forward and backward), counting the head's two active parts."""
         excluded = (self.transformer.wte.weight.numel() + sum(ve.weight.numel() for ve in self.value_embeds.values())
+                    + sum(table.weight.numel() for table in self.ngrams)
                     + self.resid_lambdas.numel() + self.x0_lambdas.numel()
                     + sum(p.numel() for p in self.lm_head.parameters()) - self.lm_head.active_weight_count())
         head_dim = self.config.n_embd // self.config.n_head
         attn = sum(12 * self.config.n_head * head_dim * min(window, sequence_len) for window in self.windows)
         return 6 * (sum(p.numel() for p in self.parameters()) - excluded) + attn
+
+    def dense_parameters(self):
+        """Every parameter but the n-gram tables, which have their own sparse optimizer."""
+        return [p for name, p in self.named_parameters() if not name.startswith("ngrams.")]
 
     def setup_optimizer(self, unembedding_lr, embedding_lr, matrix_lr, weight_decay, adam_betas, scalar_lr):
         scale = (self.config.n_embd / 768) ** -0.5  # AdamW learning rates scale with 1/sqrt(width), tuned at 768
@@ -227,7 +259,7 @@ class GPT(nn.Module):
         for shape in sorted({p.shape for p in matrices}):
             groups.append(dict(kind="muon", params=[p for p in matrices if p.shape == shape], lr=matrix_lr,
                                momentum=0.95, ns_steps=5, beta2=0.80, weight_decay=weight_decay))
-        assert sum(len(group["params"]) for group in groups) == len(list(self.parameters()))
+        assert sum(len(group["params"]) for group in groups) == len(self.dense_parameters())
         optimizer = MuonAdamW(groups)
         for group in optimizer.param_groups:
             group["initial_lr"] = group["lr"]
@@ -237,6 +269,8 @@ class GPT(nn.Module):
         B, T = idx.size()
         cos_sin = self.cos[:, :T], self.sin[:, :T]
         x = norm(self.transformer.wte(idx))
+        for order, table in zip(self.config.ngram_orders, self.ngrams):
+            x = x + table(ngram_rows(idx, order, self.config.ngram_rows, self.config.vocab_size))
         x0 = x
         for i, block in enumerate(self.transformer.h):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
