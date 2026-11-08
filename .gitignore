@@ -4,3 +4,4 @@ data/
 runs/
 COMMIT
 **/.claude/settings.local.json
+native/libcpulm.so

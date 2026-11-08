@@ -185,7 +185,9 @@ def main():
 
     def save(path):
         torch.save(dict(model=model.state_dict(), optimizer=optimizer.state_dict(), average=average, state=state,
-                        table_sums=[table.sums for table in tables], gate=gate.state_dict()), path + ".part")
+                        table_sums=[table.sums for table in tables], gate=gate.state_dict(),
+                        part_states={part.name: part.state_dict() for part in parts if hasattr(part, "state_dict")}),
+                   path + ".part")
         os.replace(path + ".part", path)
 
     def load(path):
@@ -197,6 +199,9 @@ def main():
         for table, sums in zip(tables, saved.get("table_sums", [])):
             table.sums = sums.clone()
         gate.load_state_dict(saved.get("gate", {}), strict=False)  # parts new to the checkpoint start near zero
+        for part in parts:
+            if part.name in saved.get("part_states", {}):
+                part.load_state_dict(saved["part_states"][part.name])
         average[:] = [value.clone() for value in saved["average"]]
         state.clear()
         state.update(saved["state"])
@@ -265,6 +270,9 @@ def main():
             total += loss.item()
             with torch.no_grad():
                 outputs = part_outputs(parts, x, y)
+                for part in parts:
+                    if hasattr(part, "update"):
+                        part.update(x, y)  # parts that learn by counting
             log_weights = gate(hidden.detach(), [feature for _, feature in outputs])
             mixed = -mix(log_weights, [-losses.detach().view(y.shape)] + [lp for lp, _ in outputs]).mean() / accumulation
             mixed.backward()  # only the gate learns from the mixture
@@ -305,7 +313,8 @@ def main():
         cooled = time.time() - start
         reader = Mixture(model, parts, gate) if parts else model
         torch.save(dict(kind=args.model, config=dataclasses.asdict(model.config), model=model.state_dict(),
-                        parts=args.parts, gate=gate.state_dict(), hours=hours, cooldown=args.cooldown),
+                        parts=args.parts, gate=gate.state_dict(), hours=hours, cooldown=args.cooldown,
+                        part_states={part.name: part.state_dict() for part in parts if hasattr(part, "state_dict")}),
                    os.path.join(point, "scored.pt"))
         result = score(reader, tokenizer, args.data, answers, os.path.join(point, os.path.basename(answers) + ".jsonl"))
         if parts and args.eval_core:  # the same weights without the parts: what the parts add

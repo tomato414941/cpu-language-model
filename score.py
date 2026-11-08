@@ -38,6 +38,9 @@ def main():
     model.load_state_dict(saved["model"])
     tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
     parts = [] if args.core_only else [PARTS[name](tokenizer.vocab, tokenizer.bos) for name in saved["parts"]]
+    for part in parts:
+        if part.name in saved.get("part_states", {}):
+            part.load_state_dict(saved["part_states"][part.name])
     gate = Gate(model.config.n_embd, parts)
     gate.load_state_dict(saved["gate"], strict=False)
     reader = Mixture(model, parts, gate) if parts else model

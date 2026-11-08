@@ -7,6 +7,8 @@ by counting), and only the gate learns from the mixture, so that a part can be a
 retraining the others. A part enters with a weight near zero, so adding it barely changes the predictions, and a part
 that fails (an error, or a value that is not finite) is left out of the sum, the others' weights scaled to fill in.
 """
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -49,7 +51,58 @@ class DocumentCache:
         return counts.add_(1 / self.vocab).div_(seen + 1).log_(), torch.log1p(seen)
 
 
-PARTS = {"cache": DocumentCache}
+class MatchModel:
+    """PAQ's match model: at each position, the longest earlier repeat (in the same document) of the tokens that end
+    there, found by native/match.c, and the token that followed it. It predicts that token with a confidence learned
+    per match length by counting its hits and misses during training; the other tokens share the rest, and with no
+    match every token is equally likely. Its features: whether there is a match, and log(1 + its length)."""
+
+    name = "match"
+    features = 2
+
+    def __init__(self, vocab, bos, minlen=2, lengths=32):
+        self.vocab, self.bos, self.minlen = vocab, bos, minlen
+        self.hits, self.trials = torch.zeros(lengths + 1), torch.zeros(lengths + 1)
+
+    def _search(self, x):
+        from native import match_predict
+        predicted, length = match_predict(x, self.bos, self.minlen)
+        return predicted, length.long().clamp(max=len(self.hits) - 1)
+
+    def _parts(self, x):
+        predicted, length = self._search(x)
+        confidence = (self.hits[length] + 1) / (self.trials[length] + 2)
+        matched = length > 0
+        miss = torch.where(matched, torch.log((1 - confidence) / (self.vocab - 1)), -math.log(self.vocab))
+        hit = torch.where(matched, torch.log(confidence), miss)
+        features = torch.stack([matched.float(), torch.log1p(length.float())], -1)
+        return predicted, hit, miss, features
+
+    def target_log_probs(self, x, y):
+        predicted, hit, miss, features = self._parts(x)
+        return torch.where(predicted == y, hit, miss), features
+
+    def log_probs(self, x):
+        predicted, hit, miss, features = self._parts(x)
+        out = miss[..., None].expand(*x.shape, self.vocab).clone()
+        out.scatter_(-1, predicted.clamp(min=0)[..., None], hit[..., None])
+        return out, features
+
+    def update(self, x, y):
+        """Count, per match length, how often the predicted token was the next one."""
+        predicted, length = self._search(x)
+        matched = length > 0
+        self.trials.index_add_(0, length[matched], torch.ones(int(matched.sum())))
+        self.hits.index_add_(0, length[matched], (predicted[matched] == y[matched]).float())
+
+    def state_dict(self):
+        return {"hits": self.hits, "trials": self.trials}
+
+    def load_state_dict(self, state):
+        self.hits, self.trials = state["hits"].clone(), state["trials"].clone()
+
+
+PARTS = {"cache": DocumentCache, "match": MatchModel}
 
 
 class Gate(nn.Module):
