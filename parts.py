@@ -102,7 +102,41 @@ class MatchModel:
         self.hits, self.trials = state["hits"].clone(), state["trials"].clone()
 
 
-PARTS = {"cache": DocumentCache, "match": MatchModel}
+class CountedNgrams:
+    """Counted n-grams that keep counting while the model learns, as PAQ's context models do (native/ngram.c): for
+    contexts of the last 1 to `orders` tokens, a hashed table keeps the counts of up to six next tokens per context
+    in a fixed amount of memory, and the prediction interpolates from the unigram up through the orders whose context
+    has been seen. Its features: log(1 + tokens counted) for each order's context."""
+
+    name = "ngram"
+
+    def __init__(self, vocab, bos, orders=4, buckets=1 << 21):
+        from native import BUCKET_BYTES
+        self.vocab, self.bos, self.orders, self.buckets = vocab, bos, orders, buckets
+        self.features = orders
+        self.tables = torch.zeros(orders * buckets * BUCKET_BYTES, dtype=torch.uint8)
+        self.unigram = torch.zeros(vocab, dtype=torch.int64)
+
+    def target_log_probs(self, x, y):
+        from native import ngram_targets
+        return ngram_targets(self.tables, self.buckets, self.orders, self.unigram, self.vocab, x, y, self.bos)
+
+    def log_probs(self, x):
+        from native import ngram_distributions
+        return ngram_distributions(self.tables, self.buckets, self.orders, self.unigram, self.vocab, x, self.bos)
+
+    def update(self, x, y):
+        from native import ngram_update
+        ngram_update(self.tables, self.buckets, self.orders, self.unigram, x, y, self.bos)
+
+    def state_dict(self):
+        return {"tables": self.tables, "unigram": self.unigram}
+
+    def load_state_dict(self, state):
+        self.tables, self.unigram = state["tables"].clone(), state["unigram"].clone()
+
+
+PARTS = {"cache": DocumentCache, "match": MatchModel, "ngram": CountedNgrams}
 
 
 class Gate(nn.Module):
