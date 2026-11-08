@@ -1,0 +1,53 @@
+"""Score a measured point of a run again, on another set of OLMES answers (the full set, for one).
+
+A point is a directory that learn.py keeps under its run's points/: scored.pt holds the weights it scored (cooled down
+or averaged), the model's kind and settings, and its parts. The tasks' scores go to a file next to it, named after the
+answers, so that an interrupted scoring resumes, and the result is added to the point's scores.jsonl.
+
+    python score.py runs/original/points/00001.000h --answers data/olmes-answers
+"""
+import argparse
+import json
+import os
+import time
+
+import torch
+
+from gpt import GPT, GPTConfig
+from learn import score
+from original import OriginalConfig, OriginalGPT
+from parts import PARTS, Gate, Mixture
+from tokenizer import Tokenizer
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("point")
+    parser.add_argument("--answers", default="data/olmes-answers")
+    parser.add_argument("--data", default="data")
+    args = parser.parse_args()
+    saved = torch.load(os.path.join(args.point, "scored.pt"), weights_only=False, mmap=True)
+    config = dict(saved["config"])
+    if saved["kind"] == "ours":
+        config["ngram_orders"] = tuple(config["ngram_orders"])
+        model = GPT(GPTConfig(**config))
+    else:
+        model = OriginalGPT(OriginalConfig(**config))
+    model.load_state_dict(saved["model"])
+    tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
+    parts = [PARTS[name](tokenizer.vocab, tokenizer.bos) for name in saved["parts"]]
+    gate = Gate(model.config.n_embd, parts)
+    gate.load_state_dict(saved["gate"])
+    reader = Mixture(model, parts, gate) if parts else model
+    start = time.time()
+    name = os.path.basename(os.path.normpath(args.answers))
+    result = score(reader, tokenizer, args.data, args.answers, os.path.join(args.point, name + ".jsonl"))
+    record = dict(event="score", hours=round(saved["hours"], 3), model=saved["kind"], parts=saved["parts"],
+                  cooldown=saved["cooldown"], answers=name, **result, seconds=round(time.time() - start, 1))
+    with open(os.path.join(args.point, "scores.jsonl"), "a") as file:
+        file.write(json.dumps(record) + "\n")
+    print(json.dumps(record), flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -26,6 +26,18 @@ def read_json_lines(path):
             yield json.loads(line)["text"]
 
 
+def read_stories(path, block=1 << 24, separator="<|endoftext|>"):
+    """TinyStories' stories, which the file separates with <|endoftext|>, stripped of surrounding whitespace."""
+    rest = ""
+    with open(path, encoding="utf-8") as file:
+        while chunk := file.read(block):
+            parts = (rest + chunk).split(separator)
+            rest = parts.pop()
+            yield from (part.strip() for part in parts if part.strip())
+    if rest.strip():
+        yield rest.strip()
+
+
 class Documents:
     """The documents of some files, endlessly in file order; `consumed` counts those handed out."""
 
@@ -52,11 +64,13 @@ class Documents:
 
 
 def source(data, name, skip=0):
-    """A training source's documents: fineweb-edu (without its held-out shard), finemath-4plus, finemath-3plus or
-    common-pile."""
+    """A training source's documents: fineweb-edu (without its held-out shard), finemath-4plus, finemath-3plus,
+    common-pile or tinystories."""
     directory = Path(data) / name
     if name == "common-pile":
         return Documents(sorted(directory.glob("stack-edu-*.json.gz")), read_json_lines, skip)
+    if name == "tinystories":
+        return Documents(sorted(directory.glob("TinyStoriesV2-GPT4-train.txt")), read_stories, skip)
     paths = [path for path in sorted(directory.glob("*.parquet")) if path.name != HELD_OUT.get(name)]
     return Documents(paths, read_parquet, skip)
 
