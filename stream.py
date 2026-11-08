@@ -1,0 +1,114 @@
+"""Training batches from the allowed data, read as endless streams of documents.
+
+Each source hands out its documents in file order, again from the start when it runs out, and counts how many it has
+handed out, so that a restarted run skips them. FineWeb-Edu's rows are packed best-fit and start at a document, as in
+cpu-language-model-autoresearch's prepare.py; the other sources are packed as one continuous stream of tokens.
+"""
+import gzip
+import itertools
+import json
+from pathlib import Path
+
+import pyarrow.parquet as pq
+import torch
+
+from sources import HELD_OUT
+
+
+def read_parquet(path):
+    for batch in pq.ParquetFile(path).iter_batches(batch_size=1024, columns=["text"]):
+        yield from batch.column(0).to_pylist()
+
+
+def read_json_lines(path):
+    with gzip.open(path, "rt", encoding="utf-8") as lines:
+        for line in lines:
+            yield json.loads(line)["text"]
+
+
+class Documents:
+    """The documents of some files, endlessly in file order; `consumed` counts those handed out."""
+
+    def __init__(self, paths, read, skip=0):
+        if not paths:
+            raise FileNotFoundError("a source has no files")
+        self.paths, self.read = list(paths), read
+        self.documents = self._all()
+        for _ in range(skip):
+            next(self.documents)
+        self.consumed = skip
+
+    def _all(self):
+        while True:
+            for path in self.paths:
+                yield from self.read(path)
+
+    def __next__(self):
+        self.consumed += 1
+        return next(self.documents)
+
+    def take(self, count):
+        return [next(self) for _ in range(count)]
+
+
+def source(data, name, skip=0):
+    """A training source's documents: fineweb-edu (without its held-out shard), finemath-4plus, finemath-3plus or
+    common-pile."""
+    directory = Path(data) / name
+    if name == "common-pile":
+        return Documents(sorted(directory.glob("stack-edu-*.json.gz")), read_json_lines, skip)
+    paths = [path for path in sorted(directory.glob("*.parquet")) if path.name != HELD_OUT.get(name)]
+    return Documents(paths, read_parquet, skip)
+
+
+def held_out(data):
+    return Documents([Path(data) / "fineweb-edu" / HELD_OUT["fineweb-edu"]], read_parquet)
+
+
+def best_fit_rows(documents, tokenizer, batch, length, buffer_size=1000, encode_batch=128):
+    """Batches of rows of length + 1 tokens, each starting at a document's BOS: the largest buffered document that
+    fits goes in next, and when none fits, the shortest is cropped to fill the row. Yields (inputs, targets)."""
+    buffer = []
+    rows = torch.empty((batch, length + 1), dtype=torch.long)
+    while True:
+        for row in range(batch):
+            position = 0
+            while position < length + 1:
+                while len(buffer) < buffer_size:
+                    buffer.extend(tokenizer.encode(documents.take(encode_batch), bos=True))
+                remaining = length + 1 - position
+                best, best_length = -1, 0
+                for index, document in enumerate(buffer):
+                    if best_length < len(document) <= remaining:
+                        best, best_length = index, len(document)
+                if best >= 0:
+                    document = buffer.pop(best)
+                else:
+                    document = buffer.pop(min(range(len(buffer)), key=lambda index: len(buffer[index])))[:remaining]
+                rows[row, position:position + len(document)] = torch.tensor(document)
+                position += len(document)
+        yield rows[:, :-1].clone(), rows[:, 1:].clone()
+
+
+def packed_rows(documents, tokenizer, batch, length):
+    """Batches cut from one continuous stream of tokens (each document after a BOS); a batch's last target is the next
+    batch's first input. Yields (inputs, targets)."""
+    encoded, offset, previous = [], 0, None
+    while True:
+        packed = [] if previous is None else [previous]
+        needed = batch * length + 1
+        while len(packed) < needed:
+            if offset == len(encoded):
+                encoded, offset = tokenizer.encode([next(documents)], bos=True)[0], 0
+            take = min(needed - len(packed), len(encoded) - offset)
+            packed.extend(encoded[offset:offset + take])
+            offset += take
+        previous = packed[-1]
+        tokens = torch.tensor(packed)
+        yield tokens[:-1].view(batch, length), tokens[1:].view(batch, length)
+
+
+def mixture(*loaders):
+    """Batches taken from the loaders in turn."""
+    for loader in itertools.cycle(loaders):
+        yield next(loader)

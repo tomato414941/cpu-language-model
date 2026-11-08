@@ -1,0 +1,331 @@
+"""The model and optimizer of cpu-language-model-autoresearch's best run (commit ec63ff0), unchanged in substance.
+
+A GPT with RMS norm, rotary embeddings, QK norm, local attention, squared-ReLU MLPs, value embeddings on alternating
+layers, per-layer residual and input scalars, and a two-level vocabulary head; trained with Muon (NorMuon, polar
+express, cautious weight decay) for the block matrices and AdamW for the rest. The autoresearch version is in turn
+adapted from karpathy/autoresearch, itself taken from nanochat.
+"""
+from dataclasses import dataclass
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.optim.adamw import adamw
+
+
+@dataclass
+class GPTConfig:
+    sequence_len: int = 2048   # the longest input the model is asked to read
+    vocab_size: int = 8192
+    n_layer: int = 4
+    n_head: int = 1
+    n_kv_head: int = 1
+    n_embd: int = 128
+    window_pattern: str = "S"  # L = the whole sequence, S = short_window earlier tokens
+    short_window: int = 160
+    train_length: int = 256    # inputs longer than this are attended in chunks of 128 queries
+    mlp_ratio: int = 2
+    head_group: int = 512
+
+
+def norm(x):
+    return F.rms_norm(x, (x.size(-1),))
+
+
+def attention(q, k, v, window, chunk_above):
+    """Causal attention over (B, T, H, D) tensors, each query seeing at most `window` earlier keys. The CPU has no
+    flash attention, so this uses PyTorch's; a window shorter than the sequence needs an explicit mask, built per
+    chunk of queries for long inputs."""
+    q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    T = q.size(2)
+    gqa = k.size(1) != q.size(1)
+    if window >= T:
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=gqa)
+    elif T > chunk_above:
+        parts = []
+        for start in range(0, T, 128):
+            end = min(start + 128, T)
+            left = max(0, start - window)
+            queries = torch.arange(start, end, device=q.device)
+            keys = torch.arange(left, end, device=q.device)
+            mask = (keys[None, :] <= queries[:, None]) & (queries[:, None] - keys[None, :] <= window)
+            parts.append(F.scaled_dot_product_attention(
+                q[:, :, start:end], k[:, :, left:end], v[:, :, left:end], attn_mask=mask, enable_gqa=gqa))
+        y = torch.cat(parts, dim=2)
+    else:
+        i = torch.arange(T, device=q.device)
+        mask = (i[None, :] <= i[:, None]) & (i[:, None] - i[None, :] <= window)
+        y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=gqa)
+    return y.transpose(1, 2)
+
+
+def has_ve(layer_idx, n_layer):
+    """Whether a layer has value embeddings (alternating, the last always included)."""
+    return layer_idx % 2 == (n_layer - 1) % 2
+
+
+def apply_rotary_emb(x, cos, sin):
+    d = x.shape[3] // 2
+    x1, x2 = x[..., :d], x[..., d:]
+    return torch.cat([x1 * cos + x2 * sin, x1 * (-sin) + x2 * cos], 3)
+
+
+class CausalSelfAttention(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.n_head = config.n_head
+        self.n_kv_head = config.n_kv_head
+        self.head_dim = config.n_embd // config.n_head
+        self.chunk_above = config.train_length
+        self.c_q = nn.Linear(config.n_embd, self.n_head * self.head_dim, bias=False)
+        self.c_k = nn.Linear(config.n_embd, self.n_kv_head * self.head_dim, bias=False)
+        self.c_v = nn.Linear(config.n_embd, self.n_kv_head * self.head_dim, bias=False)
+        self.c_proj = nn.Linear(config.n_embd, config.n_embd, bias=False)
+
+    def forward(self, x, ve, cos_sin, window):
+        B, T, C = x.size()
+        q = self.c_q(x).view(B, T, self.n_head, self.head_dim)
+        k = self.c_k(x).view(B, T, self.n_kv_head, self.head_dim)
+        v = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
+        if ve is not None:  # value residual (ResFormer)
+            v = v + ve.view(B, T, self.n_kv_head, self.head_dim)
+        cos, sin = cos_sin
+        q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
+        q, k = norm(q), norm(k)
+        y = attention(q, k, v, window, self.chunk_above)
+        return self.c_proj(y.contiguous().view(B, T, -1))
+
+
+class MLP(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.c_fc = nn.Linear(config.n_embd, config.mlp_ratio * config.n_embd, bias=False)
+        self.c_proj = nn.Linear(config.mlp_ratio * config.n_embd, config.n_embd, bias=False)
+
+    def forward(self, x):
+        return self.c_proj(F.relu(self.c_fc(x), inplace=True).square())
+
+
+class Block(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.attn = CausalSelfAttention(config)
+        self.mlp = MLP(config)
+
+    def forward(self, x, ve, cos_sin, window):
+        x = x + self.attn(norm(x), ve, cos_sin, window)
+        return x + self.mlp(norm(x))
+
+
+class HierarchicalHead(nn.Module):
+    """A normalized two-level vocabulary distribution: a router over groups of tokens, then a softmax within the
+    group; training computes each target's group only."""
+
+    def __init__(self, width, vocab_size, group_size):
+        super().__init__()
+        assert vocab_size % group_size == 0
+        self.vocab_size = vocab_size
+        self.group_size = group_size
+        self.router = nn.Linear(width, vocab_size // group_size, bias=False)
+        self.tails = nn.ModuleList([nn.Linear(width, group_size, bias=False)
+                                    for _ in range(vocab_size // group_size)])
+
+    def active_weight_count(self):
+        return self.router.weight.numel() + self.tails[0].weight.numel()
+
+    def forward(self, hidden, targets=None, reduction="mean"):
+        flat = hidden.reshape(-1, hidden.size(-1))
+        router = self.router(flat)
+        if targets is None:  # log-probabilities over the whole vocabulary
+            root = F.log_softmax(router, dim=-1)
+            logp = torch.cat([root[:, group:group + 1] + F.log_softmax(tail(flat), dim=-1)
+                              for group, tail in enumerate(self.tails)], dim=-1)
+            return logp.reshape(*hidden.shape[:-1], self.vocab_size)
+        target = targets.reshape(-1)
+        if torch.any((target < -1) | (target >= self.vocab_size)):
+            raise ValueError("target outside the vocabulary")
+        groups = torch.div(target, self.group_size, rounding_mode="floor")
+        losses = F.cross_entropy(router, groups, ignore_index=-1, reduction="none")
+        for group, tail in enumerate(self.tails):
+            rows = (groups == group).nonzero(as_tuple=True)[0]
+            if rows.numel():
+                local = F.cross_entropy(tail(flat.index_select(0, rows)),
+                                        target.index_select(0, rows) % self.group_size, reduction="none")
+                losses = losses.index_add(0, rows, local)
+        if reduction == "none":
+            return losses
+        if reduction == "sum":
+            return losses.sum()
+        return losses.sum() / (target != -1).sum()
+
+
+class GPT(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        long_window, short_window = config.sequence_len, min(config.sequence_len, config.short_window)
+        pattern = config.window_pattern.upper()
+        self.windows = [long_window if pattern[i % len(pattern)] == "L" else short_window
+                        for i in range(config.n_layer)]
+        self.transformer = nn.ModuleDict({
+            "wte": nn.Embedding(config.vocab_size, config.n_embd),
+            "h": nn.ModuleList([Block(config) for _ in range(config.n_layer)]),
+        })
+        self.lm_head = HierarchicalHead(config.n_embd, config.vocab_size, config.head_group)
+        self.resid_lambdas = nn.Parameter(torch.ones(config.n_layer))
+        self.x0_lambdas = nn.Parameter(torch.zeros(config.n_layer))
+        head_dim = config.n_embd // config.n_head
+        self.value_embeds = nn.ModuleDict({str(i): nn.Embedding(config.vocab_size, config.n_kv_head * head_dim)
+                                           for i in range(config.n_layer) if has_ve(i, config.n_layer)})
+        self.rotary_seq_len = config.sequence_len * 10
+        cos, sin = self._rotary(self.rotary_seq_len, head_dim)
+        self.register_buffer("cos", cos, persistent=False)
+        self.register_buffer("sin", sin, persistent=False)
+
+    @torch.no_grad()
+    def init_weights(self):
+        torch.nn.init.normal_(self.transformer.wte.weight, mean=0.0, std=1.0)
+        for parameter in self.lm_head.parameters():
+            torch.nn.init.normal_(parameter, mean=0.0, std=0.001)
+        s = 3 ** 0.5 * self.config.n_embd ** -0.5
+        for block in self.transformer.h:
+            for weight in (block.attn.c_q.weight, block.attn.c_k.weight, block.attn.c_v.weight, block.mlp.c_fc.weight):
+                torch.nn.init.uniform_(weight, -s, s)
+            torch.nn.init.zeros_(block.attn.c_proj.weight)
+            torch.nn.init.zeros_(block.mlp.c_proj.weight)
+        self.resid_lambdas.fill_(1.0)
+        self.x0_lambdas.fill_(0.1)
+        for ve in self.value_embeds.values():
+            torch.nn.init.uniform_(ve.weight, -s, s)
+        self.cos, self.sin = self._rotary(self.rotary_seq_len, self.config.n_embd // self.config.n_head)
+
+    def _rotary(self, seq_len, head_dim, base=10000):
+        inv_freq = 1.0 / (base ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
+        freqs = torch.outer(torch.arange(seq_len, dtype=torch.float32), inv_freq)
+        return freqs.cos()[None, :, None, :], freqs.sin()[None, :, None, :]
+
+    def estimate_flops(self, sequence_len):
+        """Estimated FLOPs per token (forward and backward), counting the head's two active parts."""
+        excluded = (self.transformer.wte.weight.numel() + sum(ve.weight.numel() for ve in self.value_embeds.values())
+                    + self.resid_lambdas.numel() + self.x0_lambdas.numel()
+                    + sum(p.numel() for p in self.lm_head.parameters()) - self.lm_head.active_weight_count())
+        head_dim = self.config.n_embd // self.config.n_head
+        attn = sum(12 * self.config.n_head * head_dim * min(window, sequence_len) for window in self.windows)
+        return 6 * (sum(p.numel() for p in self.parameters()) - excluded) + attn
+
+    def setup_optimizer(self, unembedding_lr, embedding_lr, matrix_lr, weight_decay, adam_betas, scalar_lr):
+        scale = (self.config.n_embd / 768) ** -0.5  # AdamW learning rates scale with 1/sqrt(width), tuned at 768
+        adam = dict(kind="adamw", betas=adam_betas, eps=1e-10, weight_decay=0.0)
+        groups = [
+            dict(adam, params=list(self.lm_head.parameters()), lr=unembedding_lr * scale),
+            dict(adam, params=list(self.transformer.wte.parameters()), lr=embedding_lr * scale),
+            dict(adam, params=list(self.value_embeds.parameters()), lr=embedding_lr * scale),
+            dict(adam, params=[self.resid_lambdas], lr=scalar_lr * 0.01),
+            dict(adam, params=[self.x0_lambdas], lr=scalar_lr, betas=(0.96, 0.95)),
+        ]
+        matrices = list(self.transformer.h.parameters())
+        for shape in sorted({p.shape for p in matrices}):
+            groups.append(dict(kind="muon", params=[p for p in matrices if p.shape == shape], lr=matrix_lr,
+                               momentum=0.95, ns_steps=5, beta2=0.80, weight_decay=weight_decay))
+        assert sum(len(group["params"]) for group in groups) == len(list(self.parameters()))
+        optimizer = MuonAdamW(groups)
+        for group in optimizer.param_groups:
+            group["initial_lr"] = group["lr"]
+        return optimizer
+
+    def forward(self, idx, targets=None, reduction="mean"):
+        B, T = idx.size()
+        cos_sin = self.cos[:, :T], self.sin[:, :T]
+        x = norm(self.transformer.wte(idx))
+        x0 = x
+        for i, block in enumerate(self.transformer.h):
+            x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
+            ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
+            x = block(x, ve, cos_sin, self.windows[i])
+        return self.lm_head(norm(x), targets, reduction)
+
+
+polar_express_coeffs = [
+    (8.156554524902461, -22.48329292557795, 15.878769915207462),
+    (4.042929935166739, -2.808917465908714, 0.5000178451051316),
+    (3.8916678022926607, -2.772484153217685, 0.5060648178503393),
+    (3.285753657755655, -2.3681294933425376, 0.46449024233003106),
+    (2.3465413258596377, -1.7097828382687081, 0.42323551169305323),
+]
+
+
+def muon_step_fused(stacked_grads, stacked_params, momentum_buffer, second_momentum_buffer,
+                    momentum, lr, wd, beta2, ns_steps, red_dim):
+    momentum_buffer.lerp_(stacked_grads, 1 - momentum)  # Nesterov momentum
+    g = stacked_grads.lerp_(momentum_buffer, momentum)
+    X = g / (g.norm(dim=(-2, -1), keepdim=True) * 1.02 + 1e-6)  # polar express orthogonalization
+    if g.size(-2) > g.size(-1):
+        for a, b, c in polar_express_coeffs[:ns_steps]:
+            A = X.mT @ X
+            X = a * X + X @ (b * A + c * (A @ A))
+    else:
+        for a, b, c in polar_express_coeffs[:ns_steps]:
+            A = X @ X.mT
+            X = a * X + (b * A + c * (A @ A)) @ X
+    g = X
+    v_mean = g.float().square().mean(dim=red_dim, keepdim=True)  # NorMuon variance reduction
+    red_dim_size = g.size(red_dim)
+    v_norm = (v_mean.sum(dim=(-2, -1), keepdim=True) * red_dim_size).sqrt()
+    second_momentum_buffer.lerp_(v_mean.to(dtype=second_momentum_buffer.dtype), 1 - beta2)
+    step_size = second_momentum_buffer.clamp_min(1e-10).rsqrt()
+    v_norm_new = ((v_mean * red_dim_size) * step_size.float().square()).sum(dim=(-2, -1), keepdim=True).sqrt()
+    g = g * (step_size * (v_norm / v_norm_new.clamp_min(1e-10))).to(g.dtype)
+    mask = (g * stacked_params) >= 0  # cautious weight decay
+    stacked_params.sub_(lr * g + lr * wd * stacked_params * mask)
+
+
+class MuonAdamW(torch.optim.Optimizer):
+    """Muon for the block matrices, AdamW (the fused CPU kernel) for everything else."""
+
+    def __init__(self, param_groups):
+        super().__init__(param_groups, defaults={})
+
+    def _step_adamw(self, group):
+        params, grads, exp_avgs, exp_avg_sqs, steps = [], [], [], [], []
+        for p in group["params"]:
+            if p.grad is None:
+                continue
+            state = self.state[p]
+            if not state:
+                state["step"] = torch.zeros((), dtype=torch.float32)
+                state["exp_avg"] = torch.zeros_like(p)
+                state["exp_avg_sq"] = torch.zeros_like(p)
+            params.append(p)
+            grads.append(p.grad)
+            exp_avgs.append(state["exp_avg"])
+            exp_avg_sqs.append(state["exp_avg_sq"])
+            steps.append(state["step"])
+        adamw(params, grads, exp_avgs, exp_avg_sqs, [], steps, fused=True, amsgrad=False,
+              beta1=group["betas"][0], beta2=group["betas"][1], lr=group["lr"],
+              weight_decay=group["weight_decay"], eps=group["eps"], maximize=False)
+
+    def _step_muon(self, group):
+        params = group["params"]
+        p = params[0]
+        state = self.state[p]
+        shape = p.shape
+        if "momentum_buffer" not in state:
+            state["momentum_buffer"] = torch.zeros(len(params), *shape, dtype=p.dtype)
+        if "second_momentum_buffer" not in state:
+            state_shape = (len(params), shape[-2], 1) if shape[-2] >= shape[-1] else (len(params), 1, shape[-1])
+            state["second_momentum_buffer"] = torch.zeros(state_shape, dtype=p.dtype)
+        red_dim = -1 if shape[-2] >= shape[-1] else -2
+        stacked_grads = torch.stack([q.grad for q in params])
+        stacked_params = torch.stack(params)
+        muon_step_fused(stacked_grads, stacked_params, state["momentum_buffer"], state["second_momentum_buffer"],
+                        group["momentum"], group["lr"] * max(1.0, shape[-2] / shape[-1]) ** 0.5,
+                        group["weight_decay"], group["beta2"], group["ns_steps"], red_dim)
+        torch._foreach_copy_(params, list(stacked_params.unbind(0)))
+
+    @torch.no_grad()
+    def step(self):
+        for group in self.param_groups:
+            if group["kind"] == "adamw":
+                self._step_adamw(group)
+            else:
+                self._step_muon(group)
