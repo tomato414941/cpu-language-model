@@ -15,6 +15,7 @@ import json
 import math
 import os
 import resource
+import signal
 import time
 
 import torch
@@ -119,6 +120,8 @@ def main():
         save(checkpoint, model, optimizer, average, state)
         return time.time()
 
+    stop = []  # SIGTERM ends the run after the current update, with a checkpoint
+    signal.signal(signal.SIGTERM, lambda *_: stop.append(True))
     last_save, losses, tokens_since, seconds_since = time.time(), [], 0, 0.0
     gc.collect()
     gc.freeze()
@@ -159,6 +162,10 @@ def main():
             losses, tokens_since, seconds_since = [], 0, 0.0
         if state["step"] % 5000 == 0:
             gc.collect()
+        if stop:
+            checkpoint_now()
+            write(dict(event="stop", step=state["step"], hours=round(state["seconds"] / 3600, 4)))
+            return
         if time.time() - last_save >= args.checkpoint_minutes * 60:
             last_save = checkpoint_now()
 
