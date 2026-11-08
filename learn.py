@@ -130,7 +130,9 @@ def next_point(eval_at, every, after):
 def build(name, vocab, args):
     recipe = RECIPES[name]
     if name == "ours":
+        heads = max(1, args.width // 128)  # heads of 128 dimensions, one head below that
         return GPT(GPTConfig(sequence_len=EVAL_LENGTH, vocab_size=vocab, train_length=recipe["length"],
+                             n_layer=args.layers, n_embd=args.width, n_head=heads, n_kv_head=heads,
                              ngram_orders=tuple(args.ngram_orders),
                              ngram_rows=args.ngram_rows if args.ngram_orders else 0))
     # the original's own size knob: width = 64 * depth rounded up to heads of 128 (depth 8: width 512, 4 heads)
@@ -154,6 +156,8 @@ def main():
     parser.add_argument("--data", default="data")
     parser.add_argument("--model", choices=sorted(RECIPES), default="ours")
     parser.add_argument("--depth", type=int, default=8, help="the original model's depth, which sets its width")
+    parser.add_argument("--layers", type=int, default=4, help="the line's model's layers")
+    parser.add_argument("--width", type=int, default=128, help="the line's model's width")
     parser.add_argument("--mix", nargs="+", default=["fineweb-edu:2", "finemath-4plus:1", "common-pile:1"],
                         help="training sources and their weights; fineweb-edu rows are packed best-fit")
     parser.add_argument("--hours", type=float, default=None,

@@ -47,3 +47,11 @@ def test_the_match_model_learns_its_confidence_and_gives_distributions():
     full, _ = model.log_probs(x)
     assert torch.allclose(full.exp().sum(-1), torch.ones(1, 11), atol=1e-5)
     assert torch.allclose(full.gather(-1, y[..., None])[..., 0], after, atol=1e-6)
+
+
+def test_a_longer_minimum_waits_for_a_longer_repeat():
+    x = torch.tensor([[BOS, 5, 6, 7, 8, 9, 3, 6, 7, 8, 9]])
+    short, _ = match_predict(x, BOS, 2)
+    long, _ = match_predict(x, BOS, 4)
+    assert short[0, 8].item() == 8  # "6 7" repeats
+    assert long[0, 9].item() == -1 and long[0, 10].item() == 3  # "6 7 8 9" is needed first

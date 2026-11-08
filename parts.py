@@ -57,10 +57,10 @@ class MatchModel:
     per match length by counting its hits and misses during training; the other tokens share the rest, and with no
     match every token is equally likely. Its features: whether there is a match, and log(1 + its length)."""
 
-    name = "match"
     features = 2
 
     def __init__(self, vocab, bos, minlen=2, lengths=32):
+        self.name = "match" if minlen == 2 else f"match{minlen}"
         self.vocab, self.bos, self.minlen = vocab, bos, minlen
         self.hits, self.trials = torch.zeros(lengths + 1), torch.zeros(lengths + 1)
 
@@ -136,7 +136,11 @@ class CountedNgrams:
         self.tables, self.unigram = state["tables"].clone(), state["unigram"].clone()
 
 
-PARTS = {"cache": DocumentCache, "match": MatchModel, "ngram": CountedNgrams}
+PARTS = {"cache": DocumentCache, "match": MatchModel, "ngram": CountedNgrams,
+         # match models that need a longer (or shorter) repeat before predicting, as PAQ keeps several
+         "match1": lambda vocab, bos: MatchModel(vocab, bos, minlen=1),
+         "match4": lambda vocab, bos: MatchModel(vocab, bos, minlen=4),
+         "match8": lambda vocab, bos: MatchModel(vocab, bos, minlen=8)}
 
 
 class Gate(nn.Module):
