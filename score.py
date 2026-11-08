@@ -6,6 +6,7 @@ answers, so that an interrupted scoring resumes, and the result is added to the 
 
     python score.py runs/original/points/00001.000h --answers data/olmes-answers
     python score.py runs/main/points/00004.000h --core-only    # the model without its parts
+    python score.py runs/main/points/00004.000h --parts cache  # with only some of its parts
 """
 import argparse
 import json
@@ -27,6 +28,7 @@ def main():
     parser.add_argument("--answers", default="data/olmes-answers")
     parser.add_argument("--data", default="data")
     parser.add_argument("--core-only", action="store_true", help="score the model without its parts")
+    parser.add_argument("--parts", nargs="*", default=None, help="score with only these of its parts")
     args = parser.parse_args()
     saved = torch.load(os.path.join(args.point, "scored.pt"), weights_only=False, mmap=True)
     config = dict(saved["config"])
@@ -37,7 +39,8 @@ def main():
         model = OriginalGPT(OriginalConfig(**config))
     model.load_state_dict(saved["model"])
     tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
-    parts = [] if args.core_only else [PARTS[name](tokenizer.vocab, tokenizer.bos) for name in saved["parts"]]
+    names = [] if args.core_only else saved["parts"] if args.parts is None else [n for n in saved["parts"] if n in args.parts]
+    parts = [PARTS[name](tokenizer.vocab, tokenizer.bos) for name in names]
     for part in parts:
         if part.name in saved.get("part_states", {}):
             part.load_state_dict(saved["part_states"][part.name])
@@ -45,7 +48,8 @@ def main():
     gate.load_state_dict(saved["gate"], strict=False)
     reader = Mixture(model, parts, gate) if parts else model
     start = time.time()
-    name = os.path.basename(os.path.normpath(args.answers)) + ("-core" if args.core_only else "")
+    name = os.path.basename(os.path.normpath(args.answers)) + ("-core" if not parts else "" if names == saved["parts"]
+                                                              else "-" + "-".join(names))
     result = score(reader, tokenizer, args.data, args.answers, os.path.join(args.point, name + ".jsonl"))
     record = dict(event="score", hours=round(saved["hours"], 3), model=saved["kind"], parts=[p.name for p in parts],
                   cooldown=saved["cooldown"], answers=name, **result, seconds=round(time.time() - start, 1))
