@@ -122,7 +122,10 @@ def build(name, vocab, args):
         return GPT(GPTConfig(sequence_len=EVAL_LENGTH, vocab_size=vocab, train_length=recipe["length"],
                              ngram_orders=tuple(args.ngram_orders),
                              ngram_rows=args.ngram_rows if args.ngram_orders else 0))
-    return OriginalGPT(OriginalConfig(sequence_len=EVAL_LENGTH, vocab_size=vocab))
+    # the original's own size knob: width = 64 * depth rounded up to heads of 128 (depth 8: width 512, 4 heads)
+    width = -(-64 * args.depth // 128) * 128
+    return OriginalGPT(OriginalConfig(sequence_len=EVAL_LENGTH, vocab_size=vocab, n_layer=args.depth,
+                                      n_head=width // 128, n_kv_head=width // 128, n_embd=width))
 
 
 def parse_mix(entries):
@@ -139,6 +142,7 @@ def main():
     parser.add_argument("--out", default="runs/main")
     parser.add_argument("--data", default="data")
     parser.add_argument("--model", choices=sorted(RECIPES), default="ours")
+    parser.add_argument("--depth", type=int, default=8, help="the original model's depth, which sets its width")
     parser.add_argument("--mix", nargs="+", default=["fineweb-edu:2", "finemath-4plus:1", "common-pile:1"],
                         help="training sources and their weights; fineweb-edu rows are packed best-fit")
     parser.add_argument("--hours", type=float, default=None,

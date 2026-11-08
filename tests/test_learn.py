@@ -36,3 +36,13 @@ def test_the_original_model_caps_its_logits_and_its_two_outputs_agree():
 def test_the_original_windows_halve_the_context_except_every_fourth_and_last_layer():
     model = OriginalGPT(OriginalConfig(sequence_len=2048, vocab_size=64, n_layer=8, n_head=1, n_kv_head=1, n_embd=128))
     assert model.windows == [1024, 1024, 1024, 2048, 1024, 1024, 1024, 2048]
+
+
+def test_the_original_models_depth_sets_its_width_as_the_original_does():
+    from argparse import Namespace
+    from learn import build
+    sizes = {depth: build("original", 8192, Namespace(depth=depth)) for depth in (2, 8)}
+    assert (sizes[2].config.n_embd, sizes[2].config.n_head) == (128, 1)
+    assert (sizes[8].config.n_embd, sizes[8].config.n_head) == (512, 4)
+    assert sum(p.numel() for p in sizes[2].parameters()) == 3_538_980
+    assert sum(p.numel() for p in sizes[8].parameters()) == 50_332_176
