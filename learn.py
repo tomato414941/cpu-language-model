@@ -158,6 +158,7 @@ def main():
     parser.add_argument("--parts", nargs="*", default=[], choices=sorted(PARTS))
     parser.add_argument("--gate-lr", type=float, default=1e-3)
     parser.add_argument("--eval-core", action="store_true", help="also score the model without its parts")
+    parser.add_argument("--eval-each", action="store_true", help="also score the model with each part alone")
     parser.add_argument("--log-steps", type=int, default=200)
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
@@ -320,6 +321,11 @@ def main():
         if parts and args.eval_core:  # the same weights without the parts: what the parts add
             core = score(model, tokenizer, args.data, answers, os.path.join(point, os.path.basename(answers) + "-core.jsonl"))
             result.update({"core_" + name: value for name, value in core.items()})
+        if len(parts) > 1 and args.eval_each:  # what each part adds on its own
+            for part in parts:
+                alone = score(Mixture(model, [part], gate), tokenizer, args.data, answers,
+                              os.path.join(point, f"{os.path.basename(answers)}-{part.name}.jsonl"))
+                result.update({f"{part.name}_{name}": value for name, value in alone.items()})
         record = dict(event="eval", step=state["step"], hours=round(hours, 3),
                       tokens=state["step"] * batch * length * accumulation, model=args.model, parts=args.parts,
                       cooldown=args.cooldown, cooldown_seconds=round(cooled, 1), answers=os.path.basename(answers),

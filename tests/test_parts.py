@@ -86,3 +86,17 @@ def test_mixing_weights_parts_and_rescales_when_one_is_left_out():
     assert math.isclose(mix(weights, [a, b, b]).exp().item(), 0.5 * 0.2 + 0.5 * 0.6, rel_tol=1e-6)
     nan = torch.full((1, 1), float("nan"))
     assert math.isclose(mix(weights, [a, b, nan]).exp().item(), (0.5 * 0.2 + 0.25 * 0.6) / 0.75, rel_tol=1e-6)
+
+
+def test_a_mixture_of_some_of_the_gates_parts_weighs_only_those():
+    gpt = model()
+    cache = DocumentCache(VOCAB, BOS)
+    gate = Gate(32, [Broken(), cache])
+    with torch.no_grad():
+        gate.logits["cache"].bias.fill_(0.0)  # the cache weighs as much as the GPT
+    x = torch.randint(1, VOCAB, (2, 20))
+    with torch.no_grad():
+        alone = Mixture(gpt, [cache], gate)(x)
+        both = Mixture(gpt, [cache], Gate(32, [cache]))
+        both.gate.load_state_dict(gate.state_dict(), strict=False)
+        assert torch.allclose(alone, both(x), atol=1e-6)

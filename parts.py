@@ -117,10 +117,12 @@ class Gate(nn.Module):
             nn.init.zeros_(logit.weight)
             nn.init.constant_(logit.bias, NEW_PART_BIAS)
 
-    def forward(self, hidden, features):
+    def forward(self, hidden, features, names=None):
+        """Log-weights of the GPT and the parts `names` (all of the gate's by default), whose features are given in
+        that order; leaving parts out renormalizes the weights of the rest."""
         logits = [torch.zeros(hidden.shape[:-1])]
         logits += [self.logits[name](torch.cat([hidden, feature], -1))[..., 0]
-                   for name, feature in zip(self.names, features)]
+                   for name, feature in zip(names or self.names, features)]
         return F.log_softmax(torch.stack(logits, -1), -1)
 
 
@@ -162,15 +164,16 @@ class Mixture(nn.Module):
     def __init__(self, core, parts, gate):
         super().__init__()
         self.core, self.parts, self.gate = core, parts, gate
+        self.names = [part.name for part in parts]
 
     def forward(self, idx, targets=None, reduction="mean"):
         if targets is None:
             core, hidden = self.core(idx, hidden=True)
             outputs = part_outputs(self.parts, idx)
-            return mix(self.gate(hidden, [f for _, f in outputs]), [core] + [lp for lp, _ in outputs])
+            return mix(self.gate(hidden, [f for _, f in outputs], self.names), [core] + [lp for lp, _ in outputs])
         losses, hidden = self.core(idx, targets, reduction="none", hidden=True)
         outputs = part_outputs(self.parts, idx, targets)
-        mixed = mix(self.gate(hidden, [f for _, f in outputs]),
+        mixed = mix(self.gate(hidden, [f for _, f in outputs], self.names),
                     [-losses.view(targets.shape)] + [lp for lp, _ in outputs])
         losses = -mixed.reshape(-1)
         if reduction == "none":
