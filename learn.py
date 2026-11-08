@@ -143,6 +143,7 @@ def main():
                         help="training sources and their weights; fineweb-edu rows are packed best-fit")
     parser.add_argument("--hours", type=float, default=None,
                         help="train this many more hours, measure and stop (0: measure where the run stands)")
+    parser.add_argument("--until", type=float, default=None, help="train until this many training hours, measure and stop")
     parser.add_argument("--eval-at", type=float, nargs="*", default=[1 / 6, 0.5, 1, 2, 4, 8, 16, 24],
                         help="training hours at which to measure")
     parser.add_argument("--eval-every", type=float, default=24, help="hours between measurements after --eval-at")
@@ -329,6 +330,8 @@ def main():
     stop = []  # SIGTERM ends the run after the current update, with a checkpoint
     signal.signal(signal.SIGTERM, lambda *_: stop.append(True))
     stop_at = state["seconds"] + args.hours * 3600 if args.hours is not None else math.inf  # 0: measure and stop
+    if args.until is not None:
+        stop_at = min(stop_at, args.until * 3600)
     last_save, losses, mixed_losses, tokens_since, seconds_since = time.time(), [], [], 0, 0.0
     weight_sums = torch.zeros(1 + len(parts))
     gc.collect()
