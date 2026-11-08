@@ -4,6 +4,7 @@ version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
     "numpy>=2.0",
+    "olmes-measure",
     "pyarrow>=21.0.0",
     "requests>=2.34.2",
     "rustbpe>=0.1.0",
@@ -20,6 +21,7 @@ package = false
 
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }
+olmes-measure = { url = "https://github.com/tomato414941/olmes-measure/archive/ba56001a3abe16eeb6292a069b711681dd04dc9b.zip" }
 
 [[tool.uv.index]]
 name = "pytorch-cpu"

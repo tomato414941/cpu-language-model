@@ -183,6 +183,7 @@ version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
     { name = "numpy" },
+    { name = "olmes-measure" },
     { name = "pyarrow" },
     { name = "requests" },
     { name = "rustbpe" },
@@ -200,6 +201,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "numpy", specifier = ">=2.0" },
+    { name = "olmes-measure", url = "https://github.com/tomato414941/olmes-measure/archive/ba56001a3abe16eeb6292a069b711681dd04dc9b.zip" },
     { name = "pyarrow", specifier = ">=21.0.0" },
     { name = "requests", specifier = ">=2.34.2" },
     { name = "rustbpe", specifier = ">=0.1.0" },
@@ -554,6 +556,18 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/98/94/6482ddfa3d312490cb9358f375bf2ad56427dbea8769187158e94d653753/numpy-2.5.4-cp315-cp315t-win_amd64.whl", hash = "sha256:38f47be9f74ab870d2633b5456ae519c43758a8d1fd05342f0ce4ecc034396ee", size = 12890095, upload-time = "2026-10-10T20:05:21.875Z" },
     { url = "https://files.pythonhosted.org/packages/48/7f/c2d1b436b6e7cfebac140c2579a298344b85f2991a2ce5c3615cefb29400/numpy-2.5.4-cp315-cp315t-win_arm64.whl", hash = "sha256:7a14a461d9340f1b46b8648578aed9cdb8b3b018a8fac6c1dde2c9192a01a87f", size = 10883718, upload-time = "2026-10-10T20:05:28.547Z" },
 ]
+
+[[package]]
+name = "olmes-measure"
+version = "0.1.0"
+source = { url = "https://github.com/tomato414941/olmes-measure/archive/ba56001a3abe16eeb6292a069b711681dd04dc9b.zip" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { hash = "sha256:95f6ec9d4f0824705d188afd58b9794ed2cbd41bae84d1787472f86b38207a6b" }
+
+[package.metadata]
+requires-dist = [{ name = "numpy" }]
 
 [[package]]
 name = "packaging"

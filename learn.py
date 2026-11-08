@@ -8,8 +8,8 @@ The learning rates stay at their peak, so a run can stop and go on any number of
 for another hour is the same as training for two. --hours trains that much more, measures and stops; without it, a
 run goes on until it is stopped (SIGTERM stops it after the current update, with a checkpoint).
 
-A run is measured at the training times of --eval-at (hours), then every --eval-every hours, on the fixed OLMES subset
-and FineWeb-Edu's held-out shard. By default the scored weights are a moving average of the dense weights; with
+A run is measured at the training times of --eval-at (hours), then every --eval-every hours, on the line's OLMES
+selection (olmes.py) and FineWeb-Edu's held-out shard. By default the scored weights are a moving average of the dense weights; with
 --cooldown F, a copy trains F times the elapsed time more with the learning rates falling to zero and is scored, and
 the run then goes on from where it stopped. Each measured point keeps its checkpoint (to branch from) and the scored
 weights (to score again on other sets with score.py) in points/; run.json records each start's settings.
@@ -32,10 +32,11 @@ import shutil
 import signal
 import time
 
+import olmes_measure
 import torch
 
 from gpt import GPT, GPTConfig
-from olmes import RC_SUITES, score_rc_task
+from olmes import RC_SUITES, SELECTION, SUITES
 from olmes import evaluate as evaluate_olmes
 from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, Mixture, mix, part_outputs
@@ -88,24 +89,22 @@ def held_out_bpb(model, tokenizer, data, tokens=2 * 524288, batch=4):
     return nats / (math.log(2) * size)
 
 
-def score(reader, tokenizer, data, answers, scores):
-    """A model's scores on a set of OLMES answers (its tasks' scores kept in the file `scores`, so that an interrupted
-    scoring resumes) and on FineWeb-Edu's held-out shard."""
+def score(reader, tokenizer, data, selection, scores):
+    """A model's bits per byte on the BPB suites of an OLMES selection (its tasks' scores kept in the file `scores`, so
+    that an interrupted scoring resumes) and on FineWeb-Edu's held-out shard."""
     reader.eval()
     with torch.no_grad():
-        result = evaluate_olmes(reader, tokenizer.encode, tokenizer.bos, EVAL_LENGTH, answers, scores=scores,
-                                batch_tokens=4096)
+        result = evaluate_olmes(reader, tokenizer.encode, tokenizer.bos, EVAL_LENGTH, selection, SUITES, scores)
         result["val_bpb"] = held_out_bpb(reader, tokenizer, data)
     reader.train()
     return result
 
 
-def score_rc(reader, tokenizer, answers, scores):
-    """A model's accuracy on qa_rc's questions in `answers` (olmes's multiple-choice measures)."""
+def score_rc(reader, tokenizer, selection, scores):
+    """A model's accuracy on qa_rc's questions in an OLMES selection (OLMES's multiple-choice measures)."""
     reader.eval()
     with torch.no_grad():
-        result = evaluate_olmes(reader, tokenizer.encode, tokenizer.bos, EVAL_LENGTH, answers, scores=scores,
-                                batch_tokens=4096, suites=RC_SUITES, task_scorer=score_rc_task)
+        result = evaluate_olmes(reader, tokenizer.encode, tokenizer.bos, EVAL_LENGTH, selection, RC_SUITES, scores)
     reader.train()
     return result
 
@@ -166,7 +165,7 @@ def main():
     parser.add_argument("--eval-at", type=float, nargs="*", default=[1 / 6, 0.5, 1, 2, 4, 8, 16, 24],
                         help="training hours at which to measure")
     parser.add_argument("--eval-every", type=float, default=24, help="hours between measurements after --eval-at")
-    parser.add_argument("--answers", default=None, help="the OLMES answers to score on (default: data/olmes-subset)")
+    parser.add_argument("--selection", default=None, help=f"the OLMES selection to score on (default: data/{SELECTION})")
     parser.add_argument("--cooldown", type=float, default=0.0,
                         help="measure a copy cooled down for this fraction of the elapsed training time")
     parser.add_argument("--average", type=float, default=0.998, help="decay per update of the weights' moving average")
@@ -178,12 +177,14 @@ def main():
     parser.add_argument("--gate-lr", type=float, default=1e-3)
     parser.add_argument("--eval-core", action="store_true", help="also score the model without its parts")
     parser.add_argument("--eval-each", action="store_true", help="also score the model with each part alone")
-    parser.add_argument("--eval-rc", default=None, help="also score accuracy on these qa_rc questions (and the model "
-                        "without its parts with --eval-core)")
+    parser.add_argument("--eval-rc", action="store_true", help="also score accuracy on qa_rc (and the model without "
+                        "its parts with --eval-core)")
     parser.add_argument("--log-steps", type=int, default=200)
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
-    answers = args.answers or os.path.join(args.data, "olmes-subset")
+    selection = args.selection or os.path.join(args.data, SELECTION)
+    olmes_measure.check(selection)  # its name and every file, before hours of training lead to its scoring
+    named = os.path.basename(os.path.normpath(selection))
     recipe = RECIPES[args.model]
     torch.manual_seed(42)
 
@@ -338,23 +339,24 @@ def main():
                         parts=args.parts, gate=gate.state_dict(), hours=hours, cooldown=args.cooldown,
                         part_states={part.name: part.state_dict() for part in parts if hasattr(part, "state_dict")}),
                    os.path.join(point, "scored.pt"))
-        result = score(reader, tokenizer, args.data, answers, os.path.join(point, os.path.basename(answers) + ".jsonl"))
+        # one file of task scores per reader, holding its BPB tasks and its accuracy tasks alike
+        result = score(reader, tokenizer, args.data, selection, os.path.join(point, named + ".jsonl"))
         if parts and args.eval_core:  # the same weights without the parts: what the parts add
-            core = score(model, tokenizer, args.data, answers, os.path.join(point, os.path.basename(answers) + "-core.jsonl"))
+            core = score(model, tokenizer, args.data, selection, os.path.join(point, named + "-core.jsonl"))
             result.update({"core_" + name: value for name, value in core.items()})
         if len(parts) > 1 and args.eval_each:  # what each part adds on its own
             for part in parts:
-                alone = score(Mixture(model, [part], gate), tokenizer, args.data, answers,
-                              os.path.join(point, f"{os.path.basename(answers)}-{part.name}.jsonl"))
+                alone = score(Mixture(model, [part], gate), tokenizer, args.data, selection,
+                              os.path.join(point, f"{named}-{part.name}.jsonl"))
                 result.update({f"{part.name}_{name}": value for name, value in alone.items()})
         if args.eval_rc:
-            result.update(score_rc(reader, tokenizer, args.eval_rc, os.path.join(point, "qa-rc.jsonl")))
+            result.update(score_rc(reader, tokenizer, selection, os.path.join(point, named + ".jsonl")))
             if parts and args.eval_core:
-                core = score_rc(model, tokenizer, args.eval_rc, os.path.join(point, "qa-rc-core.jsonl"))
+                core = score_rc(model, tokenizer, selection, os.path.join(point, named + "-core.jsonl"))
                 result.update({"core_" + name: value for name, value in core.items()})
         record = dict(event="eval", step=state["step"], hours=round(hours, 3),
                       tokens=state["step"] * batch * length * accumulation, model=args.model, parts=args.parts,
-                      cooldown=args.cooldown, cooldown_seconds=round(cooled, 1), answers=os.path.basename(answers),
+                      cooldown=args.cooldown, cooldown_seconds=round(cooled, 1), selection=named,
                       **result, seconds=round(time.time() - start, 1),
                       peak_rss_mb=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024))
         if live is None:
