@@ -1,0 +1,57 @@
+import json
+import math
+
+import torch
+
+from olmes import answer_windows, evaluate
+
+VOCAB = 257  # one token per byte, after the BOS token 0
+
+
+def encode(texts):
+    return [[byte + 1 for byte in text.encode("utf-8")] for text in texts]
+
+
+class Uniform(torch.nn.Module):
+    def forward(self, tokens):
+        return torch.zeros(*tokens.shape, VOCAB)
+
+
+def write_answers(directory, tasks, groups):
+    for name, requests in tasks.items():
+        with open(directory / f"{name}.jsonl", "w") as file:
+            file.writelines(json.dumps(request) + "\n" for request in requests)
+    (directory / "suites.json").write_text(json.dumps(groups))
+
+
+def test_a_uniform_model_scores_log2_vocabulary_bits_per_byte_even_for_rows_longer_than_its_context(tmp_path):
+    tasks = {"short": [{"context": "Q: 2+2?\nA:", "continuation": " 4"}],
+             "long": [{"context": "x" * 50, "continuation": " the long answer"}],
+             "code": [{"context": "def f():", "continuation": "\n    return 1"}]}
+    write_answers(tmp_path, tasks, {"olmo3:base_easy:qa_bpb": ["short"], "olmo3:base_easy:math_bpb": ["long"],
+                                    "olmo3:base_easy:code_bpb": ["code"]})
+    scores = evaluate(Uniform(), encode, 0, 16, str(tmp_path), batch_tokens=40)
+    for value in scores.values():
+        assert abs(value - math.log2(VOCAB)) < 1e-6  # the logits are float32
+
+
+def test_windows_predict_every_answer_token_once_within_the_context():
+    for length, answer, context in [(10, 3, 16), (50, 16, 16), (50, 5, 16), (4096, 700, 2048), (33, 33, 8)]:
+        predicted = []
+        for start, end, first in answer_windows(length, answer, context):
+            assert end - start <= context and start <= first
+            predicted += range(first, end)
+        assert sorted(predicted) == list(range(length - answer, length))
+
+
+def test_evaluation_reuses_the_task_scores_already_written_and_nests_groups_as_listed(tmp_path):
+    answers = tmp_path / "answers"
+    answers.mkdir()
+    write_answers(answers, {"a": [], "b": [], "c": []},
+                  {"olmo3:base_easy:qa_bpb": ["a"], "olmo3:base_easy:math_bpb": ["a", "b"],
+                   "olmo3:base_easy:code_bpb": ["c", "group"], "group": ["a", "b"]})
+    scores = tmp_path / "scores.jsonl"
+    scores.write_text("".join(json.dumps({"task": task, "bpb": bpb}) + "\n" for task, bpb in
+                              [("a", 1.0), ("b", 2.0), ("c", 4.0)]))
+    assert evaluate(None, encode, 0, 16, str(answers), scores=str(scores)) == \
+        {"qa_bpb": 1.0, "math_bpb": 1.5, "code_bpb": 2.75}
