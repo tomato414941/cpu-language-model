@@ -13,8 +13,8 @@ def encode(texts):
 
 
 class Uniform(torch.nn.Module):
-    def forward(self, tokens):
-        return torch.zeros(*tokens.shape, VOCAB)
+    def forward(self, tokens, targets, reduction="none"):
+        return torch.where(targets >= 0, math.log(VOCAB), 0.0).view(-1)
 
 
 def write_answers(directory, tasks, groups):
@@ -55,3 +55,23 @@ def test_evaluation_reuses_the_task_scores_already_written_and_nests_groups_as_l
                               [("a", 1.0), ("b", 2.0), ("c", 4.0)]))
     assert evaluate(None, encode, 0, 16, str(answers), scores=str(scores)) == \
         {"qa_bpb": 1.0, "math_bpb": 1.5, "code_bpb": 2.75}
+
+
+def test_the_answers_log_likelihood_is_what_the_models_distribution_gives_its_tokens():
+    from gpt import GPT, GPTConfig
+    from olmes import answer_log_likelihoods
+    torch.manual_seed(0)
+    model = GPT(GPTConfig(sequence_len=64, vocab_size=64, n_layer=2, n_embd=32, short_window=8, train_length=16,
+                          head_group=16))
+    model.init_weights()
+    with torch.no_grad():
+        for block in model.transformer.h:
+            block.attn.c_proj.weight.normal_(0, 0.1)
+            block.mlp.c_proj.weight.normal_(0, 0.1)
+    rows = [(torch.randint(1, 64, (n + 1,)), answer) for n, answer in [(12, 3), (30, 5), (7, 7)]]
+    expected = []
+    for tokens, answer in rows:
+        logp = model(tokens[None, :-1])[0]
+        expected.append(sum(logp[i, tokens[i + 1]].item() for i in range(len(tokens) - 1 - answer, len(tokens) - 1)))
+    got = answer_log_likelihoods(model, rows, 0, 64, batch_tokens=40)
+    assert all(abs(a - b) < 1e-4 for a, b in zip(got, expected))

@@ -92,9 +92,11 @@ def answer_windows(length, answer, context):
 
 @torch.no_grad()
 def answer_log_likelihoods(model, rows, pad, context, batch_tokens):
-    """The log-likelihood in nats that the model gives each answer: the sum over its tokens of the log-softmax of the
-    logits that predict them. Windows are read longest first, in batches of about batch_tokens tokens padded at the
-    end; `model(tokens)` returns the logits at every position."""
+    """The log-likelihood in nats that the model gives each answer: the sum over its tokens of the log-probability
+    that the model gives them, as the log-softmax of olmes's logits does. Windows are read longest first, in batches of
+    about batch_tokens tokens padded at the end. `model(tokens, targets, reduction="none")` returns the loss in nats of
+    every target, 0 where the target is -1; asking only for the answers' targets spares a model with parts the
+    distributions over the whole vocabulary."""
     windows = sorted(((index, *window) for index, (tokens, answer) in enumerate(rows)
                       for window in answer_windows(len(tokens) - 1, answer, context)),
                      key=lambda window: window[2] - window[1], reverse=True)
@@ -113,10 +115,11 @@ def answer_log_likelihoods(model, rows, pad, context, batch_tokens):
             positions.append(torch.arange(first - start, end - start))
             targets.append(tokens[first + 1:end + 1])
             owners.append(torch.full((end - first,), index))
-        logits = model(inputs).float()
-        picked = logits[torch.cat(lines), torch.cat(positions)].log_softmax(-1)
-        chosen = picked.gather(1, torch.cat(targets)[:, None])[:, 0]
-        sums.index_add_(0, torch.cat(owners), chosen.double())
+        lines, positions = torch.cat(lines), torch.cat(positions)
+        wanted = torch.full((len(batch), longest), -1, dtype=torch.long)
+        wanted[lines, positions] = torch.cat(targets)
+        losses = model(inputs, wanted, reduction="none").view(len(batch), longest).double()
+        sums.index_add_(0, torch.cat(owners), -losses[lines, positions])
     return sums.tolist()
 
 
