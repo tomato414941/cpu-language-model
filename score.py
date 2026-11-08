@@ -5,6 +5,7 @@ or averaged), the model's kind and settings, and its parts. The tasks' scores go
 answers, so that an interrupted scoring resumes, and the result is added to the point's scores.jsonl.
 
     python score.py runs/original/points/00001.000h --answers data/olmes-answers
+    python score.py runs/main/points/00004.000h --core-only    # the model without its parts
 """
 import argparse
 import json
@@ -25,6 +26,7 @@ def main():
     parser.add_argument("point")
     parser.add_argument("--answers", default="data/olmes-answers")
     parser.add_argument("--data", default="data")
+    parser.add_argument("--core-only", action="store_true", help="score the model without its parts")
     args = parser.parse_args()
     saved = torch.load(os.path.join(args.point, "scored.pt"), weights_only=False, mmap=True)
     config = dict(saved["config"])
@@ -35,14 +37,14 @@ def main():
         model = OriginalGPT(OriginalConfig(**config))
     model.load_state_dict(saved["model"])
     tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
-    parts = [PARTS[name](tokenizer.vocab, tokenizer.bos) for name in saved["parts"]]
+    parts = [] if args.core_only else [PARTS[name](tokenizer.vocab, tokenizer.bos) for name in saved["parts"]]
     gate = Gate(model.config.n_embd, parts)
-    gate.load_state_dict(saved["gate"])
+    gate.load_state_dict(saved["gate"], strict=False)
     reader = Mixture(model, parts, gate) if parts else model
     start = time.time()
-    name = os.path.basename(os.path.normpath(args.answers))
+    name = os.path.basename(os.path.normpath(args.answers)) + ("-core" if args.core_only else "")
     result = score(reader, tokenizer, args.data, args.answers, os.path.join(args.point, name + ".jsonl"))
-    record = dict(event="score", hours=round(saved["hours"], 3), model=saved["kind"], parts=saved["parts"],
+    record = dict(event="score", hours=round(saved["hours"], 3), model=saved["kind"], parts=[p.name for p in parts],
                   cooldown=saved["cooldown"], answers=name, **result, seconds=round(time.time() - start, 1))
     with open(os.path.join(args.point, "scores.jsonl"), "a") as file:
         file.write(json.dumps(record) + "\n")
