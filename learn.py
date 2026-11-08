@@ -10,6 +10,10 @@ of its dense weights on the fixed OLMES subset and on FineWeb-Edu's held-out sha
 the batch used, with one Adagrad accumulator per row. Resuming a checkpoint without tables adds them at zero, which
 leaves the model's predictions unchanged.
 
+--parts adds parts that predict beside the GPT, mixed by a gate (parts.py). The GPT keeps learning from its own loss
+alone, and the gate learns from the mixture's, so parts can be added and removed while the model keeps learning; the
+scores are then the mixture's.
+
     python learn.py --out runs/main
     python learn.py --out runs/table --ngram-orders 2 3 --hours 1   # train one more hour, score and stop
 """
@@ -26,6 +30,7 @@ import torch
 
 from gpt import GPT, GPTConfig
 from olmes import evaluate as evaluate_olmes
+from parts import PARTS, Gate, Mixture, mix, part_outputs
 from stream import best_fit_rows, held_out, mixture, packed_rows, source
 from tokenizer import Tokenizer
 
@@ -69,34 +74,42 @@ def held_out_bpb(model, tokenizer, data, tokens=2 * 524288, batch=4):
     return nats / (math.log(2) * size)
 
 
-def evaluate(model, dense, average, tokenizer, args, state):
-    """Score the model with the moving average in place of its dense weights; the tables are read as they are."""
+def evaluate(model, dense, average, parts, gate, tokenizer, args, state):
+    """Score the model (with its parts, if any) with the moving average in place of the GPT's dense weights; the tables
+    and the gate are read as they are. With --eval-core, the GPT alone is scored too."""
     live = [p.detach().clone() for p in dense]
     with torch.no_grad():
         for parameter, value in zip(dense, average):
             parameter.copy_(value)
     model.eval()
     start = time.time()
+    record = dict(event="eval", step=state["step"], hours=round(state["seconds"] / 3600, 3),
+                  tokens=state["step"] * BATCH * LENGTH * ACCUMULATION, parts=[part.name for part in parts])
+    readers = [("", Mixture(model, parts, gate) if parts else model)]
+    if parts and args.eval_core:
+        readers.append(("core_", model))
     try:
         os.makedirs(os.path.join(args.out, "olmes"), exist_ok=True)
-        scores = evaluate_olmes(model, tokenizer.encode, tokenizer.bos, EVAL_LENGTH,
-                                os.path.join(args.data, "olmes-subset"),
-                                scores=os.path.join(args.out, "olmes", f"{state['step']}.jsonl"))
-        val_bpb = held_out_bpb(model, tokenizer, args.data)
+        for prefix, reader in readers:
+            scores = evaluate_olmes(reader, tokenizer.encode, tokenizer.bos, EVAL_LENGTH,
+                                    os.path.join(args.data, "olmes-subset"),
+                                    scores=os.path.join(args.out, "olmes", f"{state['step']}{'-' + prefix[:-1] if prefix else ''}.jsonl"),
+                                    batch_tokens=4096 if reader is not model else 8192)
+            record.update({prefix + name: value for name, value in scores.items()})
+            record[prefix + "val_bpb"] = held_out_bpb(reader, tokenizer, args.data)
     finally:
         with torch.no_grad():
             for parameter, value in zip(dense, live):
                 parameter.copy_(value)
         model.train()
-    return dict(event="eval", step=state["step"], hours=round(state["seconds"] / 3600, 3),
-                tokens=state["step"] * BATCH * LENGTH * ACCUMULATION, **scores, val_bpb=val_bpb,
-                seconds=round(time.time() - start, 1),
-                peak_rss_mb=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024))
+    record.update(seconds=round(time.time() - start, 1),
+                  peak_rss_mb=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024))
+    return record
 
 
-def save(path, model, optimizer, tables, average, state):
+def save(path, model, optimizer, tables, gate, average, state):
     torch.save(dict(model=model.state_dict(), optimizer=optimizer.state_dict(), average=average, state=state,
-                    table_sums=[table.sums for table in tables]), path + ".part")
+                    table_sums=[table.sums for table in tables], gate=gate.state_dict()), path + ".part")
     os.replace(path + ".part", path)
 
 
@@ -112,6 +125,9 @@ def main():
     parser.add_argument("--ngram-orders", type=int, nargs="*", default=[])
     parser.add_argument("--ngram-rows", type=int, default=1 << 19)
     parser.add_argument("--ngram-lr", type=float, default=0.01)
+    parser.add_argument("--parts", nargs="*", default=[], choices=sorted(PARTS))
+    parser.add_argument("--gate-lr", type=float, default=1e-3)
+    parser.add_argument("--eval-core", action="store_true", help="also score the GPT without its parts")
     parser.add_argument("--log-steps", type=int, default=200)
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
@@ -126,6 +142,9 @@ def main():
         if group["kind"] == "muon":
             group["momentum"] = MUON_MOMENTUM
     tables = [RowAdagrad(table.weight, args.ngram_lr) for table in model.ngrams]
+    parts = [PARTS[name](tokenizer.vocab, tokenizer.bos) for name in args.parts]
+    gate = Gate(model.config.n_embd, parts)
+    gate_optimizer = torch.optim.AdamW(gate.parameters(), lr=args.gate_lr, weight_decay=0.0) if parts else None
     dense = model.dense_parameters()
     average = [parameter.detach().clone() for parameter in dense]
     state = dict(step=0, seconds=0.0, consumed={name: 0 for name in SOURCES}, next_eval=args.first_eval_minutes * 60)
@@ -138,6 +157,7 @@ def main():
         optimizer.load_state_dict(saved["optimizer"])
         for table, sums in zip(tables, saved.get("table_sums", [])):
             table.sums = sums.clone()
+        gate.load_state_dict(saved.get("gate", {}), strict=False)  # parts new to the checkpoint start near zero
         average, state = [value.clone() for value in saved["average"]], saved["state"]
         del saved
         print(f"resumed at step {state['step']} after {state['seconds'] / 3600:.2f} h"
@@ -161,12 +181,13 @@ def main():
 
     def checkpoint_now():
         state["consumed"] = {name: stream.consumed for name, stream in streams.items()}
-        save(checkpoint, model, optimizer, tables, average, state)
+        save(checkpoint, model, optimizer, tables, gate, average, state)
         return time.time()
 
     stop = []  # SIGTERM ends the run after the current update, with a checkpoint
     signal.signal(signal.SIGTERM, lambda *_: stop.append(True))
-    last_save, losses, tokens_since, seconds_since = time.time(), [], 0, 0.0
+    last_save, losses, mixed_losses, tokens_since, seconds_since = time.time(), [], [], 0, 0.0
+    weight_sums, weight_count = torch.zeros(1 + len(parts)), 0
     gc.collect()
     gc.freeze()
     gc.disable()
@@ -174,7 +195,7 @@ def main():
         finished = state["seconds"] >= stop_at
         if state["seconds"] >= state["next_eval"] or finished:
             checkpoint_now()  # an interrupted evaluation resumes at this step, from the task scores already written
-            record = evaluate(model, dense, average, tokenizer, args, state)
+            record = evaluate(model, dense, average, parts, gate, tokenizer, args, state)
             write(record)
             print(json.dumps(record), flush=True)
             hour = args.eval_hours * 3600
@@ -185,15 +206,33 @@ def main():
                 write(dict(event="stop", step=state["step"], hours=round(state["seconds"] / 3600, 4)))
                 return
         start = time.time()
-        total = 0.0
+        total = mixed_total = 0.0
         for _ in range(ACCUMULATION):
             x, y = next(batches)
-            loss = model(x, y) / ACCUMULATION
+            if not parts:
+                loss = model(x, y) / ACCUMULATION
+                loss.backward()
+                total += loss.item()
+                continue
+            losses, hidden = model(x, y, reduction="none", hidden=True)
+            loss = losses.mean() / ACCUMULATION  # the GPT learns from its own loss alone
             loss.backward()
             total += loss.item()
+            with torch.no_grad():
+                outputs = part_outputs(parts, x, y)
+            weights = gate(hidden.detach(), [feature for _, feature in outputs])
+            mixed = -mix(weights, [-losses.detach().view(y.shape)] + [lp for lp, _ in outputs]).mean() / ACCUMULATION
+            mixed.backward()  # only the gate learns from the mixture
+            mixed_total += mixed.item()
+            weight_sums += weights.detach().exp().mean((0, 1))
+            weight_count += 1
         optimizer.step()
         for table in tables:
             table.step()
+        if parts:
+            gate_optimizer.step()
+            gate.zero_grad(set_to_none=True)
+            mixed_losses.append(mixed_total)
         model.zero_grad(set_to_none=True)
         with torch.no_grad():
             torch._foreach_lerp_(average, [p.detach() for p in dense], 1 - args.average)
@@ -211,8 +250,13 @@ def main():
                           loss=round(sum(losses) / len(losses), 4), tokens_per_second=round(tokens_since / seconds_since))
             if tables:
                 record["table_rows_used"] = [int((table.sums > 0).sum()) for table in tables]
+            if parts:
+                record["mixed_loss"] = round(sum(mixed_losses) / len(mixed_losses), 4)
+                record["weights"] = dict(zip(["gpt"] + gate.names,
+                                             [round(w, 4) for w in (weight_sums / weight_count).tolist()]))
             write(record)
-            losses, tokens_since, seconds_since = [], 0, 0.0
+            losses, mixed_losses, tokens_since, seconds_since = [], [], 0, 0.0
+            weight_sums, weight_count = torch.zeros(1 + len(parts)), 0
         if state["step"] % 5000 == 0:
             gc.collect()
         if stop:
