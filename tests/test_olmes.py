@@ -75,3 +75,56 @@ def test_the_answers_log_likelihood_is_what_the_models_distribution_gives_its_to
         expected.append(sum(logp[i, tokens[i + 1]].item() for i in range(len(tokens) - 1 - answer, len(tokens) - 1)))
     got = answer_log_likelihoods(model, rows, 0, 64, batch_tokens=40)
     assert all(abs(a - b) < 1e-4 for a, b in zip(got, expected))
+
+
+class Favors(torch.nn.Module):
+    """Every position gives the byte `favored` (token favored + 1) most of the probability."""
+
+    def __init__(self, favored):
+        super().__init__()
+        self.favored = favored
+
+    def forward(self, tokens, targets=None, reduction="none"):
+        logits = torch.zeros(*tokens.shape, VOCAB)
+        logits[..., self.favored + 1] = 5.0
+        logp = logits.log_softmax(-1)
+        if targets is None:
+            return logp
+        return torch.where(targets >= 0, -logp.gather(-1, targets.clamp(min=0)[..., None])[..., 0], 0.0).view(-1)
+
+
+def write_rc(directory, name, docs):
+    with open(directory / f"{name}.jsonl", "w") as file:
+        file.writelines(json.dumps(doc) + "\n" for doc in docs)
+
+
+def question(metric, label, continuations, uncond=None):
+    doc = dict(doc_id=0, label=label, metric=metric,
+               choices=[{"context": "Q? A:", "continuation": c} for c in continuations])
+    if uncond is not None:
+        doc["uncond"] = [{"context": "A:", "continuation": c} for c in uncond]
+    return doc
+
+
+def test_accuracy_follows_each_tasks_measure_as_olmes_does():
+    from olmes import score_rc_task
+    import tempfile, pathlib
+    with tempfile.TemporaryDirectory() as root:
+        root = pathlib.Path(root)
+        model = Favors(ord("a"))
+        cases = [
+            # the raw log-likelihood prefers the shorter choice
+            ("raw", question("acc_raw", 1, [" aaaa", " a"]), 1.0),
+            # per character, " a" and " aaaa" differ only by the leading space's share; the longer is better here
+            ("per_char", question("acc_per_char", 0, [" aaaa", " a"]), 1.0),
+            # per token with one byte per token, the same as per character
+            ("per_token", question("acc_per_token", 1, [" aaaa", " a"]), 0.0),
+            # subtracting the likelihood without the question cancels everything: the first of equals wins
+            ("uncond", question("acc_uncond", 0, [" b", " a"], uncond=[" b", " a"]), 1.0),
+            # the favored byte is what the model would generate, another one is not
+            ("greedy_yes", question("greedy_acc", 0, ["aaa"]), 1.0),
+            ("greedy_no", question("greedy_acc", 0, ["aba"]), 0.0),
+        ]
+        for name, doc, expected in cases:
+            write_rc(root, name, [doc])
+            assert score_rc_task(model, encode, 0, root / f"{name}.jsonl", 16) == expected, name

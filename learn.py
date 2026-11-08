@@ -35,6 +35,7 @@ import time
 import torch
 
 from gpt import GPT, GPTConfig
+from olmes import RC_SUITES, score_rc_task
 from olmes import evaluate as evaluate_olmes
 from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, Mixture, mix, part_outputs
@@ -95,6 +96,16 @@ def score(reader, tokenizer, data, answers, scores):
         result = evaluate_olmes(reader, tokenizer.encode, tokenizer.bos, EVAL_LENGTH, answers, scores=scores,
                                 batch_tokens=4096)
         result["val_bpb"] = held_out_bpb(reader, tokenizer, data)
+    reader.train()
+    return result
+
+
+def score_rc(reader, tokenizer, answers, scores):
+    """A model's accuracy on qa_rc's questions in `answers` (olmes's multiple-choice measures)."""
+    reader.eval()
+    with torch.no_grad():
+        result = evaluate_olmes(reader, tokenizer.encode, tokenizer.bos, EVAL_LENGTH, answers, scores=scores,
+                                batch_tokens=4096, suites=RC_SUITES, task_scorer=score_rc_task)
     reader.train()
     return result
 
@@ -163,6 +174,8 @@ def main():
     parser.add_argument("--gate-lr", type=float, default=1e-3)
     parser.add_argument("--eval-core", action="store_true", help="also score the model without its parts")
     parser.add_argument("--eval-each", action="store_true", help="also score the model with each part alone")
+    parser.add_argument("--eval-rc", default=None, help="also score accuracy on these qa_rc questions (and the model "
+                        "without its parts with --eval-core)")
     parser.add_argument("--log-steps", type=int, default=200)
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
@@ -330,6 +343,11 @@ def main():
                 alone = score(Mixture(model, [part], gate), tokenizer, args.data, answers,
                               os.path.join(point, f"{os.path.basename(answers)}-{part.name}.jsonl"))
                 result.update({f"{part.name}_{name}": value for name, value in alone.items()})
+        if args.eval_rc:
+            result.update(score_rc(reader, tokenizer, args.eval_rc, os.path.join(point, "qa-rc.jsonl")))
+            if parts and args.eval_core:
+                core = score_rc(model, tokenizer, args.eval_rc, os.path.join(point, "qa-rc-core.jsonl"))
+                result.update({"core_" + name: value for name, value in core.items()})
         record = dict(event="eval", step=state["step"], hours=round(hours, 3),
                       tokens=state["step"] * batch * length * accumulation, model=args.model, parts=args.parts,
                       cooldown=args.cooldown, cooldown_seconds=round(cooled, 1), answers=os.path.basename(answers),
