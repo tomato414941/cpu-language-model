@@ -157,6 +157,7 @@ def main():
     parser.add_argument("--ngram-lr", type=float, default=0.01)
     parser.add_argument("--parts", nargs="*", default=[], choices=sorted(PARTS))
     parser.add_argument("--gate-lr", type=float, default=1e-3)
+    parser.add_argument("--eval-core", action="store_true", help="also score the model without its parts")
     parser.add_argument("--log-steps", type=int, default=200)
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
@@ -307,6 +308,9 @@ def main():
                         parts=args.parts, gate=gate.state_dict(), hours=hours, cooldown=args.cooldown),
                    os.path.join(point, "scored.pt"))
         result = score(reader, tokenizer, args.data, answers, os.path.join(point, os.path.basename(answers) + ".jsonl"))
+        if parts and args.eval_core:  # the same weights without the parts: what the parts add
+            core = score(model, tokenizer, args.data, answers, os.path.join(point, os.path.basename(answers) + "-core.jsonl"))
+            result.update({"core_" + name: value for name, value in core.items()})
         record = dict(event="eval", step=state["step"], hours=round(hours, 3),
                       tokens=state["step"] * batch * length * accumulation, model=args.model, parts=args.parts,
                       cooldown=args.cooldown, cooldown_seconds=round(cooled, 1), answers=os.path.basename(answers),
