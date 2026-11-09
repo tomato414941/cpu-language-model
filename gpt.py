@@ -23,8 +23,9 @@ class GPTConfig:
     n_head: int = 1
     n_kv_head: int = 1
     n_embd: int = 128
-    window_pattern: str = "S"  # L = the whole sequence, S = short_window earlier tokens
+    window_pattern: str = "S"  # L = long_window earlier tokens, S = short_window earlier tokens
     short_window: int = 160
+    long_window: int = 0       # 0: the whole sequence
     train_length: int = 256    # inputs longer than this are attended in chunks of 128 queries
     mlp_ratio: int = 2
     mlp: str = "relu2"         # relu2: squared ReLU, mlp_ratio * n_embd wide; swiglu: SiLU-gated, n_embd wide
@@ -230,7 +231,8 @@ class GPT(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.config = config
-        long_window, short_window = config.sequence_len, min(config.sequence_len, config.short_window)
+        long_window = min(config.sequence_len, config.long_window or config.sequence_len)
+        short_window = min(config.sequence_len, config.short_window)
         pattern = config.window_pattern.upper()
         self.windows = [long_window if pattern[i % len(pattern)] == "L" else short_window
                         for i in range(config.n_layer)]

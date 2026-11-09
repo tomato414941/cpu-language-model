@@ -171,12 +171,15 @@ def build(name, vocab, args):
     recipe = RECIPES[name]
     if name != "original":
         heads = max(1, args.width // 128)  # heads of 128 dimensions, one head below that
+        architecture = recipe.get("architecture", lambda width: {})(args.width)
+        if args.window_pattern:
+            architecture.update(window_pattern=args.window_pattern, long_window=args.long_window)
+        # windows shorter than a row are attended in chunks of 128 queries above the recipe's row length
         return GPT(GPTConfig(sequence_len=EVAL_LENGTH, vocab_size=vocab, train_length=recipe["length"],
                              n_layer=args.layers, n_embd=args.width, n_head=heads, n_kv_head=heads,
                              ngram_orders=tuple(args.ngram_orders),
                              ngram_rows=args.ngram_rows if args.ngram_orders else 0,
-                             ngram_width=args.ngram_width if args.ngram_orders else 0,
-                             **recipe.get("architecture", lambda width: {})(args.width)))
+                             ngram_width=args.ngram_width if args.ngram_orders else 0, **architecture))
     # the original's own size knob: width = 64 * depth rounded up to heads of 128 (depth 8: width 512, 4 heads)
     width = -(-64 * args.depth // 128) * 128
     return OriginalGPT(OriginalConfig(sequence_len=EVAL_LENGTH, vocab_size=vocab, n_layer=args.depth,
@@ -200,6 +203,11 @@ def main():
     parser.add_argument("--depth", type=int, default=8, help="the original model's depth, which sets its width")
     parser.add_argument("--layers", type=int, default=4, help="the line's model's layers")
     parser.add_argument("--width", type=int, default=128, help="the line's model's width")
+    parser.add_argument("--length", type=int, default=None,
+                        help="tokens per training row (default: the recipe's), with as many tokens per update")
+    parser.add_argument("--window-pattern", default=None,
+                        help="each layer's attention window, repeated: S = the recipe's short one, L = --long-window")
+    parser.add_argument("--long-window", type=int, default=0, help="the L layers' window (0: everything read)")
     parser.add_argument("--mix", nargs="+", default=["fineweb-edu:2", "finemath-4plus:1", "common-pile:1"],
                         help="training sources and their weights; fineweb-edu rows are packed best-fit")
     parser.add_argument("--hours", type=float, default=None,
@@ -290,10 +298,14 @@ def main():
                                    step=state["step"], hours=state["seconds"] / 3600)) + "\n")
     print(f"{args.model}: {sum(p.numel() for p in dense):,} dense parameters, "
           f"{sum(table.weight.numel() for table in model.ngrams):,} in n-gram tables; "
-          f"{model.estimate_flops(recipe['length']):.3e} FLOPs per token", flush=True)
+          f"{model.estimate_flops(args.length or recipe['length']):.3e} FLOPs per token", flush=True)
 
     sources = parse_mix(args.mix)
     batch, length, accumulation = recipe["batch"], recipe["length"], recipe["accumulation"]
+    if args.length:  # the same tokens per microbatch in rows of another length
+        if batch * length % args.length:
+            raise ValueError(f"rows of {args.length} do not divide {batch * length} tokens per microbatch")
+        batch, length = batch * length // args.length, args.length
     loop = {}
 
     def start_streams():

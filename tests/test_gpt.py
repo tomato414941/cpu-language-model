@@ -49,6 +49,15 @@ def test_each_prediction_reads_only_the_tokens_before_it(changes):
     assert not torch.allclose(model(x)[:, 25:], model(changed)[:, 25:], atol=1e-5)
 
 
+def test_a_long_window_reads_no_further_back_than_its_length():
+    model = tiny(n_layer=1, window_pattern="L", long_window=8, train_length=64)
+    x = torch.randint(0, 64, (1, 40))
+    far, near = x.clone(), x.clone()
+    far[0, 30], near[0, 33] = (x[0, 30] + 1) % 64, (x[0, 33] + 1) % 64
+    assert torch.allclose(model(far)[0, 39], model(x)[0, 39], atol=1e-6)  # 9 tokens back
+    assert not torch.allclose(model(near)[0, 39], model(x)[0, 39], atol=1e-6)  # 6 tokens back
+
+
 def test_the_hybrid_learns_with_its_optimizer():
     model = tiny(**HYBRID)
     optimizer = model.setup_optimizer(unembedding_lr=0.004, embedding_lr=0.3, matrix_lr=0.02, weight_decay=0.0,
