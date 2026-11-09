@@ -104,22 +104,25 @@ def held_out_bpb(model, tokenizer, data, tokens=2 * 524288, batch=4):
     return nats / (math.log(2) * size)
 
 
-def score(reader, tokenizer, data, selection, scores):
+def score(reader, tokenizer, data, selection, scores, context=EVAL_LENGTH):
     """A model's bits per byte on the BPB suites of an OLMES selection (its tasks' scores kept in the file `scores`, so
-    that an interrupted scoring resumes) and on FineWeb-Edu's held-out shard."""
+    that an interrupted scoring resumes) and on FineWeb-Edu's held-out shard. With a shorter `context`, the model reads
+    at most that many tokens before each answer token, and the held-out shard (read in rows of EVAL_LENGTH) is left
+    out."""
     reader.eval()
     with torch.no_grad():
-        result = evaluate_olmes(reader, tokenizer.encode, tokenizer.bos, EVAL_LENGTH, selection, SUITES, scores)
-        result["val_bpb"] = held_out_bpb(reader, tokenizer, data)
+        result = evaluate_olmes(reader, tokenizer.encode, tokenizer.bos, context, selection, SUITES, scores)
+        if context == EVAL_LENGTH:
+            result["val_bpb"] = held_out_bpb(reader, tokenizer, data)
     reader.train()
     return result
 
 
-def score_rc(reader, tokenizer, selection, scores):
+def score_rc(reader, tokenizer, selection, scores, context=EVAL_LENGTH):
     """A model's accuracy on qa_rc's questions in an OLMES selection (OLMES's multiple-choice measures)."""
     reader.eval()
     with torch.no_grad():
-        result = evaluate_olmes(reader, tokenizer.encode, tokenizer.bos, EVAL_LENGTH, selection, RC_SUITES, scores)
+        result = evaluate_olmes(reader, tokenizer.encode, tokenizer.bos, context, selection, RC_SUITES, scores)
     reader.train()
     return result
 

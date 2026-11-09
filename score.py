@@ -10,6 +10,7 @@ point's scores.jsonl.
     python score.py runs/main/points/00004.000h --rc           # accuracy on qa_rc
     python score.py runs/main/points/00004.000h --core-only    # the model without its parts
     python score.py runs/main/points/00004.000h --parts cache  # with only some of its parts
+    python score.py runs/main/points/00004.000h --context 256  # reading at most 256 tokens before each answer token
 """
 import argparse
 import json
@@ -19,7 +20,7 @@ import time
 import olmes_measure
 
 from gpt import GPT, GPTConfig
-from learn import load_scored, score, score_rc
+from learn import EVAL_LENGTH, load_scored, score, score_rc
 from olmes import SELECTION
 from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, Mixture
@@ -34,6 +35,8 @@ def main():
     parser.add_argument("--data", default="data")
     parser.add_argument("--core-only", action="store_true", help="score the model without its parts")
     parser.add_argument("--parts", nargs="*", default=None, help="score with only these of its parts")
+    parser.add_argument("--context", type=int, default=EVAL_LENGTH,
+                        help="the most tokens read before each answer token (shorter ones leave out val_bpb)")
     args = parser.parse_args()
     saved = load_scored(args.point)
     config = dict(saved["config"])
@@ -57,11 +60,16 @@ def main():
     olmes_measure.check(selection)
     named = os.path.basename(os.path.normpath(selection))
     # the same file of task scores as learn.py's for the same parts, which holds BPB and accuracy tasks alike
-    scores = named + ("-core" if not parts else "" if names == saved["parts"] else "-" + "-".join(names)) + ".jsonl"
-    scorer = score_rc if args.rc else lambda *a: score(a[0], a[1], args.data, *a[2:])
+    scores = (named + ("-core" if not parts else "" if names == saved["parts"] else "-" + "-".join(names))
+              + ("" if args.context == EVAL_LENGTH else f"-context{args.context}") + ".jsonl")
+    if args.rc:
+        scorer = lambda *a: score_rc(*a, context=args.context)
+    else:
+        scorer = lambda *a: score(a[0], a[1], args.data, *a[2:], context=args.context)
     result = scorer(reader, tokenizer, selection, os.path.join(args.point, scores))
     record = dict(event="score", hours=round(saved["hours"], 3), model=saved["kind"], parts=[p.name for p in parts],
-                  cooldown=saved["cooldown"], selection=named, **result, seconds=round(time.time() - start, 1))
+                  cooldown=saved["cooldown"], selection=named, context=args.context, **result,
+                  seconds=round(time.time() - start, 1))
     with open(os.path.join(args.point, "scores.jsonl"), "a") as file:
         file.write(json.dumps(record) + "\n")
     print(json.dumps(record), flush=True)
