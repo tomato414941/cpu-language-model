@@ -73,7 +73,7 @@ def write_code(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("directory", type=Path, help="the run's directory; its name names the run")
-    parser.add_argument("--budget", type=float, default=2.0, help="the most the run may spend on machines, in euros")
+    parser.add_argument("--budget", type=float, default=2.0, help="the most the run may spend on machines, in dollars")
     parser.add_argument("learn", nargs=argparse.REMAINDER, help="learn.py's arguments, after --")
     args = parser.parse_args()
     learn_args = args.learn[1:] if args.learn[:1] == ["--"] else args.learn
