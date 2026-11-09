@@ -74,6 +74,12 @@ class RowAdagrad:
         self.weight.grad = None
 
 
+def resident_mb():
+    """The memory that the process holds now, in MB."""
+    with open("/proc/self/statm") as file:
+        return int(file.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") // 2**20
+
+
 @torch.no_grad()
 def held_out_bpb(model, tokenizer, data, tokens=2 * 524288, batch=4):
     """Bits per byte on the first `tokens` targets of FineWeb-Edu's held-out shard, read in rows of EVAL_LENGTH."""
@@ -402,7 +408,8 @@ def main():
         if state["step"] % args.log_steps == 0:
             record = dict(event="train", step=state["step"], hours=round(state["seconds"] / 3600, 4),
                           tokens=state["step"] * batch * length * accumulation,
-                          loss=round(sum(losses) / len(losses), 4), tokens_per_second=round(tokens_since / seconds_since))
+                          loss=round(sum(losses) / len(losses), 4), tokens_per_second=round(tokens_since / seconds_since),
+                          rss_mb=resident_mb())
             if tables:
                 record["table_rows_used"] = [int((table.sums > 0).sum()) for table in tables]
             if parts:

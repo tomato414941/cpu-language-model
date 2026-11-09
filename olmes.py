@@ -14,8 +14,8 @@ The scores are olmes-measure's: its rows, its windows and its formulas. Only the
 reader takes a model's logits at every position, while the models here give the losses of the answers' tokens alone
 (`model(tokens, targets, reduction="none")`), which spares a model with parts its distributions over the whole
 vocabulary; the log-likelihoods are the same. greedy_acc, which needs the most likely token, reads through
-olmes-measure's own reader. Tasks are scored one at a time, and each task's score is appended to a file as soon as it
-is known, so that an interrupted scoring resumes.
+olmes-measure's own reader, in smaller batches (WHOLE_BATCH_TOKENS). Tasks are scored one at a time, and each task's
+score is appended to a file as soon as it is known, so that an interrupted scoring resumes.
 """
 import json
 import math
@@ -30,6 +30,9 @@ RC_SUITES = {"olmo3:base_easy:qa_rc": "qa_rc"}
 PER_TASK = 100
 REQUESTS = "requests-74552645d81c7ad6"
 SELECTION = "selection-05cd62cea5a690b1"
+# Whole distributions take a (tokens, vocabulary) tensor for the model and for each of its parts, several gigabytes
+# for a mixture at the answers' batch size, so they are read fewer tokens at a time.
+WHOLE_BATCH_TOKENS = 512
 
 
 def answer_reader(model, context, pad, batch_tokens):
@@ -78,7 +81,7 @@ def evaluate(model, encode, bos, context, selection, suites=SUITES, scores=None,
                 record = json.loads(line)
                 done[record["task"]] = record["score"]
     by_targets = answer_reader(model, context, bos, batch_tokens)
-    by_logits = olmes_measure.reader(model, context, bos, "cpu", batch_tokens)
+    by_logits = olmes_measure.reader(model, context, bos, "cpu", min(batch_tokens, WHOLE_BATCH_TOKENS))
     for alias in sorted({task for suite in suites for task in olmes_measure.leaves(groups, suite)}):
         if alias in done:
             continue
