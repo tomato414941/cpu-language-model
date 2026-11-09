@@ -232,6 +232,8 @@ def main():
     parser.add_argument("--eval-each", action="store_true", help="also score the model with each part alone")
     parser.add_argument("--eval-rc", action="store_true", help="also score accuracy on qa_rc (and the model without "
                         "its parts with --eval-core)")
+    parser.add_argument("--points-only", action="store_true",
+                        help="keep each point's weights unscored, for score.py to score elsewhere")
     parser.add_argument("--log-steps", type=int, default=200)
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
@@ -373,7 +375,7 @@ def main():
         return total, mixed_total, weights, elapsed
 
     def measure():
-        """Score the run at this point, keep the point, and go on from where it stood."""
+        """Score the run at this point (unless --points-only), keep the point, and go on from where it stood."""
         checkpoint_now()  # an interrupted measurement starts again from here
         hours = state["seconds"] / 3600
         point = os.path.join(args.out, "points", f"{hours:09.3f}h")
@@ -394,22 +396,24 @@ def main():
         reader = Mixture(model, parts, gate) if parts else model
         save_scored(point, model, parts, gate, shared=live is not None, kind=args.model, hours=hours,
                     cooldown=args.cooldown)
-        # one file of task scores per reader, holding its BPB tasks and its accuracy tasks alike
-        result = score(reader, tokenizer, args.data, selection, os.path.join(point, named + ".jsonl"))
-        if parts and args.eval_core:  # the same weights without the parts: what the parts add
-            core = score(model, tokenizer, args.data, selection, os.path.join(point, named + "-core.jsonl"))
-            result.update({"core_" + name: value for name, value in core.items()})
-        if len(parts) > 1 and args.eval_each:  # what each part adds on its own
-            for part in parts:
-                alone = score(Mixture(model, [part], gate), tokenizer, args.data, selection,
-                              os.path.join(point, f"{named}-{part.name}.jsonl"))
-                result.update({f"{part.name}_{name}": value for name, value in alone.items()})
-        if args.eval_rc:
-            result.update(score_rc(reader, tokenizer, selection, os.path.join(point, named + ".jsonl")))
-            if parts and args.eval_core:
-                core = score_rc(model, tokenizer, selection, os.path.join(point, named + "-core.jsonl"))
+        result = {}
+        if not args.points_only:
+            # one file of task scores per reader, holding its BPB tasks and its accuracy tasks alike
+            result = score(reader, tokenizer, args.data, selection, os.path.join(point, named + ".jsonl"))
+            if parts and args.eval_core:  # the same weights without the parts: what the parts add
+                core = score(model, tokenizer, args.data, selection, os.path.join(point, named + "-core.jsonl"))
                 result.update({"core_" + name: value for name, value in core.items()})
-        record = dict(event="eval", step=state["step"], hours=round(hours, 3),
+            if len(parts) > 1 and args.eval_each:  # what each part adds on its own
+                for part in parts:
+                    alone = score(Mixture(model, [part], gate), tokenizer, args.data, selection,
+                                  os.path.join(point, f"{named}-{part.name}.jsonl"))
+                    result.update({f"{part.name}_{name}": value for name, value in alone.items()})
+            if args.eval_rc:
+                result.update(score_rc(reader, tokenizer, selection, os.path.join(point, named + ".jsonl")))
+                if parts and args.eval_core:
+                    core = score_rc(model, tokenizer, selection, os.path.join(point, named + "-core.jsonl"))
+                    result.update({"core_" + name: value for name, value in core.items()})
+        record = dict(event="point" if args.points_only else "eval", step=state["step"], hours=round(hours, 3),
                       tokens=state["step"] * batch * length * accumulation, model=args.model, parts=args.parts,
                       cooldown=args.cooldown, cooldown_seconds=round(cooled, 1), selection=named,
                       **result, seconds=round(time.time() - start, 1),
