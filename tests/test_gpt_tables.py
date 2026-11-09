@@ -31,6 +31,31 @@ def test_adding_tables_to_a_trained_model_leaves_its_predictions_unchanged():
     assert torch.allclose(grown(x), plain(x), atol=1e-6)
 
 
+def test_narrower_tables_start_silent_and_learn_through_their_projection():
+    torch.manual_seed(0)
+    model = GPT(GPTConfig(**CONFIG, ngram_orders=(2, 3), ngram_rows=128, ngram_width=16))
+    model.init_weights()
+    assert [tuple(table.weight.shape) for table in model.ngrams] == [(128, 16), (128, 16)]
+    plain = GPT(GPTConfig(**CONFIG))
+    plain.load_state_dict({name: value for name, value in model.state_dict().items() if not name.startswith("ngram")})
+    x = torch.randint(0, 64, (4, 33))
+    assert torch.allclose(model(x), plain(x), atol=1e-6)
+    optimizer = model.setup_optimizer(unembedding_lr=0.004, embedding_lr=0.3, matrix_lr=0.02, weight_decay=0.0,
+                                      adam_betas=(0.8, 0.95), scalar_lr=0.5)
+    tables = [RowAdagrad(table.weight, 0.1) for table in model.ngrams]
+    projection = model.ngram_proj.weight.detach().clone()
+    first = model(x[:, :-1], x[:, 1:]).item()
+    for _ in range(20):
+        model(x[:, :-1], x[:, 1:]).backward()
+        optimizer.step()
+        for table in tables:
+            table.step()
+        model.zero_grad(set_to_none=True)
+    assert all(table.weight.abs().sum() > 0 for table in model.ngrams)
+    assert not torch.equal(model.ngram_proj.weight, projection)
+    assert model(x[:, :-1], x[:, 1:]).item() < first
+
+
 def test_a_table_update_changes_only_the_rows_the_batch_used_and_lowers_the_loss():
     torch.manual_seed(0)
     model = GPT(GPTConfig(**CONFIG, ngram_orders=(2,), ngram_rows=128))

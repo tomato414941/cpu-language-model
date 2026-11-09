@@ -172,6 +172,7 @@ def build(name, vocab, args):
                              n_layer=args.layers, n_embd=args.width, n_head=heads, n_kv_head=heads,
                              ngram_orders=tuple(args.ngram_orders),
                              ngram_rows=args.ngram_rows if args.ngram_orders else 0,
+                             ngram_width=args.ngram_width if args.ngram_orders else 0,
                              **recipe.get("architecture", lambda width: {})(args.width)))
     # the original's own size knob: width = 64 * depth rounded up to heads of 128 (depth 8: width 512, 4 heads)
     width = -(-64 * args.depth // 128) * 128
@@ -211,6 +212,8 @@ def main():
     parser.add_argument("--checkpoint-minutes", type=float, default=30)
     parser.add_argument("--ngram-orders", type=int, nargs="*", default=[])
     parser.add_argument("--ngram-rows", type=int, default=1 << 19)
+    parser.add_argument("--ngram-width", type=int, default=0,
+                        help="width of the n-gram tables (0: the model's width); narrower ones are projected up")
     parser.add_argument("--ngram-lr", type=float, default=0.01)
     parser.add_argument("--parts", nargs="*", default=[], choices=sorted(PARTS))
     parser.add_argument("--gate-lr", type=float, default=1e-3)

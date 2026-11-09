@@ -33,6 +33,7 @@ class GPTConfig:
     head_group: int = 512
     ngram_orders: tuple = ()   # orders of the hashed n-gram tables added to the input (2: the token before and the token)
     ngram_rows: int = 0        # rows of each n-gram table
+    ngram_width: int = 0       # width of each n-gram table (0: n_embd); narrower tables are projected up to n_embd
 
 
 def norm(x):
@@ -240,9 +241,12 @@ class GPT(nn.Module):
         self.lm_head = HierarchicalHead(config.n_embd, config.vocab_size, config.head_group)
         # Hashed n-gram tables, added to the normalized input embedding. Their gradients are sparse, so that an update
         # reads and writes only the rows a batch used, and they start at zero, so that adding them to a trained model
-        # leaves its predictions unchanged.
-        self.ngrams = nn.ModuleList([nn.Embedding(config.ngram_rows, config.n_embd, sparse=True)
+        # leaves its predictions unchanged. Tables narrower than the model reach it through a learned projection.
+        table_width = config.ngram_width or config.n_embd
+        self.ngrams = nn.ModuleList([nn.Embedding(config.ngram_rows, table_width, sparse=True)
                                      for _ in config.ngram_orders] if config.ngram_rows else [])
+        self.ngram_proj = (nn.Linear(table_width, config.n_embd, bias=False)
+                           if len(self.ngrams) and table_width != config.n_embd else None)
         self.resid_lambdas = nn.Parameter(torch.ones(config.n_layer))
         self.x0_lambdas = nn.Parameter(torch.zeros(config.n_layer))
         self.head_dim = (config.attention_dim or config.n_embd) // config.n_head
@@ -276,6 +280,9 @@ class GPT(nn.Module):
             torch.nn.init.zeros_(block.mlp.c_proj.weight)
         for table in self.ngrams:
             torch.nn.init.zeros_(table.weight)
+        if self.ngram_proj is not None:  # not zero, so that the tables, starting at zero, get gradients through it
+            bound = 3 ** 0.5 * self.ngram_proj.in_features ** -0.5
+            torch.nn.init.uniform_(self.ngram_proj.weight, -bound, bound)
         self.resid_lambdas.fill_(1.0)
         self.x0_lambdas.fill_(0.1)
         for ve in self.value_embeds.values():
@@ -320,6 +327,8 @@ class GPT(nn.Module):
             dict(adam, params=[self.x0_lambdas], lr=scalar_lr, betas=(0.96, 0.95)),
         ]
         matrices = [p for name, p in self.transformer.h.named_parameters() if not name.endswith("decay_logits")]
+        if self.ngram_proj is not None:
+            matrices.append(self.ngram_proj.weight)
         for shape in sorted({p.shape for p in matrices}):
             groups.append(dict(kind="muon", params=[p for p in matrices if p.shape == shape], lr=matrix_lr,
                                momentum=0.95, ns_steps=5, beta2=0.80, weight_decay=weight_decay))
@@ -335,8 +344,12 @@ class GPT(nn.Module):
         B, T = idx.size()
         cos_sin = self.cos[:, :T], self.sin[:, :T]
         x = norm(self.transformer.wte(idx))
-        for order, table in zip(self.config.ngram_orders, self.ngrams):
-            x = x + table(ngram_rows(idx, order, self.config.ngram_rows, self.config.vocab_size))
+        added = [table(ngram_rows(idx, order, self.config.ngram_rows, self.config.vocab_size))
+                 for order, table in zip(self.config.ngram_orders, self.ngrams)]
+        if self.ngram_proj is not None:
+            added = [self.ngram_proj(sum(added))]
+        for rows in added:
+            x = x + rows
         x0 = x
         for i, block in enumerate(self.transformer.h):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
