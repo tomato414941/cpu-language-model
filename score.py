@@ -27,6 +27,28 @@ from parts import PARTS, Gate, Mixture
 from tokenizer import Tokenizer
 
 
+def load_point(point, data="data", names=None):
+    """A measured point's scored weights as (saved, model, parts, gate, tokenizer), with the parts `names` (all of the
+    point's by default; [] for the model alone), their states and the gate's weights."""
+    saved = load_scored(point)
+    config = dict(saved["config"])
+    if saved["kind"] != "original":
+        config["ngram_orders"] = tuple(config["ngram_orders"])
+        model = GPT(GPTConfig(**config))
+    else:
+        model = OriginalGPT(OriginalConfig(**config))
+    model.load_state_dict(saved["model"])
+    tokenizer = Tokenizer.load(os.path.join(data, "tokenizer"))
+    names = saved["parts"] if names is None else [name for name in saved["parts"] if name in names]
+    parts = [PARTS[name](tokenizer.vocab, tokenizer.bos) for name in names]
+    for part in parts:
+        if part.name in saved.get("part_states", {}):
+            part.load_state_dict(saved["part_states"][part.name])
+    gate = Gate(model.config.n_embd, parts)
+    gate.load_state_dict(saved["gate"], strict=False)
+    return saved, model, parts, gate, tokenizer
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("point")
@@ -38,22 +60,9 @@ def main():
     parser.add_argument("--context", type=int, default=EVAL_LENGTH,
                         help="the most tokens read before each answer token (shorter ones leave out val_bpb)")
     args = parser.parse_args()
-    saved = load_scored(args.point)
-    config = dict(saved["config"])
-    if saved["kind"] != "original":
-        config["ngram_orders"] = tuple(config["ngram_orders"])
-        model = GPT(GPTConfig(**config))
-    else:
-        model = OriginalGPT(OriginalConfig(**config))
-    model.load_state_dict(saved["model"])
-    tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
-    names = [] if args.core_only else saved["parts"] if args.parts is None else [n for n in saved["parts"] if n in args.parts]
-    parts = [PARTS[name](tokenizer.vocab, tokenizer.bos) for name in names]
-    for part in parts:
-        if part.name in saved.get("part_states", {}):
-            part.load_state_dict(saved["part_states"][part.name])
-    gate = Gate(model.config.n_embd, parts)
-    gate.load_state_dict(saved["gate"], strict=False)
+    saved, model, parts, gate, tokenizer = load_point(args.point, args.data,
+                                                      [] if args.core_only else args.parts)
+    names = [part.name for part in parts]
     reader = Mixture(model, parts, gate) if parts else model
     start = time.time()
     selection = args.selection or os.path.join(args.data, SELECTION)
