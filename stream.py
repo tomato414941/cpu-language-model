@@ -64,8 +64,9 @@ class Documents:
 
 
 def source(data, name, skip=0):
-    """A training source's documents: fineweb-edu (without its held-out shard), finemath-4plus, finemath-3plus,
-    common-pile or tinystories."""
+    """A training source's documents: fineweb-edu (without its held-out shard), common-pile, tinystories, or any of
+    the sources kept as parquet files with a text column (finemath-4plus, finemath-3plus, infiwebmath-4plus,
+    cosmopedia-v2)."""
     directory = Path(data) / name
     if name == "common-pile":
         return Documents(sorted(directory.glob("stack-edu-*.json.gz")), read_json_lines, skip)

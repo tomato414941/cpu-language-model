@@ -1,12 +1,15 @@
 """Download the allowed training data at pinned revisions, checking every file against its published size and SHA-256.
 
-The allowed data is FineWeb-Edu (karpathy's shuffled shards), FineMath's finemath-3plus and finemath-4plus, Common
-Pile's stackv2_edu_filtered (educational code, every file under its original open license) and TinyStories V2's
-GPT-4 training stories. FineWeb-Edu's last shard is held out: it only monitors training and is never trained on.
+The allowed data is FineWeb-Edu (karpathy's shuffled shards), FineMath's finemath-3plus, finemath-4plus and
+infiwebmath-4plus, Common Pile's stackv2_edu_filtered (educational code, every file under its original open license),
+TinyStories V2's GPT-4 training stories and Cosmopedia v2 (SmolLM's corpus of textbooks and articles written by
+Mixtral). FineWeb-Edu's last shard is held out: it only monitors training and is never trained on.
 
     python sources.py fineweb-edu --files 20      # the first 20 shards, and the held-out one
     python sources.py finemath-4plus --files 4
+    python sources.py infiwebmath-4plus --files 1
     python sources.py common-pile --files 2
+    python sources.py cosmopedia-v2 --files 1
     python sources.py tinystories
 
 Each source goes to its own directory under --data, next to a manifest of its files at the pinned revision.
@@ -32,11 +35,16 @@ SOURCES = {
                         pattern=r"shard_\d{5}\.parquet", license="ODC-By-1.0"),
     "finemath-3plus": dict(FINEMATH, subset="finemath-3plus", pattern=r"finemath-3plus/train-\d+-of-\d+\.parquet"),
     "finemath-4plus": dict(FINEMATH, subset="finemath-4plus", pattern=r"finemath-4plus/train-\d+-of-\d+\.parquet"),
+    "infiwebmath-4plus": dict(FINEMATH, subset="infiwebmath-4plus",
+                              pattern=r"infiwebmath-4plus/train-\d+-of-\d+\.parquet"),
     "common-pile": dict(repository="common-pile/stackv2_edu_filtered",
                         revision="c354dbe88469a1153e97c6a63ac50591849654de", subset="",
                         pattern=r"stack-edu-\d+\.json\.gz", license="each file's original open license"),
     "tinystories": dict(repository="roneneldan/TinyStories", revision="f54c09fd23315a6f9c86f9dc80f725de7d8f9c64",
                         subset="", pattern=r"TinyStoriesV2-GPT4-train\.txt", license="CDLA-Sharing-1.0"),
+    "cosmopedia-v2": dict(repository="HuggingFaceTB/smollm-corpus", revision="3ba9d605774198c5868892d7a8deda78031a781f",
+                          subset="cosmopedia-v2", pattern=r"cosmopedia-v2/train-\d+-of-\d+\.parquet",
+                          license="ODC-By-1.0"),
 }
 HELD_OUT = {"fineweb-edu": "shard_01822.parquet"}  # never trained on, the tokenizer included
 
