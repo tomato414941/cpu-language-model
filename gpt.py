@@ -1,9 +1,11 @@
-"""The model and optimizer of cpu-language-model-autoresearch's best run (commit ec63ff0), unchanged in substance.
+"""The model and optimizer of cpu-language-model-autoresearch's best runs, unchanged in substance: commit ec63ff0 by
+default, and with GPTConfig's mlp, attention_dim and mixers, the hybrid of commit 7b4429f.
 
 A GPT with RMS norm, rotary embeddings, QK norm, local attention, squared-ReLU MLPs, value embeddings on alternating
 layers, per-layer residual and input scalars, and a two-level vocabulary head; trained with Muon (NorMuon, polar
-express, cautious weight decay) for the block matrices and AdamW for the rest. The autoresearch version is in turn
-adapted from karpathy/autoresearch, itself taken from nanochat.
+express, cautious weight decay) for the block matrices and AdamW for the rest. The hybrid puts a gated causal
+convolution (CausalGatedConv) in place of every other attention layer, narrows the attention and uses SwiGLU MLPs.
+The autoresearch version is in turn adapted from karpathy/autoresearch, itself taken from nanochat.
 """
 from dataclasses import dataclass
 
@@ -25,6 +27,9 @@ class GPTConfig:
     short_window: int = 160
     train_length: int = 256    # inputs longer than this are attended in chunks of 128 queries
     mlp_ratio: int = 2
+    mlp: str = "relu2"         # relu2: squared ReLU, mlp_ratio * n_embd wide; swiglu: SiLU-gated, n_embd wide
+    attention_dim: int = 0     # width of the attention's queries, keys and values (0: n_embd)
+    mixers: str = "A"          # each layer's token mixer, the pattern repeated: A = attention, C = CausalGatedConv
     head_group: int = 512
     ngram_orders: tuple = ()   # orders of the hashed n-gram tables added to the input (2: the token before and the token)
     ngram_rows: int = 0        # rows of each n-gram table
@@ -95,12 +100,12 @@ class CausalSelfAttention(nn.Module):
         super().__init__()
         self.n_head = config.n_head
         self.n_kv_head = config.n_kv_head
-        self.head_dim = config.n_embd // config.n_head
+        self.head_dim = (config.attention_dim or config.n_embd) // config.n_head
         self.chunk_above = config.train_length
         self.c_q = nn.Linear(config.n_embd, self.n_head * self.head_dim, bias=False)
         self.c_k = nn.Linear(config.n_embd, self.n_kv_head * self.head_dim, bias=False)
         self.c_v = nn.Linear(config.n_embd, self.n_kv_head * self.head_dim, bias=False)
-        self.c_proj = nn.Linear(config.n_embd, config.n_embd, bias=False)
+        self.c_proj = nn.Linear(self.n_head * self.head_dim, config.n_embd, bias=False)
 
     def forward(self, x, ve, cos_sin, window):
         B, T, C = x.size()
@@ -119,17 +124,58 @@ class CausalSelfAttention(nn.Module):
 class MLP(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.c_fc = nn.Linear(config.n_embd, config.mlp_ratio * config.n_embd, bias=False)
-        self.c_proj = nn.Linear(config.mlp_ratio * config.n_embd, config.n_embd, bias=False)
+        self.gated = config.mlp == "swiglu"
+        hidden = config.n_embd if self.gated else config.mlp_ratio * config.n_embd
+        self.c_fc = nn.Linear(config.n_embd, 2 * hidden if self.gated else hidden, bias=False)
+        self.c_proj = nn.Linear(hidden, config.n_embd, bias=False)
 
     def forward(self, x):
+        if self.gated:
+            gate, value = self.c_fc(x).chunk(2, dim=-1)
+            return self.c_proj(F.silu(gate) * value)
         return self.c_proj(F.relu(self.c_fc(x), inplace=True).square())
 
 
-class Block(nn.Module):
-    def __init__(self, config):
+class CausalGatedConv(nn.Module):
+    """A token mixer without attention: each channel of the values is mixed with its last eight values, spaced by a
+    dilation that grows with depth, and with eight exponentially decaying memories of all its earlier values, as one
+    causal kernel applied by FFT; a sigmoid gate of the input scales the result."""
+
+    def __init__(self, config, layer_idx):
         super().__init__()
-        self.attn = CausalSelfAttention(config)
+        self.dilation = min(8 ** layer_idx, 32)
+        hidden = 3 * config.n_embd // 4
+        self.c_q = nn.Linear(config.n_embd, hidden, bias=False)
+        self.c_v = nn.Linear(config.n_embd, hidden, bias=False)
+        self.c_proj = nn.Linear(hidden, config.n_embd, bias=False)
+        self.temporal = nn.Parameter(torch.empty(8, hidden))  # the weights of the lags 7, 6, ..., 0 dilations back
+        self.memory_weights = nn.Parameter(torch.empty(8, hidden))
+        self.decay_logits = nn.Parameter(torch.empty(8, hidden))
+
+    def forward(self, x, ve, cos_sin=None, window=None):
+        gate = torch.sigmoid(self.c_q(x))
+        values = self.c_v(x)
+        if ve is not None:
+            values = values + ve
+        values = values.transpose(1, 2).contiguous()
+        T = values.size(-1)
+        decay = 0.9999 * self.decay_logits.sigmoid()
+        positions = torch.arange(T, device=x.device, dtype=x.dtype)
+        kernel = ((1 - decay).unsqueeze(-1) * decay.unsqueeze(-1).pow(positions)
+                  * self.memory_weights.unsqueeze(-1)).sum(0)
+        lags = torch.arange(self.temporal.size(0) - 1, -1, -1, device=x.device) * self.dilation
+        active = lags < T
+        kernel = kernel.index_add(-1, lags[active], self.temporal[active].T)
+        n = 1 << (2 * T - 1).bit_length()  # long enough that the convolution does not wrap around
+        mixed = torch.fft.irfft(torch.fft.rfft(values, n=n) * torch.fft.rfft(kernel, n=n), n=n)[..., :T]
+        return self.c_proj(gate * mixed.transpose(1, 2))
+
+
+class Block(nn.Module):
+    def __init__(self, config, layer_idx):
+        super().__init__()
+        mixer = config.mixers[layer_idx % len(config.mixers)].upper()
+        self.attn = CausalSelfAttention(config) if mixer == "A" else CausalGatedConv(config, layer_idx)
         self.mlp = MLP(config)
 
     def forward(self, x, ve, cos_sin, window):
@@ -189,7 +235,7 @@ class GPT(nn.Module):
                         for i in range(config.n_layer)]
         self.transformer = nn.ModuleDict({
             "wte": nn.Embedding(config.vocab_size, config.n_embd),
-            "h": nn.ModuleList([Block(config) for _ in range(config.n_layer)]),
+            "h": nn.ModuleList([Block(config, i) for i in range(config.n_layer)]),
         })
         self.lm_head = HierarchicalHead(config.n_embd, config.vocab_size, config.head_group)
         # Hashed n-gram tables, added to the normalized input embedding. Their gradients are sparse, so that an update
@@ -199,11 +245,12 @@ class GPT(nn.Module):
                                      for _ in config.ngram_orders] if config.ngram_rows else [])
         self.resid_lambdas = nn.Parameter(torch.ones(config.n_layer))
         self.x0_lambdas = nn.Parameter(torch.zeros(config.n_layer))
-        head_dim = config.n_embd // config.n_head
-        self.value_embeds = nn.ModuleDict({str(i): nn.Embedding(config.vocab_size, config.n_kv_head * head_dim)
+        self.head_dim = (config.attention_dim or config.n_embd) // config.n_head
+        self.value_embeds = nn.ModuleDict({str(i): nn.Embedding(config.vocab_size,
+                                                                self.transformer.h[i].attn.c_v.out_features)
                                            for i in range(config.n_layer) if has_ve(i, config.n_layer)})
         self.rotary_seq_len = config.sequence_len * 10
-        cos, sin = self._rotary(self.rotary_seq_len, head_dim)
+        cos, sin = self._rotary(self.rotary_seq_len, self.head_dim)
         self.register_buffer("cos", cos, persistent=False)
         self.register_buffer("sin", sin, persistent=False)
 
@@ -214,9 +261,18 @@ class GPT(nn.Module):
             torch.nn.init.normal_(parameter, mean=0.0, std=0.001)
         s = 3 ** 0.5 * self.config.n_embd ** -0.5
         for block in self.transformer.h:
-            for weight in (block.attn.c_q.weight, block.attn.c_k.weight, block.attn.c_v.weight, block.mlp.c_fc.weight):
+            mixer = block.attn
+            weights = [mixer.c_q.weight, mixer.c_v.weight, block.mlp.c_fc.weight]
+            if isinstance(mixer, CausalSelfAttention):
+                weights.insert(1, mixer.c_k.weight)
+            else:  # the current value alone at first, with memories from none to about 400 tokens long
+                mixer.temporal.zero_()
+                mixer.temporal[-1].fill_(1.0)
+                mixer.memory_weights.zero_()
+                mixer.decay_logits.copy_(torch.tensor([-12.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0])[:, None])
+            for weight in weights:
                 torch.nn.init.uniform_(weight, -s, s)
-            torch.nn.init.zeros_(block.attn.c_proj.weight)
+            torch.nn.init.zeros_(mixer.c_proj.weight)
             torch.nn.init.zeros_(block.mlp.c_proj.weight)
         for table in self.ngrams:
             torch.nn.init.zeros_(table.weight)
@@ -224,7 +280,7 @@ class GPT(nn.Module):
         self.x0_lambdas.fill_(0.1)
         for ve in self.value_embeds.values():
             torch.nn.init.uniform_(ve.weight, -s, s)
-        self.cos, self.sin = self._rotary(self.rotary_seq_len, self.config.n_embd // self.config.n_head)
+        self.cos, self.sin = self._rotary(self.rotary_seq_len, self.head_dim)
 
     def _rotary(self, seq_len, head_dim, base=10000):
         inv_freq = 1.0 / (base ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
@@ -237,25 +293,33 @@ class GPT(nn.Module):
                     + sum(table.weight.numel() for table in self.ngrams)
                     + self.resid_lambdas.numel() + self.x0_lambdas.numel()
                     + sum(p.numel() for p in self.lm_head.parameters()) - self.lm_head.active_weight_count())
-        head_dim = self.config.n_embd // self.config.n_head
-        attn = sum(12 * self.config.n_head * head_dim * min(window, sequence_len) for window in self.windows)
+        attn = sum(12 * self.config.n_head * self.head_dim * min(window, sequence_len)
+                   for block, window in zip(self.transformer.h, self.windows)
+                   if isinstance(block.attn, CausalSelfAttention))
         return 6 * (sum(p.numel() for p in self.parameters()) - excluded) + attn
 
     def dense_parameters(self):
         """Every parameter but the n-gram tables, which have their own sparse optimizer."""
         return [p for name, p in self.named_parameters() if not name.startswith("ngrams.")]
 
-    def setup_optimizer(self, unembedding_lr, embedding_lr, matrix_lr, weight_decay, adam_betas, scalar_lr):
+    def setup_optimizer(self, unembedding_lr, embedding_lr, matrix_lr, weight_decay, adam_betas, scalar_lr,
+                        router_lr_scale=1.0):
         scale = (self.config.n_embd / 768) ** -0.5  # AdamW learning rates scale with 1/sqrt(width), tuned at 768
         adam = dict(kind="adamw", betas=adam_betas, eps=1e-10, weight_decay=0.0)
-        groups = [
-            dict(adam, params=list(self.lm_head.parameters()), lr=unembedding_lr * scale),
+        if router_lr_scale == 1.0:  # one group for the head, as in the checkpoints made before the router's own rate
+            head = [dict(adam, params=list(self.lm_head.parameters()), lr=unembedding_lr * scale)]
+        else:
+            head = [dict(adam, params=list(self.lm_head.router.parameters()),
+                         lr=unembedding_lr * scale * router_lr_scale),
+                    dict(adam, params=list(self.lm_head.tails.parameters()), lr=unembedding_lr * scale)]
+        decays = [p for name, p in self.transformer.h.named_parameters() if name.endswith("decay_logits")]
+        groups = head + [
             dict(adam, params=list(self.transformer.wte.parameters()), lr=embedding_lr * scale),
             dict(adam, params=list(self.value_embeds.parameters()), lr=embedding_lr * scale),
-            dict(adam, params=[self.resid_lambdas], lr=scalar_lr * 0.01),
+            dict(adam, params=[self.resid_lambdas] + decays, lr=scalar_lr * 0.01),
             dict(adam, params=[self.x0_lambdas], lr=scalar_lr, betas=(0.96, 0.95)),
         ]
-        matrices = list(self.transformer.h.parameters())
+        matrices = [p for name, p in self.transformer.h.named_parameters() if not name.endswith("decay_logits")]
         for shape in sorted({p.shape for p in matrices}):
             groups.append(dict(kind="muon", params=[p for p in matrices if p.shape == shape], lr=matrix_lr,
                                momentum=0.95, ns_steps=5, beta2=0.80, weight_decay=weight_decay))

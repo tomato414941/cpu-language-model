@@ -1,7 +1,9 @@
 """Train a model on the allowed data for as long as wanted, and measure it now and then.
 
 --model ours trains the line's own model (gpt.py: the short-run loop's best recipe, commit ec63ff0, with optional
-n-gram tables and parts); --model original trains karpathy/autoresearch's model as it is (original.py), the baseline.
+n-gram tables and parts); --model hybrid, the same with the loop's later best model (7b4429f: gated causal
+convolutions between the attention layers); --model original trains karpathy/autoresearch's model as it is
+(original.py), the baseline.
 --mix chooses the training data: sources taken in turn, each as many times as its weight.
 
 The learning rates stay at their peak, so a run can stop and go on any number of times: training for an hour and then
@@ -49,6 +51,13 @@ RECIPES = {
     "ours": dict(learning=dict(embedding_lr=0.3, unembedding_lr=0.008, matrix_lr=0.08, scalar_lr=0.5,
                                weight_decay=0.2, adam_betas=(0.8, 0.95)),
                  batch=16, length=256, accumulation=2, momentum=lambda step: 0.85),
+    # the loop's best run at 7b4429f: the same training, with gated causal convolutions in place of every other
+    # attention layer, attention 3/4 as wide, SwiGLU MLPs, and the router of the head learning twice as fast
+    "hybrid": dict(learning=dict(embedding_lr=0.3, unembedding_lr=0.004, matrix_lr=0.08, scalar_lr=0.5,
+                                 weight_decay=0.2, adam_betas=(0.8, 0.95), router_lr_scale=2.0),
+                   batch=16, length=256, accumulation=2, momentum=lambda step: 0.85,
+                   architecture=lambda width: dict(attention_dim=3 * width // 4, mixers="CACA", mlp="swiglu",
+                                                   short_window=256)),
     # karpathy/autoresearch's: rows of 2,048 as there, but 8,192 tokens per update instead of 524,288
     "original": dict(learning=dict(embedding_lr=0.6, unembedding_lr=0.004, matrix_lr=0.04, scalar_lr=0.5,
                                    weight_decay=0.2, adam_betas=(0.8, 0.95)),
@@ -134,12 +143,13 @@ def next_point(eval_at, every, after):
 
 def build(name, vocab, args):
     recipe = RECIPES[name]
-    if name == "ours":
+    if name != "original":
         heads = max(1, args.width // 128)  # heads of 128 dimensions, one head below that
         return GPT(GPTConfig(sequence_len=EVAL_LENGTH, vocab_size=vocab, train_length=recipe["length"],
                              n_layer=args.layers, n_embd=args.width, n_head=heads, n_kv_head=heads,
                              ngram_orders=tuple(args.ngram_orders),
-                             ngram_rows=args.ngram_rows if args.ngram_orders else 0))
+                             ngram_rows=args.ngram_rows if args.ngram_orders else 0,
+                             **recipe.get("architecture", lambda width: {})(args.width)))
     # the original's own size knob: width = 64 * depth rounded up to heads of 128 (depth 8: width 512, 4 heads)
     width = -(-64 * args.depth // 128) * 128
     return OriginalGPT(OriginalConfig(sequence_len=EVAL_LENGTH, vocab_size=vocab, n_layer=args.depth,

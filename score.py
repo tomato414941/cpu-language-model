@@ -37,7 +37,7 @@ def main():
     args = parser.parse_args()
     saved = torch.load(os.path.join(args.point, "scored.pt"), weights_only=False, mmap=True)
     config = dict(saved["config"])
-    if saved["kind"] == "ours":
+    if saved["kind"] != "original":
         config["ngram_orders"] = tuple(config["ngram_orders"])
         model = GPT(GPTConfig(**config))
     else:
