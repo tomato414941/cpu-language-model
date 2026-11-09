@@ -1,8 +1,10 @@
+import math
+
 import numpy as np
 import torch
 
 from gpt import GPT, GPTConfig
-from mixing import evidence_mixer, gate_mixer, online_mixer, record, score_recording
+from mixing import document_memory, evidence_mixer, gate_mixer, online_mixer, record, score_recording
 from olmes import evaluate
 from parts import PARTS, Gate, Mixture
 from test_olmes import make_selection
@@ -36,7 +38,8 @@ def test_the_gates_mixing_of_a_recording_scores_the_questions_as_the_mixture_doe
     mixture = small_mixture()
     for context in (16, 6):  # whole rows, and rows read in several windows
         expected = evaluate(mixture, encode, 0, context, selection, suites=SUITES, batch_tokens=40)
-        recording = record(mixture, encode, 0, selection, context=context, batch_tokens=40, suites=SUITES)
+        recording = record(mixture, encode, 0, selection, context=context, batch_tokens=40, suites=SUITES,
+                           sharpness=(5.0,))  # a reader that the gate does not weigh, at no prior weight
         got, = score_recording(recording, selection, gate_mixer, suites=SUITES)
         assert abs(got["bpb"] - expected["bpb"]) < 1e-5
 
@@ -51,3 +54,14 @@ def test_online_mixers_move_weight_to_the_reader_that_keeps_being_right():
         mixed = mixer(log_probs, log_weights, valid)
         assert np.isclose(mixed[0, 0], gate[0, 0])  # nothing read yet
         assert mixed[0, -1] > gate[0, -1] + 1.0
+
+
+def test_a_document_memory_gives_a_target_the_weight_of_the_earlier_positions_like_this_one_that_it_followed():
+    torch.manual_seed(0)
+    hidden = torch.randn(1, 6, 8)
+    hidden[0, 5] = hidden[0, 2]
+    targets = torch.tensor([[1, 2, 7, 3, 4, 7]])
+    log_p = document_memory(hidden, targets, sharpness=50.0, vocab=10, floor=0.01)
+    assert math.isclose(log_p[0, 0].item(), math.log(0.01 / 10), rel_tol=1e-6)  # nothing read before it
+    assert log_p[0, 5].exp().item() > 0.9  # its twin at position 2 was followed by the same token
+    assert log_p[0, 3].exp().item() < 0.01  # no earlier position was followed by its target
