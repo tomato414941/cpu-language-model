@@ -4,9 +4,9 @@ import numpy as np
 import torch
 
 from gpt import GPT, GPTConfig
-from mixing import document_memory, evidence_mixer, gate_mixer, online_mixer, record, score_recording
+from mixing import evidence_mixer, gate_mixer, online_mixer, record, score_recording
 from olmes import evaluate
-from parts import PARTS, Gate, Mixture
+from parts import PARTS, Gate, Mixture, OnlineMixture, document_memory
 from test_olmes import make_selection
 
 SUITES = {"test:bpb": "bpb"}
@@ -44,6 +44,40 @@ def test_the_gates_mixing_of_a_recording_scores_the_questions_as_the_mixture_doe
         assert abs(got["bpb"] - expected["bpb"]) < 1e-5
 
 
+def test_an_online_mixture_scores_the_questions_as_the_online_mixer_scores_a_recording_of_them(tmp_path):
+    selection = make_selection(tmp_path)
+    mixture = small_mixture()
+    for context in (16, 6):
+        online = OnlineMixture(mixture, 0.3, sharpness=(5.0, 20.0), prior=0.1)
+        expected = evaluate(online, encode, 0, context, selection, suites=SUITES, batch_tokens=40)
+        recording = record(mixture, encode, 0, selection, context=context, batch_tokens=40, suites=SUITES,
+                           sharpness=(5.0, 20.0))
+        got, = score_recording(recording, selection, online_mixer(0.3), suites=SUITES, prior=0.1)
+        assert abs(got["bpb"] - expected["bpb"]) < 1e-5
+
+
+def test_an_online_mixture_that_does_not_learn_and_remembers_nothing_reads_as_its_mixture():
+    mixture = small_mixture()
+    tokens = torch.randint(1, 64, (3, 25))
+    tokens[:, 12] = 0  # a second document in each row
+    idx, targets = tokens[:, :-1], tokens[:, 1:]
+    with torch.no_grad():
+        assert torch.allclose(OnlineMixture(mixture, 0.0)(idx, targets, reduction="none"),
+                              mixture(idx, targets, reduction="none"), atol=1e-5)
+
+
+def test_an_online_mixtures_distributions_sum_to_one_and_give_each_next_token_the_probability_it_scores():
+    mixture = small_mixture()
+    tokens = torch.randint(1, 64, (3, 25))
+    idx, targets = tokens[:, :-1], tokens[:, 1:]
+    online = OnlineMixture(mixture, 0.3, sharpness=(5.0,), prior=0.1)
+    with torch.no_grad():
+        whole = online(idx)
+        scored = -online(idx, targets, reduction="none").view(targets.shape)
+    assert torch.allclose(whole.logsumexp(-1), torch.zeros(targets.shape), atol=1e-5)
+    assert torch.allclose(whole.gather(-1, targets[..., None])[..., 0], scored, atol=1e-5)
+
+
 def test_online_mixers_move_weight_to_the_reader_that_keeps_being_right():
     steps = 50
     log_probs = np.log(np.tile([0.01, 0.5], (1, steps, 1)))  # the gate's favourite reader keeps being wrong
@@ -62,6 +96,6 @@ def test_a_document_memory_gives_a_target_the_weight_of_the_earlier_positions_li
     hidden[0, 5] = hidden[0, 2]
     targets = torch.tensor([[1, 2, 7, 3, 4, 7]])
     log_p = document_memory(hidden, targets, sharpness=50.0, vocab=10, floor=0.01)
-    assert math.isclose(log_p[0, 0].item(), math.log(0.01 / 10), rel_tol=1e-6)  # nothing read before it
+    assert math.isclose(log_p[0, 0].item(), math.log(1 / 10), rel_tol=1e-6)  # nothing read before it
     assert log_p[0, 5].exp().item() > 0.9  # its twin at position 2 was followed by the same token
     assert log_p[0, 3].exp().item() < 0.01  # no earlier position was followed by its target

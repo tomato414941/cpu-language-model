@@ -11,6 +11,7 @@ point's scores.jsonl.
     python score.py runs/main/points/00004.000h --core-only    # the model without its parts
     python score.py runs/main/points/00004.000h --parts cache  # with only some of its parts
     python score.py runs/main/points/00004.000h --context 256  # reading at most 256 tokens before each answer token
+    python score.py runs/main/points/00004.000h --online 0.1 --memories 5 10 20  # mixing that learns as it reads
 """
 import argparse
 import json
@@ -23,7 +24,7 @@ from gpt import GPT, GPTConfig
 from learn import EVAL_LENGTH, load_scored, score, score_rc
 from olmes import SELECTION
 from original import OriginalConfig, OriginalGPT
-from parts import PARTS, Gate, Mixture
+from parts import PARTS, Gate, Mixture, OnlineMixture
 from tokenizer import Tokenizer
 
 
@@ -59,25 +60,36 @@ def main():
     parser.add_argument("--parts", nargs="*", default=None, help="score with only these of its parts")
     parser.add_argument("--context", type=int, default=EVAL_LENGTH,
                         help="the most tokens read before each answer token (shorter ones leave out val_bpb)")
+    parser.add_argument("--online", type=float, default=0.0,
+                        help="mix with weights that go on learning at this rate while they read (parts.OnlineMixture)")
+    parser.add_argument("--memories", type=float, nargs="*", default=[],
+                        help="mix in a document memory of each of these sharpnesses (parts.document_memory)")
+    parser.add_argument("--memory-prior", type=float, default=0.1, help="a document memory's weight at a row's start")
     args = parser.parse_args()
     saved, model, parts, gate, tokenizer = load_point(args.point, args.data,
                                                       [] if args.core_only else args.parts)
     names = [part.name for part in parts]
     reader = Mixture(model, parts, gate) if parts else model
+    if args.online or args.memories:
+        reader = OnlineMixture(Mixture(model, parts, gate), args.online, args.memories, args.memory_prior)
+    online = ((f"-online{args.online:g}" if args.online else "")
+              + (f"-memories{'-'.join(f'{s:g}' for s in args.memories)}-prior{args.memory_prior:g}"
+                 if args.memories else ""))
     start = time.time()
     selection = args.selection or os.path.join(args.data, SELECTION)
     olmes_measure.check(selection)
     named = os.path.basename(os.path.normpath(selection))
     # the same file of task scores as learn.py's for the same parts, which holds BPB and accuracy tasks alike
     scores = (named + ("-core" if not parts else "" if names == saved["parts"] else "-" + "-".join(names))
-              + ("" if args.context == EVAL_LENGTH else f"-context{args.context}") + ".jsonl")
+              + online + ("" if args.context == EVAL_LENGTH else f"-context{args.context}") + ".jsonl")
     if args.rc:
         scorer = lambda *a: score_rc(*a, context=args.context)
     else:
         scorer = lambda *a: score(a[0], a[1], args.data, *a[2:], context=args.context)
     result = scorer(reader, tokenizer, selection, os.path.join(args.point, scores))
     record = dict(event="score", hours=round(saved["hours"], 3), model=saved["kind"], parts=[p.name for p in parts],
-                  cooldown=saved["cooldown"], selection=named, context=args.context, **result,
+                  cooldown=saved["cooldown"], selection=named, context=args.context, online=args.online,
+                  memories=args.memories, **({"memory_prior": args.memory_prior} if args.memories else {}), **result,
                   seconds=round(time.time() - start, 1))
     with open(os.path.join(args.point, "scores.jsonl"), "a") as file:
         file.write(json.dumps(record) + "\n")

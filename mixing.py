@@ -17,23 +17,10 @@ import os
 import numpy as np
 import olmes_measure
 import torch
-import torch.nn.functional as F
 
 from learn import EVAL_LENGTH
 from olmes import SELECTION, SUITES
-from parts import part_outputs
-
-
-def document_memory(hidden, targets, sharpness, vocab, floor=0.01):
-    """Grave et al.'s continuous cache: the log-probability of each position's target under a distribution over the
-    tokens that followed the earlier positions of the same row, weighted by exp(sharpness x the cosine of their final
-    hidden states) and mixed with `floor` spread over the vocabulary; (B, T) from (B, T, D) states."""
-    unit = F.normalize(hidden, dim=-1)
-    earlier = torch.ones(hidden.shape[1], hidden.shape[1], dtype=torch.bool).tril(-1)
-    scores = (sharpness * unit @ unit.transpose(1, 2)).masked_fill(~earlier, float("-inf"))
-    weights = torch.softmax(scores, -1).nan_to_num(0.0)  # the first position has nothing before it
-    same = targets[:, :, None] == targets[:, None, :]
-    return torch.log((1 - floor) * (weights * same).sum(-1) + floor / vocab)
+from parts import document_memory, part_outputs
 
 
 @torch.no_grad()

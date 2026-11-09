@@ -6,6 +6,8 @@ is the weighted sum of the parts' distributions. Each part learns by its own rul
 by counting), and only the gate learns from the mixture, so that a part can be added, replaced or removed without
 retraining the others. A part enters with a weight near zero, so adding it barely changes the predictions, and a part
 that fails (an error, or a value that is not finite) is left out of the sum, the others' weights scaled to fill in.
+An OnlineMixture goes on learning while it reads, as PAQ's mixers do: the weights move toward the parts that have
+been right in the row, and document memories over the GPT's hidden states join the parts.
 """
 import math
 
@@ -217,3 +219,89 @@ class Mixture(nn.Module):
         if reduction == "none":
             return losses
         return losses.sum() if reduction == "sum" else losses.mean()
+
+
+def document_memory(hidden, following, sharpness, vocab, floor=0.01, whole=False):
+    """Grave et al.'s continuous cache over a row: a distribution over the tokens that followed the row's earlier
+    positions, each weighted by exp(sharpness x the cosine of its final hidden state with this position's), mixed
+    with `floor` spread over the vocabulary; with nothing remembered, every token is equally likely. `following`
+    (B, T) holds the token that follows each position, -1 where it is not known, and such a position is not
+    remembered. The log-probability of each position's `following` (B, T), or with `whole`, of every token (B, T, V);
+    hidden is (B, T, D)."""
+    length = hidden.shape[1]
+    unit = F.normalize(hidden.float(), dim=-1)
+    remembered = torch.ones(length, length, dtype=torch.bool).tril(-1) & (following >= 0)[:, None, :]
+    scores = (sharpness * unit @ unit.transpose(1, 2)).masked_fill(~remembered, float("-inf"))
+    weights = torch.softmax(scores, -1).nan_to_num(0.0)  # all zero where nothing is remembered
+    spread = 1 - (1 - floor) * weights.sum(-1)  # floor, or all of it where nothing is remembered
+    if whole:
+        index = following.clamp(min=0)[:, None, :].expand(-1, length, -1)
+        p = torch.zeros(*following.shape, vocab).scatter_add_(2, index, weights)
+        return torch.log((1 - floor) * p + spread[..., None] / vocab)
+    p = (weights * (following[:, :, None] == following[:, None, :])).sum(-1)
+    return torch.log((1 - floor) * p + spread / vocab)
+
+
+def online_log_weights(log_weights, log_probs, rate, known):
+    """The gate's log-weights (B, T, P), each position's moved by a bias that has learned from the row's earlier
+    positions: after a position whose following token is known (`known`, (B, T)), the bias moves by `rate` times each
+    reader's share of that token's mixed probability minus the reader's weight, the gradient of the token's
+    log-probability under the mixture. log_probs (B, T, P) are the readers' log-probabilities of that token."""
+    bias = torch.zeros(log_weights.shape[0], log_weights.shape[2], dtype=torch.float64)
+    moved = []
+    for t in range(log_weights.shape[1]):
+        weights = torch.log_softmax(log_weights[:, t].double() + bias, -1)
+        moved.append(weights)
+        share = torch.softmax(weights + log_probs[:, t].double(), -1)
+        bias = bias + rate * (share - weights.exp()) * known[:, t, None]
+    return torch.stack(moved, 1)
+
+
+class OnlineMixture(nn.Module):
+    """A Mixture that goes on learning while it reads a row, as PAQ's mixers do: a bias on the gate's logits starts at
+    zero in each row and moves after every position (online_log_weights), so that the readers that have been right
+    in the row gain weight. Beside the GPT and the parts it reads a document memory of each sharpness
+    (document_memory), which the gate does not weigh: each starts at weight `prior`, the gate's readers sharing the
+    rest. It takes the token that follows each position from the input itself, so that positions that are read but
+    not scored (a question before its answer) teach it too. Its interface is the GPT's."""
+
+    def __init__(self, mixture, rate, sharpness=(), prior=0.0, floor=0.01):
+        super().__init__()
+        self.mixture, self.rate, self.sharpness, self.prior, self.floor = mixture, rate, tuple(sharpness), prior, floor
+
+    def forward(self, idx, targets=None, reduction="mean"):
+        mixture, whole = self.mixture, targets is None
+        following = torch.full_like(idx, -1)
+        following[:, :-1] = idx[:, 1:]
+        if not whole:
+            targets = targets.view(idx.shape)
+            following = torch.where(targets >= 0, targets, following)
+        read = following.clamp(min=0)
+        if whole:
+            core, hidden = mixture.core(idx, hidden=True)
+        else:
+            losses, hidden = mixture.core(idx, read, reduction="none", hidden=True)
+            core = -losses.view(idx.shape)
+        outputs = part_outputs(mixture.parts, idx, None if whole else read)
+        log_weights = mixture.gate(hidden, [feature for _, feature in outputs], mixture.names)
+        vocab = mixture.core.config.vocab_size
+        log_probs = [core] + [lp for lp, _ in outputs] + [
+            document_memory(hidden, following, sharpness, vocab, self.floor, whole) for sharpness in self.sharpness]
+        if self.sharpness:
+            memories = torch.full((*idx.shape, len(self.sharpness)),
+                                  math.log(self.prior) if self.prior > 0 else -math.inf)
+            log_weights = torch.cat([log_weights + math.log(1 - self.prior * len(self.sharpness)), memories], -1)
+        kept = [i for i, lp in enumerate(log_probs) if torch.isfinite(lp).all()]  # as mix leaves failed parts out
+        if not kept:
+            raise RuntimeError("every part failed")
+        log_probs = [log_probs[i] for i in kept]
+        log_weights = log_weights[..., kept]
+        log_weights = log_weights - torch.logsumexp(log_weights, -1, keepdim=True)
+        at = torch.stack([lp.gather(-1, read[..., None])[..., 0] if whole else lp for lp in log_probs], -1)
+        mixed = mix(online_log_weights(log_weights, at, self.rate, following >= 0).float(), log_probs)
+        if whole:
+            return mixed
+        losses = torch.where(targets >= 0, -mixed, torch.zeros_like(mixed)).reshape(-1)
+        if reduction == "none":
+            return losses
+        return losses.sum() if reduction == "sum" else losses.sum() / (targets >= 0).sum()
