@@ -1,10 +1,13 @@
 import math
 
+import pytest
 import torch
 import torch.nn.functional as F
 
-from learn import next_point, parse_mix
+from gpt import GPT, GPTConfig
+from learn import load_scored, next_point, parse_mix, save_scored
 from original import OriginalConfig, OriginalGPT
+from parts import PARTS, Gate
 
 
 def test_measurements_come_at_the_listed_hours_then_at_a_fixed_interval():
@@ -14,6 +17,32 @@ def test_measurements_come_at_the_listed_hours_then_at_a_fixed_interval():
 
 def test_a_mix_lists_sources_with_their_weights():
     assert parse_mix(["fineweb-edu:2", "common-pile"]) == [("fineweb-edu", 2), ("common-pile", 1)]
+
+
+@pytest.mark.parametrize("shared", [True, False], ids=["averaged", "cooled"])
+def test_a_point_gives_back_the_weights_it_scored(tmp_path, shared):
+    torch.manual_seed(0)
+    model = GPT(GPTConfig(sequence_len=64, vocab_size=64, n_layer=2, n_embd=32, short_window=8, train_length=16,
+                          head_group=16, ngram_orders=(2,), ngram_rows=128))
+    model.init_weights()
+    part = PARTS["match"](64, 0)
+    with torch.no_grad():
+        model.ngrams[0].weight.normal_()  # tables and counts that the run has learned
+    part.hits += 2
+    part.trials += 3
+    torch.save(dict(model=model.state_dict(), part_states={part.name: part.state_dict()}), tmp_path / "checkpoint.pt")
+    with torch.no_grad():  # the scored dense weights differ from the checkpoint's
+        for parameter in model.dense_parameters():
+            parameter.add_(1.0)
+        if not shared:  # and a cooldown trains the tables and counts on as well
+            model.ngrams[0].weight.add_(1.0)
+            part.hits += 1
+    save_scored(tmp_path, model, [part], Gate(32, [part]), shared=shared, kind="ours", hours=1.0, cooldown=0.0)
+    saved = load_scored(tmp_path)
+    assert (saved["kind"], saved["parts"], saved["hours"]) == ("ours", ["match"], 1.0)
+    assert saved["model"].keys() == model.state_dict().keys()
+    assert all(torch.equal(saved["model"][name], value) for name, value in model.state_dict().items())
+    assert torch.equal(saved["part_states"]["match"]["hits"], part.hits)
 
 
 def test_the_original_model_caps_its_logits_and_its_two_outputs_agree():

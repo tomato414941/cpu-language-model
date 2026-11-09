@@ -1,9 +1,10 @@
 """Score a measured point of a run again, on the line's OLMES selection or another one (olmes.py).
 
 A point is a directory that learn.py keeps under its run's points/: scored.pt holds the weights it scored (cooled down
-or averaged), the model's kind and settings, and its parts. The tasks' scores go to a file next to it, named after the
-selection and the parts read, so that an interrupted scoring resumes, and the result is added to the point's
-scores.jsonl.
+or averaged), the model's kind and settings, and its parts; averaged weights take their n-gram tables and the parts'
+states from the point's checkpoint.pt, which holds the same ones. The tasks' scores go to a file next to it, named
+after the selection and the parts read, so that an interrupted scoring resumes, and the result is added to the
+point's scores.jsonl.
 
     python score.py runs/main/points/00004.000h                # bits per byte on the BPB suites
     python score.py runs/main/points/00004.000h --rc           # accuracy on qa_rc
@@ -16,10 +17,9 @@ import os
 import time
 
 import olmes_measure
-import torch
 
 from gpt import GPT, GPTConfig
-from learn import score, score_rc
+from learn import load_scored, score, score_rc
 from olmes import SELECTION
 from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, Mixture
@@ -35,7 +35,7 @@ def main():
     parser.add_argument("--core-only", action="store_true", help="score the model without its parts")
     parser.add_argument("--parts", nargs="*", default=None, help="score with only these of its parts")
     args = parser.parse_args()
-    saved = torch.load(os.path.join(args.point, "scored.pt"), weights_only=False, mmap=True)
+    saved = load_scored(args.point)
     config = dict(saved["config"])
     if saved["kind"] != "original":
         config["ngram_orders"] = tuple(config["ngram_orders"])

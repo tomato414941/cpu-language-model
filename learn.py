@@ -124,6 +124,29 @@ def score_rc(reader, tokenizer, selection, scores):
     return result
 
 
+def save_scored(point, model, parts, gate, shared, **settings):
+    """Keep the weights that a point scores in its scored.pt. With `shared` (averaged weights), only the dense weights
+    differ from the point's checkpoint, so the n-gram tables and the parts' states are left to the checkpoint."""
+    weights = model.state_dict()
+    states = {part.name: part.state_dict() for part in parts if hasattr(part, "state_dict")}
+    if shared:
+        weights = {name: value for name, value in weights.items() if not name.startswith("ngrams.")}
+        states = {}
+    torch.save(dict(settings, config=dataclasses.asdict(model.config), model=weights, parts=[p.name for p in parts],
+                    gate=gate.state_dict(), part_states=states, shared=shared), os.path.join(point, "scored.pt"))
+
+
+def load_scored(point):
+    """The weights that a point scored (save_scored), with what it shares read from its checkpoint."""
+    saved = torch.load(os.path.join(point, "scored.pt"), weights_only=False, mmap=True)
+    if saved.get("shared"):
+        checkpoint = torch.load(os.path.join(point, "checkpoint.pt"), weights_only=False, mmap=True)
+        tables = {name: value for name, value in checkpoint["model"].items() if name.startswith("ngrams.")}
+        saved["model"] = {**tables, **saved["model"]}
+        saved["part_states"] = checkpoint.get("part_states", {})
+    return saved
+
+
 def measure_points(eval_at, every):
     """The training times (seconds) at which a run is measured, in order, without end."""
     hours = sorted(eval_at)
@@ -351,10 +374,8 @@ def main():
                     parameter.copy_(value)
         cooled = time.time() - start
         reader = Mixture(model, parts, gate) if parts else model
-        torch.save(dict(kind=args.model, config=dataclasses.asdict(model.config), model=model.state_dict(),
-                        parts=args.parts, gate=gate.state_dict(), hours=hours, cooldown=args.cooldown,
-                        part_states={part.name: part.state_dict() for part in parts if hasattr(part, "state_dict")}),
-                   os.path.join(point, "scored.pt"))
+        save_scored(point, model, parts, gate, shared=live is not None, kind=args.model, hours=hours,
+                    cooldown=args.cooldown)
         # one file of task scores per reader, holding its BPB tasks and its accuracy tasks alike
         result = score(reader, tokenizer, args.data, selection, os.path.join(point, named + ".jsonl"))
         if parts and args.eval_core:  # the same weights without the parts: what the parts add
