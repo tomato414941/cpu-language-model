@@ -7,8 +7,8 @@ as trained (the point's own scores), and mixers that go on learning while they r
 A window's positions before its answer are its question, so a mixer learns from them which reader to trust.
 `record` also keeps document memories as further readers (Grave et al.'s continuous cache over the model's final
 hidden states), which the gate never saw; mixers give them a prior weight. `library` reads the same positions with
-libraries (library.py), each on its own and as a correction of the model's recorded probabilities, and `score` then
-scores them too: beside the other readers at a prior weight, or in the model's place.
+libraries (library.py) under a few settings, and `score` then scores each reading beside the other readers at a prior
+weight.
 
     python mixing.py record runs/main/points/00004.000h   # POINT/mixing-SELECTION.pt
     python mixing.py score runs/main/points/00004.000h    # the mixers' suite scores, on all questions and on halves
@@ -107,9 +107,8 @@ def read_again(recording, read, encode, bos, selection, batch_tokens=4096, suite
     return torch.cat(values)
 
 
-# how a library is read for a recording: (lowest order, discount, whether it corrects the model's probabilities)
-LIBRARY_SETTINGS = [(1, 0.75, False)] + [(lowest, discount, True)
-                                         for lowest in (2, 4, 6) for discount in (0.75, 0.9, 0.95)]
+# how a library is read for a recording: (lowest order, discount, whether it starts from the model's probabilities)
+LIBRARY_SETTINGS = [(1, 0.5, False), (1, 0.75, False), (1, 0.9, False), (2, 0.75, False), (2, 0.75, True)]
 
 
 def library_readings(recording, library, encode, bos, selection, settings=LIBRARY_SETTINGS, suites=SUITES):
@@ -225,15 +224,20 @@ def main():
                         help="record a document memory of each sharpness")
     parser.add_argument("--libraries", nargs="*", default=[], metavar="DIRECTORY",
                         help="the libraries to read the recording's positions with, or whose readings to score")
-    parser.add_argument("--priors", type=float, nargs="*", default=[0.1, 0.3],
+    parser.add_argument("--priors", type=float, nargs="*", default=[0.1],
                         help="score a library's readings beside the other readers at each of these prior weights")
     parser.add_argument("--readers", nargs="*", default=None, help="score only these of a library's readings")
+    parser.add_argument("--orders", type=int, default=16, help="the longest order a library is read at")
+    parser.add_argument("--samples", type=int, default=256, help="the most occurrences a library counts per order")
     args = parser.parse_args()
     selection = args.selection or os.path.join(args.data, SELECTION)
     named = os.path.basename(os.path.normpath(selection))
     path = os.path.join(args.point, f"mixing-{named}.pt")
-    readings_path = lambda directory: os.path.join(
-        args.point, f"library-{os.path.basename(os.path.normpath(directory))}-{named}.pt")
+    # a library's name with how it is read, when not as by default
+    label = lambda directory: (os.path.basename(os.path.normpath(directory))
+                               + ("" if args.orders == 16 else f"-orders{args.orders}")
+                               + ("" if args.samples == 256 else f"-samples{args.samples}"))
+    readings_path = lambda directory: os.path.join(args.point, f"library-{label(directory)}-{named}.pt")
     if args.action == "record":
         from parts import Mixture
         from score import load_point
@@ -250,7 +254,8 @@ def main():
         tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
         for directory in args.libraries:
             start = time.time()
-            library = Library.load(directory, tokenizer.vocab, tokenizer.bos, threads=2)
+            library = Library.load(directory, tokenizer.vocab, tokenizer.bos, orders=args.orders,
+                                   samples=args.samples, threads=2)
             torch.save(library_readings(recording, library, tokenizer.encode, tokenizer.bos, selection),
                        readings_path(directory))
             print(f"read {readings_path(directory)} in {time.time() - start:.0f} s", flush=True)
@@ -264,24 +269,22 @@ def main():
 
     print("readers:", ", ".join(recording["names"]), flush=True)
     memories = len(recording["names"]) - recording["log_weights"].shape[1]
-    if args.libraries:  # beside, or in the model's place in, the mixing that score.py does: online 0.3, memories 0.1
+    if args.libraries:  # beside the readers of the mixing that score.py does: online 0.3, memories 0.1
         show("gate", recording, gate_mixer, 0.0)
         show("online 0.3, memories 0.1", recording, online_mixer(0.3), 0.1)
         for directory in args.libraries:
             readings = torch.load(readings_path(directory), weights_only=False)
-            label = os.path.basename(os.path.normpath(directory))
             for column, reader in enumerate(readings["names"]):
                 if args.readers is not None and reader not in args.readers:
                     continue
                 values = readings["log_probs"][:, column:column + 1]
                 beside = dict(recording, names=recording["names"] + [reader],
                               log_probs=torch.cat([recording["log_probs"], values], 1))
-                show(f"{label}: {reader} alone", beside, lambda log_probs, log_weights, valid: log_probs[..., -1], 0.0)
+                show(f"{label(directory)}: {reader} alone", beside,
+                     lambda log_probs, log_weights, valid: log_probs[..., -1], 0.0)
                 for prior in args.priors:
-                    show(f"{label}: {reader} at {prior:g}", beside, online_mixer(0.3), [0.1] * memories + [prior])
-                if reader.startswith("model+"):
-                    instead = dict(recording, log_probs=torch.cat([values, recording["log_probs"][:, 1:]], 1))
-                    show(f"{label}: {reader} as the model", instead, online_mixer(0.3), 0.1)
+                    show(f"{label(directory)}: {reader} at {prior:g}", beside, online_mixer(0.3),
+                         [0.1] * memories + [prior])
         return
     model_alone = lambda log_probs, log_weights, valid: log_probs[..., 0]
     mixers = {"model alone": (model_alone, 0.0), "gate": (gate_mixer, 0.0),

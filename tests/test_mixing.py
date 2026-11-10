@@ -152,7 +152,7 @@ def test_a_library_corrects_the_recorded_model_only_where_its_corpus_holds_the_c
     model = recording["log_probs"][:, 0]
     apart = library_readings(recording, Library.of([0, 0, 0], 64, 0), encode, 0, selection, suites=SUITES)
     corrected = [column for column, name in enumerate(apart["names"]) if name.startswith("model+")]
-    assert len(corrected) == len(apart["names"]) - 1 and apart["names"][0].startswith("library")
+    assert corrected and apart["names"][0].startswith("library")
     for column in corrected:  # a corpus of document starts alone shares no context of two tokens with the questions
         assert torch.allclose(apart["log_probs"][:, column], model, atol=1e-6)
     assert apart["features"].shape == (len(model), 2)
