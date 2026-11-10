@@ -80,7 +80,7 @@ def main():
     if args.library:
         from library import Library
         library = Library.load(args.library, tokenizer.vocab, tokenizer.bos, lowest=args.library_lowest,
-                               discount=args.library_discount, threads=2)
+                               discount=args.library_discount, threads=os.cpu_count() or 2)
         read = dict(library=os.path.basename(os.path.normpath(args.library)), library_prior=args.library_prior,
                     library_lowest=args.library_lowest, library_discount=args.library_discount)
     if args.online or args.memories or library:

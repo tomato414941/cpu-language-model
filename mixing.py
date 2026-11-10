@@ -258,7 +258,7 @@ def main():
         for directory in args.libraries:
             start = time.time()
             library = Library.load(directory, tokenizer.vocab, tokenizer.bos, orders=args.orders,
-                                   samples=args.samples, threads=2)
+                                   samples=args.samples, threads=os.cpu_count() or 2)
             torch.save(library_readings(recording, library, tokenizer.encode, tokenizer.bos, selection),
                        readings_path(directory))
             print(f"read {readings_path(directory)} in {time.time() - start:.0f} s", flush=True)

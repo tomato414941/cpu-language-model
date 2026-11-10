@@ -53,6 +53,8 @@ def train(directory="data/fineweb-edu", out="data/tokenizer"):
 
 
 class Tokenizer:
+    threads = 2  # the threads a batch of texts is encoded with
+
     def __init__(self, encoding):
         self.encoding = encoding
         self.bos = encoding.encode_single_token(BOS)
@@ -68,7 +70,7 @@ class Tokenizer:
 
     def encode(self, texts, bos=False):
         """Token ids of each text in a list, after a BOS token if asked."""
-        rows = self.encoding.encode_ordinary_batch(texts, num_threads=2)
+        rows = self.encoding.encode_ordinary_batch(texts, num_threads=self.threads)
         return [[self.bos, *row] for row in rows] if bos else rows
 
     def decode(self, ids):

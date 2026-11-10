@@ -97,7 +97,7 @@ def index(text):
     return suffixes
 
 
-def collect(data, takes, tokenizer, batch=256):
+def collect(data, takes, tokenizer, batch=1024):
     """The first documents of each source in file order, each after a BOS, for as long as they fit the source's count
     of tokens in `takes` ({source: tokens}). Returns the corpus reversed (uint16) and what was taken of each source."""
     text = np.empty(int(sum(takes.values())), dtype=np.uint16)
@@ -122,7 +122,9 @@ def collect(data, takes, tokenizer, batch=256):
 
 def build(directory, data, takes):
     start = time.time()
-    text, taken = collect(data, takes, Tokenizer.load(os.path.join(data, "tokenizer")))
+    tokenizer = Tokenizer.load(os.path.join(data, "tokenizer"))
+    tokenizer.threads = os.cpu_count() or 2
+    text, taken = collect(data, takes, tokenizer)
     read = time.time()
     suffixes = index(text)
     os.makedirs(directory, exist_ok=True)
