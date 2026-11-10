@@ -20,6 +20,7 @@ import argparse
 import io
 import json
 import subprocess
+import sys
 import tarfile
 from pathlib import Path
 
@@ -100,7 +101,8 @@ def write_code(path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     usage="%(prog)s DIRECTORY [options] [-- LEARN.PY'S ARGUMENTS]")
     parser.add_argument("directory", type=Path, help="the run's directory; its name names the run")
     parser.add_argument("--budget", type=float, default=2.0, help="the most the run may spend on machines, in dollars")
     parser.add_argument("--server-type", default=MACHINE["server_type"], help="the Hetzner Cloud server type to rent")
@@ -111,15 +113,15 @@ def main():
                         help="measure libraries of so many million tokens each, instead of running learn.py")
     parser.add_argument("--recording", nargs=3, metavar=("KEY", "SHA256", "BYTES"),
                         help="the store's key of the point's recording that the libraries are measured on")
-    parser.add_argument("learn", nargs=argparse.REMAINDER, help="learn.py's arguments, after --")
-    args = parser.parse_args()
-    learn_args = args.learn[1:] if args.learn[:1] == ["--"] else args.learn
+    argv = sys.argv[1:]  # learn.py's arguments follow a --, the rest is this script's
+    cut = argv.index("--") if "--" in argv else len(argv)
+    args, learn_args = parser.parse_args(argv[:cut]), argv[cut + 1:]
     name = args.directory.name
     sources = SOURCES if args.sources is None else tuple(
         (source, int(count)) for source, count in (item.split(":") for item in args.sources))
     if args.libraries:
-        if not args.recording:
-            parser.error("--libraries needs --recording")
+        if not args.recording or learn_args:
+            parser.error("--libraries needs --recording, and takes no arguments of learn.py")
         key, sha256, size = args.recording
         steps, files = library_steps(args.libraries), [dict(path=RECORDING, key=key, sha256=sha256, bytes=int(size))]
     else:
