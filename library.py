@@ -11,11 +11,14 @@ indexes the first tokens of each source, whole documents in file order, each aft
 reversed, uint16), suffixes.bin (its suffix array, int32) and library.json (what was taken).
 """
 import argparse
+import itertools
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+import torch
 
 from native import library_distributions, library_index, library_targets
 from stream import source
@@ -26,16 +29,18 @@ class Library:
     """A part that predicts from a library. Its features: log(1 + the longest order whose context occurs) and
     log(1 + that context's occurrences). It reads the orders from `lowest` up, each with the same `discount`, and
     counts at most `samples` occurrences per order; with a `base` (the log-probabilities of another reader) it starts
-    from that reader's distribution instead of the uniform one, so that it is that reader corrected by the corpus."""
+    from that reader's distribution instead of the uniform one, so that it is that reader corrected by the corpus.
+    A batch's rows are split among `threads` threads."""
 
     name = "library"
     features = 2
 
-    def __init__(self, text, suffixes, vocab, bos, lowest=1, orders=16, samples=256, discount=0.75):
+    def __init__(self, text, suffixes, vocab, bos, lowest=1, orders=16, samples=256, discount=0.75, threads=1):
         if not 0 < samples < 1 << 16:
             raise ValueError("samples must fit a 16-bit count")
         self.text, self.suffixes, self.vocab, self.bos = text, suffixes, vocab, bos
         self.lowest, self.orders, self.samples, self.discount = lowest, orders, samples, discount
+        self.threads = threads
         counts = np.zeros(vocab, dtype=np.int64)
         for at in range(0, len(text), 1 << 24):  # in blocks: bincount widens its input to 64 bits
             block = np.bincount(text[at:at + (1 << 24)], minlength=vocab)
@@ -56,14 +61,23 @@ class Library:
         return cls(np.memmap(os.path.join(directory, "text.bin"), dtype=np.uint16, mode="r"),
                    np.memmap(os.path.join(directory, "suffixes.bin"), dtype=np.int32, mode="r"), vocab, bos, **settings)
 
+    def _rows(self, read, *tensors):
+        """read(*tensors), with the tensors' rows split among the threads (the native code holds no lock)."""
+        if self.threads < 2 or len(tensors[0]) < 2:
+            return read(*tensors)
+        chunks = zip(*(itertools.repeat(None) if tensor is None else tensor.chunk(self.threads) for tensor in tensors))
+        with ThreadPoolExecutor(self.threads) as pool:
+            results = list(pool.map(lambda chunk: read(*chunk), chunks))
+        return tuple(torch.cat(values) for values in zip(*results))
+
     def readings(self, x, y, settings, base=None):
         """log p(y_t | the tokens up to t) under each of `settings`, (B, T, len(settings)), and the features,
         (B, T, 2). A setting is (lowest order, discount, whether to start from `base`), with `base` the targets'
         log-probabilities under another reader, (B, T)."""
-        return library_targets(self.text, self.suffixes, self.first, self.vocab, x, y, self.bos, self.orders,
-                               self.samples, [lowest for lowest, _, _ in settings],
-                               [[discount] * (self.orders + 1) for _, discount, _ in settings],
-                               [based for _, _, based in settings], base)
+        return self._rows(lambda x, y, base: library_targets(
+            self.text, self.suffixes, self.first, self.vocab, x, y, self.bos, self.orders, self.samples,
+            [lowest for lowest, _, _ in settings], [[discount] * (self.orders + 1) for _, discount, _ in settings],
+            [based for _, _, based in settings], base), x, y, base)
 
     def target_log_probs(self, x, y, base=None):
         log_probs, features = self.readings(x, y, [(self.lowest, self.discount, base is not None)], base)
@@ -71,8 +85,9 @@ class Library:
 
     def log_probs(self, x, base=None):
         """log p(w | the tokens up to t) for every w, (B, T, V), and the features; `base` is (B, T, V)."""
-        return library_distributions(self.text, self.suffixes, self.first, self.vocab, x, self.bos, self.orders,
-                                     self.samples, self.lowest, [self.discount] * (self.orders + 1), base)
+        return self._rows(lambda x, base: library_distributions(
+            self.text, self.suffixes, self.first, self.vocab, x, self.bos, self.orders, self.samples, self.lowest,
+            [self.discount] * (self.orders + 1), base), x, base)
 
 
 def index(text):

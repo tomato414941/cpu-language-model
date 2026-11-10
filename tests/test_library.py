@@ -94,6 +94,16 @@ def test_it_reads_several_settings_at_once_as_it_reads_each_alone():
         assert torch.allclose(together[..., column], expected, atol=1e-6)
 
 
+def test_it_reads_the_same_with_its_rows_split_among_threads():
+    tokens = corpus()
+    x, y = rows(batch=5)
+    base = torch.log_softmax(torch.randn(*x.shape, VOCAB, generator=torch.Generator().manual_seed(5)), -1)
+    one, more = (Library.of(tokens, VOCAB, BOS, lowest=2, orders=8, threads=threads) for threads in (1, 3))
+    for got, expected in zip(more.log_probs(x, base) + more.target_log_probs(x, y),
+                             one.log_probs(x, base) + one.target_log_probs(x, y)):
+        assert torch.equal(got, expected)
+
+
 def test_contexts_never_reach_back_past_a_document_start():
     library = Library.of([BOS, 1, 2, 3, 4, 5], VOCAB, BOS)
     _, features = library.log_probs(torch.tensor([[BOS, 1, 2, BOS, 3, 4]]))

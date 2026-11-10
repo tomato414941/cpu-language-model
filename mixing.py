@@ -18,7 +18,6 @@ scores them too: beside the other readers at a prior weight, or in the model's p
 import argparse
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import olmes_measure
@@ -113,17 +112,10 @@ LIBRARY_SETTINGS = [(1, 0.75, False)] + [(lowest, discount, True)
                                          for lowest in (2, 4, 6) for discount in (0.75, 0.9, 0.95)]
 
 
-def library_readings(recording, library, encode, bos, selection, settings=LIBRARY_SETTINGS, threads=2,
-                     suites=SUITES):
+def library_readings(recording, library, encode, bos, selection, settings=LIBRARY_SETTINGS, suites=SUITES):
     """A library's readings of a recording's positions under each setting, and its features there: names, (N, S) and
-    (N, 2). Each batch's rows are read by `threads` threads."""
-
-    def read(inputs, targets, model):
-        with ThreadPoolExecutor(threads) as pool:
-            parts = list(pool.map(lambda chunk: torch.cat(library.readings(*chunk[:2], settings, chunk[2]), -1),
-                                  zip(*(tensor.chunk(threads) for tensor in (inputs, targets, model)))))
-        return torch.cat(parts)
-
+    (N, 2)."""
+    read = lambda inputs, targets, model: torch.cat(library.readings(inputs, targets, settings, model), -1)
     values = read_again(recording, read, encode, bos, selection, suites=suites)
     names = [f"{'model+' if based else ''}library {lowest} {discount:g}" for lowest, discount, based in settings]
     return dict(names=names, log_probs=values[:, :len(settings)].clone(), features=values[:, len(settings):].clone())
@@ -258,7 +250,7 @@ def main():
         tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
         for directory in args.libraries:
             start = time.time()
-            library = Library.load(directory, tokenizer.vocab, tokenizer.bos)
+            library = Library.load(directory, tokenizer.vocab, tokenizer.bos, threads=2)
             torch.save(library_readings(recording, library, tokenizer.encode, tokenizer.bos, selection),
                        readings_path(directory))
             print(f"read {readings_path(directory)} in {time.time() - start:.0f} s", flush=True)

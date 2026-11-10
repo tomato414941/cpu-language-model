@@ -1,6 +1,7 @@
 import math
 
 import numpy as np
+import pytest
 import torch
 
 from gpt import GPT, GPTConfig
@@ -58,6 +59,31 @@ def test_an_online_mixture_scores_the_questions_as_the_online_mixer_scores_a_rec
         assert abs(got["bpb"] - expected["bpb"]) < 1e-5
 
 
+def answered_library(**settings):
+    """A library whose corpus holds the selection's questions with their answers."""
+    answered = [token for text in ("Q0? A: aaaa", "Q1? A: aab") for token in [0, *encode([text])[0]]]
+    return Library.of(answered, 64, 0, **settings)
+
+
+def test_an_online_mixture_with_a_library_scores_the_questions_as_a_recording_read_with_the_library_for_the_model(
+        tmp_path):
+    selection = make_selection(tmp_path)
+    mixture = small_mixture()
+    library = answered_library(lowest=2, discount=0.9, threads=2)
+    for context in (16, 6):
+        online = OnlineMixture(mixture, 0.3, sharpness=(5.0,), prior=0.1, library=library)
+        expected = evaluate(online, encode, 0, context, selection, suites=SUITES, batch_tokens=40)
+        recording = record(mixture, encode, 0, selection, context=context, batch_tokens=40, suites=SUITES,
+                           sharpness=(5.0,))
+        read = library_readings(recording, library, encode, 0, selection, settings=[(2, 0.9, True)], suites=SUITES)
+        instead = dict(recording, log_probs=torch.cat([read["log_probs"], recording["log_probs"][:, 1:]], 1))
+        got, = score_recording(instead, selection, online_mixer(0.3), suites=SUITES, prior=0.1)
+        assert abs(got["bpb"] - expected["bpb"]) < 1e-5
+        plain = evaluate(OnlineMixture(mixture, 0.3, sharpness=(5.0,), prior=0.1), encode, 0, context, selection,
+                         suites=SUITES, batch_tokens=40)
+        assert expected["bpb"] < plain["bpb"] - 0.1  # the corpus holds the answers
+
+
 def test_an_online_mixture_that_does_not_learn_and_remembers_nothing_reads_as_its_mixture():
     mixture = small_mixture()
     tokens = torch.randint(1, 64, (3, 25))
@@ -68,11 +94,13 @@ def test_an_online_mixture_that_does_not_learn_and_remembers_nothing_reads_as_it
                               mixture(idx, targets, reduction="none"), atol=1e-5)
 
 
-def test_an_online_mixtures_distributions_sum_to_one_and_give_each_next_token_the_probability_it_scores():
+@pytest.mark.parametrize("with_library", [False, True])
+def test_an_online_mixtures_distributions_sum_to_one_and_give_each_next_token_the_probability_it_scores(with_library):
     mixture = small_mixture()
     tokens = torch.randint(1, 64, (3, 25))
     idx, targets = tokens[:, :-1], tokens[:, 1:]
-    online = OnlineMixture(mixture, 0.3, sharpness=(5.0,), prior=0.1)
+    library = Library.of(tokens.flatten().tolist() * 2, 64, 0, lowest=2, discount=0.9) if with_library else None
+    online = OnlineMixture(mixture, 0.3, sharpness=(5.0,), prior=0.1, library=library)
     with torch.no_grad():
         whole = online(idx)
         scored = -online(idx, targets, reduction="none").view(targets.shape)
@@ -127,7 +155,6 @@ def test_a_library_corrects_the_recorded_model_only_where_its_corpus_holds_the_c
     for column in corrected:  # a corpus of document starts alone shares no context of two tokens with the questions
         assert torch.allclose(apart["log_probs"][:, column], model, atol=1e-6)
     assert apart["features"].shape == (len(model), 2)
-    answered = [token for text in ("Q0? A: aaaa", "Q1? A: aab") for token in [0, *encode([text])[0]]]
-    read = library_readings(recording, Library.of(answered, 64, 0), encode, 0, selection, suites=SUITES)
+    read = library_readings(recording, answered_library(), encode, 0, selection, suites=SUITES)
     for column in corrected:  # a corpus that holds the questions with their answers
         assert read["log_probs"][:, column].sum() > model.sum() + 1

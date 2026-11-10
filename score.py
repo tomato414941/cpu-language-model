@@ -12,6 +12,7 @@ point's scores.jsonl.
     python score.py runs/main/points/00004.000h --parts cache  # with only some of its parts
     python score.py runs/main/points/00004.000h --context 256  # reading at most 256 tokens before each answer token
     python score.py runs/main/points/00004.000h --online 0.1 --memories 5 10 20  # mixing that learns as it reads
+    python score.py runs/main/points/00004.000h --library runs/library   # the model corrected by a library
 """
 import argparse
 import json
@@ -65,16 +66,29 @@ def main():
     parser.add_argument("--memories", type=float, nargs="*", default=[],
                         help="mix in a document memory of each of these sharpnesses (parts.document_memory)")
     parser.add_argument("--memory-prior", type=float, default=0.1, help="a document memory's weight at a row's start")
+    parser.add_argument("--library", default=None, metavar="DIRECTORY",
+                        help="correct the model's probabilities by this library (library.py)")
+    parser.add_argument("--library-lowest", type=int, default=4, help="the lowest order of the library that is read")
+    parser.add_argument("--library-discount", type=float, default=0.9, help="the library's discount")
     args = parser.parse_args()
     saved, model, parts, gate, tokenizer = load_point(args.point, args.data,
                                                       [] if args.core_only else args.parts)
     names = [part.name for part in parts]
     reader = Mixture(model, parts, gate) if parts else model
-    if args.online or args.memories:
-        reader = OnlineMixture(Mixture(model, parts, gate), args.online, args.memories, args.memory_prior)
+    library, read = None, {}
+    if args.library:
+        from library import Library
+        library = Library.load(args.library, tokenizer.vocab, tokenizer.bos, lowest=args.library_lowest,
+                               discount=args.library_discount, threads=2)
+        read = dict(library=os.path.basename(os.path.normpath(args.library)), library_lowest=args.library_lowest,
+                    library_discount=args.library_discount)
+    if args.online or args.memories or library:
+        reader = OnlineMixture(Mixture(model, parts, gate), args.online, args.memories, args.memory_prior,
+                               library=library)
     online = ((f"-online{args.online:g}" if args.online else "")
               + (f"-memories{'-'.join(f'{s:g}' for s in args.memories)}-prior{args.memory_prior:g}"
-                 if args.memories else ""))
+                 if args.memories else "")
+              + ("-{library}-{library_lowest}-{library_discount:g}".format(**read) if library else ""))
     start = time.time()
     selection = args.selection or os.path.join(args.data, SELECTION)
     olmes_measure.check(selection)
@@ -89,8 +103,8 @@ def main():
     result = scorer(reader, tokenizer, selection, os.path.join(args.point, scores))
     record = dict(event="score", hours=round(saved["hours"], 3), model=saved["kind"], parts=[p.name for p in parts],
                   cooldown=saved["cooldown"], selection=named, context=args.context, online=args.online,
-                  memories=args.memories, **({"memory_prior": args.memory_prior} if args.memories else {}), **result,
-                  seconds=round(time.time() - start, 1))
+                  memories=args.memories, **({"memory_prior": args.memory_prior} if args.memories else {}), **read,
+                  **result, seconds=round(time.time() - start, 1))
     with open(os.path.join(args.point, "scores.jsonl"), "a") as file:
         file.write(json.dumps(record) + "\n")
     print(json.dumps(record), flush=True)
