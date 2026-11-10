@@ -113,9 +113,9 @@ LIBRARY_SETTINGS = [(1, 0.5, False), (1, 0.75, False), (1, 0.9, False), (2, 0.75
 
 def library_readings(recording, library, encode, bos, selection, settings=LIBRARY_SETTINGS, suites=SUITES):
     """A library's readings of a recording's positions under each setting, and its features there: names, (N, S) and
-    (N, 2)."""
+    (N, 2). It reads in large batches, whose rows the library splits among its threads."""
     read = lambda inputs, targets, model: torch.cat(library.readings(inputs, targets, settings, model), -1)
-    values = read_again(recording, read, encode, bos, selection, suites=suites)
+    values = read_again(recording, read, encode, bos, selection, batch_tokens=1 << 16, suites=suites)
     names = [f"{'model+' if based else ''}library {lowest} {discount:g}" for lowest, discount, based in settings]
     return dict(names=names, log_probs=values[:, :len(settings)].clone(), features=values[:, len(settings):].clone())
 
