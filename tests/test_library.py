@@ -27,11 +27,11 @@ def rows(seed=1, batch=2, length=40):
     return x, torch.randint(0, VOCAB, (batch, length), generator=generator)
 
 
-def by_hand(tokens, row, t, target, lowest, orders, discount):
-    """The probability of `target` after row[..t], and the longest order that occurs with its occurrences, counted
-    over the corpus one position at a time."""
+def by_hand(tokens, row, t, target, lowest, orders, discount, p=1 / VOCAB):
+    """The probability of `target` after row[..t], starting from `p`, and the longest order that occurs with its
+    occurrences, counted over the corpus one position at a time."""
     start = max(i for i in range(t + 1) if row[i] == BOS or i == 0)
-    p, longest, occurrences = 1 / VOCAB, 0, 0
+    longest, occurrences = 0, 0
     for k in range(1, min(orders, t - start + 1) + 1):
         context = row[t - k + 1:t + 1]
         places = [i for i in range(len(tokens) - k + 1) if tokens[i:i + k] == context]
@@ -67,6 +67,20 @@ def test_its_probabilities_are_those_of_counting_the_corpus_by_hand(lowest):
             p, longest, occurrences = by_hand(tokens, x[line].tolist(), t, int(y[line, t]), lowest, 8, 0.7)
             assert log_probs[line, t].exp() == pytest.approx(p, rel=1e-5)
             assert features[line, t].tolist() == pytest.approx([math.log1p(longest), math.log1p(occurrences)])
+
+
+def test_its_shares_give_a_targets_probability_from_wherever_the_reading_starts():
+    tokens = corpus()
+    library = Library.of(tokens, VOCAB, BOS, orders=8, samples=len(tokens))
+    x, y = rows()
+    counted, passed, _ = library.shares(x, y, [(1, 0.7), (3, 0.9)])
+    for column, (lowest, discount) in enumerate([(1, 0.7), (3, 0.9)]):
+        for line in range(x.shape[0]):
+            for t in range(x.shape[1]):
+                for start in (1 / VOCAB, 0.3, 1e-9):
+                    p, _, _ = by_hand(tokens, x[line].tolist(), t, int(y[line, t]), lowest, 8, discount, start)
+                    shares = counted[line, t, column].exp() + passed[line, t, column].exp() * start
+                    assert float(shares) == pytest.approx(p, rel=1e-6)   # the discounts are 32-bit numbers
 
 
 @pytest.mark.parametrize("samples", [3, 256])

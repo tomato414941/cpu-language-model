@@ -43,18 +43,20 @@ static void narrow(const uint16_t *text, const int32_t *suffixes, int64_t n, int
     *hi = l;
 }
 
-// The targets' log-probabilities under each of `settings` ways of reading the counts (logp: B*T*settings), or every
-// token's under the first setting (out: B*T*vocab). A setting uses the orders from lowest[s] up, with the discounts
-// discounts[s*(orders+1) + k] for order k, and starts from `base` if based[s] (log-probabilities: B*T of the targets,
-// or B*T*vocab of every token) and from the uniform distribution otherwise. first[w] is the rank of the first suffix
-// that starts with token w (vocab + 1 entries). features: B*T*2, log(1 + the longest order whose context occurs) and
-// log(1 + its occurrences).
+// The targets' shares under each of `settings` ways of reading the counts (counted, passed: B*T*settings), or every
+// token's log-probability under the first setting (out: B*T*vocab). A setting uses the orders from lowest[s] up, with
+// the discounts discounts[s*(orders+1) + k] for order k. A target's probability is counted + passed * p0, with p0 its
+// probability under whatever the reading starts from: counted is what the corpus's counts give the target themselves
+// and passed what they leave to the start, both as logarithms, so that the counts are read without knowing the start.
+// The distributions start from `base` (log-probabilities, B*T*vocab) or from the uniform distribution. first[w] is the
+// rank of the first suffix that starts with token w (vocab + 1 entries). features: B*T*2, log(1 + the longest order
+// whose context occurs) and log(1 + its occurrences).
 static void predict(const uint16_t *text, const int32_t *suffixes, int64_t n, const int64_t *first, int vocab,
                     const int64_t *x, const int64_t *y, int B, int T, int64_t bos, int orders, int samples,
-                    int settings, const int32_t *lowest, const float *discounts, const int32_t *based,
-                    const float *base, float *logp, float *out, float *features) {
+                    int settings, const int32_t *lowest, const float *discounts, const float *base, double *counted,
+                    double *passed, float *out, float *features) {
     uint16_t *count = calloc((size_t)vocab, sizeof *count), *seen = malloc((size_t)vocab * sizeof *seen);
-    double *p = malloc((size_t)settings * sizeof *p);
+    double *own = malloc((size_t)settings * sizeof *own), *rest = malloc((size_t)settings * sizeof *rest);
     int least = orders + 1;
     for (int s = 0; s < settings; s++)
         if (lowest[s] < least) least = lowest[s];
@@ -67,10 +69,9 @@ static void predict(const uint16_t *text, const int32_t *suffixes, int64_t n, co
             int64_t target = y ? y[at] : -1;
             float *dist = out ? out + at * vocab : NULL;
             if (target >= vocab) target = -1;
-            for (int s = 0; s < settings; s++) p[s] = base && based[s] ? exp((double)base[at]) : 1.0 / vocab;
+            for (int s = 0; s < settings; s++) own[s] = 0.0, rest[s] = 1.0;
             if (dist)
-                for (int w = 0; w < vocab; w++)
-                    dist[w] = base && based[0] ? expf(base[at * vocab + w]) : 1.0f / vocab;
+                for (int w = 0; w < vocab; w++) dist[w] = base ? expf(base[at * vocab + w]) : 1.0f / vocab;
             int64_t lo = 0, hi = n, occurrences = 0;
             int longest = 0;
             for (int k = 1; k <= orders && t - k + 1 >= start; k++) {
@@ -100,8 +101,9 @@ static void predict(const uint16_t *text, const int32_t *suffixes, int64_t n, co
                     if (target >= 0)
                         for (int s = 0; s < settings; s++) {
                             if (k < lowest[s]) continue;
-                            double d = discounts[s * (orders + 1) + k], c = count[target];
-                            p[s] = ((c > 0 ? c - d : 0.0) + d * types * p[s]) / total;
+                            double d = discounts[s * (orders + 1) + k], c = count[target], back = d * types / total;
+                            own[s] = (c > 0 ? c - d : 0.0) / total + back * own[s];
+                            rest[s] *= back;
                         }
                     if (dist) {
                         float d = discounts[k], back = d * types / total;
@@ -113,29 +115,33 @@ static void predict(const uint16_t *text, const int32_t *suffixes, int64_t n, co
             }
             features[at * 2] = (float)log1p((double)longest);
             features[at * 2 + 1] = (float)log1p((double)occurrences);
-            if (logp)
-                for (int s = 0; s < settings; s++) logp[at * settings + s] = target >= 0 ? (float)log(p[s]) : 0.0f;
+            if (counted)   // without a target: all of the probability, and nothing left to the start
+                for (int s = 0; s < settings; s++) {
+                    counted[at * settings + s] = target >= 0 ? log(own[s]) : 0.0;
+                    passed[at * settings + s] = target >= 0 ? log(rest[s]) : -INFINITY;
+                }
             if (dist)
                 for (int w = 0; w < vocab; w++) dist[w] = logf(dist[w]);
         }
     }
     free(count);
     free(seen);
-    free(p);
+    free(own);
+    free(rest);
 }
 
-void library_targets(const uint16_t *text, const int32_t *suffixes, int64_t n, const int64_t *first, int vocab,
-                     const int64_t *x, const int64_t *y, int B, int T, int64_t bos, int orders, int samples,
-                     int settings, const int32_t *lowest, const float *discounts, const int32_t *based,
-                     const float *base, float *logp, float *features) {
-    predict(text, suffixes, n, first, vocab, x, y, B, T, bos, orders, samples, settings, lowest, discounts, based,
-            base, logp, NULL, features);
+void library_shares(const uint16_t *text, const int32_t *suffixes, int64_t n, const int64_t *first, int vocab,
+                    const int64_t *x, const int64_t *y, int B, int T, int64_t bos, int orders, int samples,
+                    int settings, const int32_t *lowest, const float *discounts, double *counted, double *passed,
+                    float *features) {
+    predict(text, suffixes, n, first, vocab, x, y, B, T, bos, orders, samples, settings, lowest, discounts, NULL,
+            counted, passed, NULL, features);
 }
 
 void library_distributions(const uint16_t *text, const int32_t *suffixes, int64_t n, const int64_t *first, int vocab,
                            const int64_t *x, int B, int T, int64_t bos, int orders, int samples, int lowest,
                            const float *discounts, const float *base, float *out, float *features) {
-    int32_t low = lowest, based = base != NULL;
-    predict(text, suffixes, n, first, vocab, x, NULL, B, T, bos, orders, samples, 1, &low, discounts, &based, base,
+    int32_t low = lowest;
+    predict(text, suffixes, n, first, vocab, x, NULL, B, T, bos, orders, samples, 1, &low, discounts, base, NULL,
             NULL, out, features);
 }

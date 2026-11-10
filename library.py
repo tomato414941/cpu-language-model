@@ -13,6 +13,7 @@ reversed, uint16), suffixes.bin (its suffix array, int32) and library.json (what
 import argparse
 import itertools
 import json
+import math
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -20,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 
-from native import library_distributions, library_index, library_targets
+from native import library_distributions, library_index, library_shares
 from stream import source
 from tokenizer import Tokenizer
 
@@ -70,14 +71,20 @@ class Library:
             results = list(pool.map(lambda chunk: read(*chunk), chunks))
         return tuple(torch.cat(values) for values in zip(*results))
 
+    def shares(self, x, y, settings):
+        """What the corpus's counts give each target themselves and what they leave to the reading's start, as
+        logarithms (both (B, T, len(settings)), float64), and the features, (B, T, 2). A setting is (lowest order,
+        discount). The shares depend on the corpus alone, so they can be read ahead of, or away from, any model."""
+        return self._rows(lambda x, y: library_shares(
+            self.text, self.suffixes, self.first, self.vocab, x, y, self.bos, self.orders, self.samples,
+            [lowest for lowest, _ in settings], [[discount] * (self.orders + 1) for _, discount in settings]), x, y)
+
     def readings(self, x, y, settings, base=None):
         """log p(y_t | the tokens up to t) under each of `settings`, (B, T, len(settings)), and the features,
         (B, T, 2). A setting is (lowest order, discount, whether to start from `base`), with `base` the targets'
         log-probabilities under another reader, (B, T)."""
-        return self._rows(lambda x, y, base: library_targets(
-            self.text, self.suffixes, self.first, self.vocab, x, y, self.bos, self.orders, self.samples,
-            [lowest for lowest, _, _ in settings], [[discount] * (self.orders + 1) for _, discount, _ in settings],
-            [based for _, _, based in settings], base), x, y, base)
+        counted, passed, features = self.shares(x, y, [(lowest, discount) for lowest, discount, _ in settings])
+        return from_shares(counted, passed, self.vocab, [based for _, _, based in settings], base), features
 
     def target_log_probs(self, x, y, base=None):
         log_probs, features = self.readings(x, y, [(self.lowest, self.discount, base is not None)], base)
@@ -88,6 +95,15 @@ class Library:
         return self._rows(lambda x, base: library_distributions(
             self.text, self.suffixes, self.first, self.vocab, x, self.bos, self.orders, self.samples, self.lowest,
             [self.discount] * (self.orders + 1), base), x, base)
+
+
+def from_shares(counted, passed, vocab, based, base=None):
+    """The targets' log-probabilities, (B, T, settings), from their shares: log(counted + passed * p0), with p0 a
+    target's probability under `base` (its log-probabilities, (B, T)) for the settings that are `based` on it, and
+    under the uniform distribution over `vocab` tokens for the others."""
+    uniform = torch.full(counted.shape[:-1], -math.log(vocab), dtype=torch.float64)
+    start = torch.stack([uniform if base is None or not on_base else base.to(torch.float64) for on_base in based], -1)
+    return torch.logaddexp(counted, passed + start).float()
 
 
 def index(text):

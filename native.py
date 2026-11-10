@@ -62,8 +62,8 @@ def ngram_distributions(tables, buckets, orders, unigram, vocab, x, bos):
 
 _library.library_index.argtypes = [_pointer, _pointer, ctypes.c_int32]
 _library.library_index.restype = ctypes.c_int32
-_library.library_targets.argtypes = [_pointer, _pointer, _int64, _pointer, _int, _pointer, _pointer, _int, _int, _int64,
-                                     _int, _int, _int, _pointer, _pointer, _pointer, _pointer, _pointer, _pointer]
+_library.library_shares.argtypes = [_pointer, _pointer, _int64, _pointer, _int, _pointer, _pointer, _int, _int, _int64,
+                                    _int, _int, _int, _pointer, _pointer, _pointer, _pointer, _pointer]
 _library.library_distributions.argtypes = [_pointer, _pointer, _int64, _pointer, _int, _pointer, _int, _int, _int64,
                                            _int, _int, _int, _pointer, _pointer, _pointer, _pointer]
 
@@ -75,22 +75,23 @@ def library_index(text, suffixes):
         raise RuntimeError(f"libsais failed with {error}")
 
 
-def library_targets(text, suffixes, first, vocab, x, y, bos, orders, samples, lowest, discounts, based, base=None):
-    """The targets' log-probabilities under each setting (B, T, settings) and the features (B, T, 2). `text`,
-    `suffixes` and `first` are numpy arrays; a setting is its lowest order, its discounts by order (orders + 1 of
-    them, the first unused) and whether it starts from `base`, the targets' log-probabilities (B, T)."""
+def library_shares(text, suffixes, first, vocab, x, y, bos, orders, samples, lowest, discounts):
+    """What the corpus's counts give each target themselves and what they leave to the reading's start, as logarithms
+    under each setting (both (B, T, settings), float64), and the features (B, T, 2): a target's probability is
+    counted + passed * p0, with p0 its probability under whatever the reading starts from. `text`, `suffixes` and
+    `first` are numpy arrays; a setting is its lowest order and its discounts by order (orders + 1 of them, the first
+    unused)."""
     x, y = _tokens(x), _tokens(y)
     lowest = torch.as_tensor(lowest, dtype=torch.int32).contiguous()
     discounts = torch.as_tensor(discounts, dtype=torch.float32).contiguous().view(len(lowest), orders + 1)
-    based = torch.as_tensor(based, dtype=torch.int32).contiguous()
-    base = None if base is None else base.detach().contiguous().to(torch.float32)
-    logp = torch.empty(*x.shape, len(lowest), dtype=torch.float32)
+    counted = torch.empty(*x.shape, len(lowest), dtype=torch.float64)
+    passed = torch.empty(*x.shape, len(lowest), dtype=torch.float64)
     features = torch.empty(*x.shape, 2, dtype=torch.float32)
-    _library.library_targets(text.ctypes.data, suffixes.ctypes.data, len(text), first.ctypes.data, vocab,
-                             x.data_ptr(), y.data_ptr(), x.shape[0], x.shape[1], bos, orders, samples, len(lowest),
-                             lowest.data_ptr(), discounts.data_ptr(), based.data_ptr(),
-                             None if base is None else base.data_ptr(), logp.data_ptr(), features.data_ptr())
-    return logp, features
+    _library.library_shares(text.ctypes.data, suffixes.ctypes.data, len(text), first.ctypes.data, vocab,
+                            x.data_ptr(), y.data_ptr(), x.shape[0], x.shape[1], bos, orders, samples, len(lowest),
+                            lowest.data_ptr(), discounts.data_ptr(), counted.data_ptr(), passed.data_ptr(),
+                            features.data_ptr())
+    return counted, passed, features
 
 
 def library_distributions(text, suffixes, first, vocab, x, bos, orders, samples, lowest, discounts, base=None):
