@@ -26,15 +26,30 @@ from stream import source
 from tokenizer import Tokenizer
 
 
-class Library:
-    """A part that predicts from a library. Its features: log(1 + the longest order whose context occurs) and
-    log(1 + that context's occurrences). It reads the orders from `lowest` up, each with the same `discount`, and
-    counts at most `samples` occurrences per order; with a `base` (the log-probabilities of another reader) it starts
-    from that reader's distribution instead of the uniform one, so that it is that reader corrected by the corpus.
-    A batch's rows are split among `threads` threads."""
+class Reader:
+    """The targets' readings of whatever gives their shares: `shares(x, y, settings)`, with `vocab`, `lowest` and
+    `discount`. Its features: log(1 + the longest order whose context occurs) and log(1 + that context's occurrences).
+    With a `base` (the log-probabilities of another reader) a reading starts from that reader's distribution instead
+    of the uniform one, so that it is that reader corrected by the corpus."""
 
     name = "library"
     features = 2
+
+    def readings(self, x, y, settings, base=None):
+        """log p(y_t | the tokens up to t) under each of `settings`, (B, T, len(settings)), and the features,
+        (B, T, 2). A setting is (lowest order, discount, whether to start from `base`), with `base` the targets'
+        log-probabilities under another reader, (B, T)."""
+        counted, passed, features = self.shares(x, y, [(lowest, discount) for lowest, discount, _ in settings])
+        return from_shares(counted, passed, self.vocab, [based for _, _, based in settings], base), features
+
+    def target_log_probs(self, x, y, base=None):
+        log_probs, features = self.readings(x, y, [(self.lowest, self.discount, base is not None)], base)
+        return log_probs[..., 0], features
+
+
+class Library(Reader):
+    """A part that predicts from a library. It reads the orders from `lowest` up, each with the same `discount`, and
+    counts at most `samples` occurrences per order. A batch's rows are split among `threads` threads."""
 
     def __init__(self, text, suffixes, vocab, bos, lowest=1, orders=16, samples=256, discount=0.75, threads=1):
         if not 0 < samples < 1 << 16:
@@ -78,17 +93,6 @@ class Library:
         return self._rows(lambda x, y: library_shares(
             self.text, self.suffixes, self.first, self.vocab, x, y, self.bos, self.orders, self.samples,
             [lowest for lowest, _ in settings], [[discount] * (self.orders + 1) for _, discount in settings]), x, y)
-
-    def readings(self, x, y, settings, base=None):
-        """log p(y_t | the tokens up to t) under each of `settings`, (B, T, len(settings)), and the features,
-        (B, T, 2). A setting is (lowest order, discount, whether to start from `base`), with `base` the targets'
-        log-probabilities under another reader, (B, T)."""
-        counted, passed, features = self.shares(x, y, [(lowest, discount) for lowest, discount, _ in settings])
-        return from_shares(counted, passed, self.vocab, [based for _, _, based in settings], base), features
-
-    def target_log_probs(self, x, y, base=None):
-        log_probs, features = self.readings(x, y, [(self.lowest, self.discount, base is not None)], base)
-        return log_probs[..., 0], features
 
     def log_probs(self, x, base=None):
         """log p(w | the tokens up to t) for every w, (B, T, V), and the features; `base` is (B, T, V)."""
