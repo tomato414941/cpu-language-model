@@ -3,6 +3,7 @@ and deletes the server.
 
     python jobs.py runs-remote/NAME -- --model hybrid --ngram-orders 2 3 --until 2 --cooldown 0.1
     python jobs.py runs-remote/NAME --corpus-indexes 200 400 800 --recording KEY SHA256 BYTES --server-type cx53
+    python jobs.py runs-remote/NAME --start KEY SHA256 BYTES --variant base "--until 26 ..." --variant wide "..."
 
 write spec.json and code.tar.gz in runs-remote/NAME. The code is the committed tree with what git does not keep:
 the native code, the tokenizer and the evaluation's selection. The server installs the locked environment with uv
@@ -11,7 +12,10 @@ learn.py with the given arguments, and its log, its settings and its points' sco
 the store under runs/NAME in the bucket cpu-language-model. The second measures corpus indexes (corpus_index.py) on
 a point's recording (mixing.py record) that the store already holds under KEY: for each size, one corpus index of so
 many million tokens of each source, scored each alone and all side by side, and the scores come back, one file for
-each size.
+each size. The third compares ways of learning on one machine: each variant learns with its own arguments of
+learn.py, from the checkpoint that the store holds under KEY if --start names one, and its last point is measured:
+its scores with its parts, with the model alone and with the mixing that goes on learning, and its recording
+(mixing.py record) come back with its log and settings.
 
 `job-runner run DIRECTORY` carries a run, given the store's key (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and
 AWS_ENDPOINT_URL), the Hetzner Cloud token (HCLOUD_TOKEN, which job-runner takes from its own .env, the one its
@@ -21,6 +25,7 @@ watcher runs with) and the file holding the private key whose public half the se
 import argparse
 import io
 import json
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -53,6 +58,19 @@ MEASURE = ("mkdir -p results && for source in {sources}; do corpus_index=runs/co
            "&& .venv/bin/python -u mixing.py score point --corpus-indexes {corpus_indexes} --together "
            "--predictors 'corpus index 1 0.75' 'model+corpus index 2 0.75' --priors 0.05 >> {scores} "
            "&& rm -f point/corpus-index-*.pt")
+
+
+START = "start/checkpoint.pt"  # where a run of variants finds the checkpoint that they learn on from
+# Learn, then measure the last point and keep what comes back; the run's own files go, to leave room for the next.
+VARIANT = ("mkdir -p {out} results/{name}{start} "
+           "&& .venv/bin/python -u learn.py --out {out} {learn} "
+           "&& point=$(ls -d {out}/points/*h | sort | tail -n 1) "
+           "&& .venv/bin/python -u score.py $point{indexes} >> results/{name}/scores.jsonl "
+           "&& .venv/bin/python -u score.py $point --model-alone >> results/{name}/scores.jsonl "
+           "&& .venv/bin/python -u score.py $point --online 0.3 --continuous-caches 5 10 20{indexes} "
+           ">> results/{name}/scores.jsonl "
+           "&& .venv/bin/python -u mixing.py record $point{indexes} "
+           "&& cp $point/mixing-*.pt {out}/log.jsonl {out}/run.json results/{name}/ && rm -rf {out}")
 
 
 def spec(name, steps, budget=2.0, machine=MACHINE, sources=SOURCES, files=()):
@@ -91,6 +109,27 @@ def corpus_index_steps(sizes):
     return steps
 
 
+def variant_steps(variants, started=False):
+    """One step for each variant, a (name, learn.py's arguments): learn, from the stored checkpoint if `started`,
+    and measure the last point. The corpus indexes that a variant learns beside are its parts again when it is
+    measured."""
+    steps = []
+    for name, learn_args in variants:
+        indexes = []
+        if "--corpus-indexes" in learn_args:
+            for value in learn_args[learn_args.index("--corpus-indexes") + 1:]:
+                if value.startswith("--"):
+                    break
+                indexes.append(value)
+        command = VARIANT.format(out=f"runs/{name}", name=name, learn=shlex.join(learn_args),
+                                 start=f" && cp {START} runs/{name}/checkpoint.pt" if started else "",
+                                 indexes="".join(f" {part}" for part in (["--corpus-indexes", *indexes] if indexes
+                                                                         else [])))
+        steps.append({"name": name, "inputs": [START] if started else [], "outputs": [f"results/{name}"],
+                      "command": ["bash", "-c", command]})
+    return steps
+
+
 def write_code(path):
     """The committed tree, its commit's short hash as COMMIT, and the files of BESIDE, as a gzipped tar."""
     if subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True,
@@ -123,6 +162,11 @@ def main():
                              "learn.py")
     parser.add_argument("--recording", nargs=3, metavar=("KEY", "SHA256", "BYTES"),
                         help="the store's key of the point's recording that the corpus indexes are measured on")
+    parser.add_argument("--variant", nargs=2, action="append", metavar=("NAME", "ARGUMENTS"),
+                        help="learn with these arguments of learn.py, given as one string, and measure the last "
+                             "point; several variants run in turn on the one machine")
+    parser.add_argument("--start", nargs=3, metavar=("KEY", "SHA256", "BYTES"),
+                        help="the store's key of the checkpoint that the variants learn on from")
     argv = sys.argv[1:]  # learn.py's arguments follow a --, the rest is this script's
     cut = argv.index("--") if "--" in argv else len(argv)
     args, learn_args = parser.parse_args(argv[:cut]), argv[cut + 1:]
@@ -135,6 +179,12 @@ def main():
         key, sha256, size = args.recording
         steps = corpus_index_steps(args.corpus_indexes)
         files = [dict(path=RECORDING, key=key, sha256=sha256, bytes=int(size))]
+    elif args.variant:
+        if learn_args:
+            parser.error("--variant takes learn.py's arguments itself")
+        steps = variant_steps([(variant, shlex.split(text)) for variant, text in args.variant], bool(args.start))
+        files = [dict(path=START, key=args.start[0], sha256=args.start[1], bytes=int(args.start[2]))] \
+            if args.start else []
     else:
         steps, files = learn_steps(name, learn_args), []
     args.directory.mkdir(parents=True, exist_ok=True)

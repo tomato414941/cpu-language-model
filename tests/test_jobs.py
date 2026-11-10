@@ -1,6 +1,6 @@
 import subprocess
 
-from jobs import RECORDING, corpus_index_steps, learn_steps, spec
+from jobs import RECORDING, START, corpus_index_steps, learn_steps, spec, variant_steps
 
 
 def test_a_run_rents_the_lines_machine_type_and_runs_learn_with_its_arguments_into_runs_of_its_name():
@@ -48,3 +48,30 @@ def test_a_run_of_corpus_indexes_measures_one_of_each_source_alone_and_all_side_
     assert len(calls) == 12 and "--together" in calls[-1] and calls[-1].count("runs/corpus-index-") == 5
     assert calls[-2].endswith("--predictors corpus index 1 0.75") and calls[-2].count("runs/corpus-index-") == 5
     assert not list(tmp_path.glob("runs/*/*.bin")) and (tmp_path / "results" / "corpus-indexes-800m.txt").exists()
+
+
+def test_a_variant_learns_on_from_the_stored_checkpoint_and_its_last_point_is_measured(tmp_path):
+    step, = variant_steps([("wide", ["--until", "26", "--corpus-indexes", "runs/later", "--points-only"])],
+                          started=True)
+    assert (step["name"], step["inputs"], step["outputs"]) == ("wide", [START], ["results/wide"])
+    # run the step with a python that only records how it was called and leaves what the next call looks for
+    (tmp_path / ".venv" / "bin").mkdir(parents=True)
+    (tmp_path / "start").mkdir()
+    (tmp_path / START).write_text("checkpoint")
+    fake = tmp_path / ".venv" / "bin" / "python"
+    fake.write_text('#!/bin/sh\necho "$@" >> calls.txt\n'
+                    'case "$2" in learn.py) test -f "$4/checkpoint.pt" && mkdir -p "$4/points/00026.000h" '
+                    '&& : > "$4/log.jsonl" && : > "$4/run.json";; '
+                    'mixing.py) : > "$4/mixing-selection.pt";; score.py) echo "{}";; esac\n')
+    fake.chmod(0o755)
+    subprocess.run(step["command"], cwd=tmp_path, check=True)
+    calls = (tmp_path / "calls.txt").read_text().splitlines()
+    assert calls[0] == "-u learn.py --out runs/wide --until 26 --corpus-indexes runs/later --points-only"
+    assert calls[1] == "-u score.py runs/wide/points/00026.000h --corpus-indexes runs/later"
+    assert calls[2] == "-u score.py runs/wide/points/00026.000h --model-alone"
+    assert calls[4] == "-u mixing.py record runs/wide/points/00026.000h --corpus-indexes runs/later"
+    kept = sorted(path.name for path in (tmp_path / "results" / "wide").iterdir())
+    assert kept == ["log.jsonl", "mixing-selection.pt", "run.json", "scores.jsonl"]
+    assert not (tmp_path / "runs" / "wide").exists()
+    fresh, = variant_steps([("small", ["--until", "2"])])
+    assert fresh["inputs"] == [] and "checkpoint.pt" not in fresh["command"][2]
