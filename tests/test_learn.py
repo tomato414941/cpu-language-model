@@ -5,9 +5,10 @@ import torch
 import torch.nn.functional as F
 
 from gpt import GPT, GPTConfig
-from learn import load_scored, next_point, parse_mix, save_scored
+from learn import batch_losses, load_scored, next_point, parse_mix, save_scored
 from original import OriginalConfig, OriginalGPT
-from parts import PARTS, Gate
+from parts import PARTS, Gate, mix, part_outputs
+from test_mixing import small_mixture
 
 
 def test_measurements_come_at_the_listed_hours_then_at_a_fixed_interval():
@@ -17,6 +18,43 @@ def test_measurements_come_at_the_listed_hours_then_at_a_fixed_interval():
 
 def test_a_mix_lists_sources_with_their_weights():
     assert parse_mix(["fineweb-edu:2", "common-pile"]) == [("fineweb-edu", 2), ("common-pile", 1)]
+
+
+def test_the_gate_learns_from_the_mixture_and_the_model_from_its_own_loss_or_for_a_share_from_the_mixtures():
+    torch.manual_seed(1)
+    x, y = torch.randint(1, 64, (2, 16)), torch.randint(1, 64, (2, 16))
+
+    def fresh():  # the same model, parts and gate every time (the match part counts what it reads)
+        mixture = small_mixture()
+        return mixture.core.train(), mixture.gate, mixture.parts
+
+    def learned(mixture_loss):
+        model, gate, parts = fresh()
+        own, mixed, log_weights, objective = batch_losses(model, gate, parts, x, y, mixture_loss)
+        objective.backward()
+        return [p.grad for p in model.parameters()], [p.grad for p in gate.parameters()]
+
+    def expected(loss_of):
+        model, gate, parts = fresh()
+        losses, hidden = model(x, y, reduction="none", hidden=True)
+        outputs = part_outputs(parts, x, y)
+        log_weights = gate(hidden.detach(), [feature for _, feature in outputs])
+        loss = loss_of(losses, log_weights, [log_probs for log_probs, _ in outputs])
+        return torch.autograd.grad(loss, [*model.parameters(), *gate.parameters()], allow_unused=True)
+
+    log_probs = lambda losses: -losses.view(y.shape)
+    own = expected(lambda losses, log_weights, theirs: losses.mean())[:-len(learned(0.0)[1])]
+    shared = expected(lambda losses, log_weights, theirs: -mix(log_weights.detach(), [log_probs(losses)] + theirs)
+                      .mean())[:len(own)]
+    gates = expected(lambda losses, log_weights, theirs: -mix(log_weights, [log_probs(losses).detach()] + theirs)
+                     .mean())[len(own):]
+    for share in (0.0, 0.25, 1.0):
+        model_gradients, gate_gradients = learned(share)
+        for got, alone, mixture in zip(model_gradients, own, shared):
+            assert torch.allclose(got, (1 - share) * alone + share * mixture, atol=1e-6)
+        for got, wanted in zip(gate_gradients, gates):  # whatever the model learns from
+            assert torch.allclose(got, wanted, atol=1e-6)
+    assert any(not torch.allclose(alone, mixture, atol=1e-4) for alone, mixture in zip(own, shared))
 
 
 @pytest.mark.parametrize("shared", [True, False], ids=["averaged", "cooled"])

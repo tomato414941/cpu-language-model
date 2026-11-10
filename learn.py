@@ -17,7 +17,9 @@ the run then goes on from where it stopped. Each measured point keeps its checkp
 weights (to score again on other sets with score.py) in points/; run.json records each start's settings.
 
 --ngram-orders adds hashed n-gram tables to the input of the line's model; --parts adds parts that predict beside it,
-mixed by a gate (parts.py). Both can join a run that has been going without them.
+mixed by a gate (parts.py). Both can join a run that has been going without them. The model learns from its own loss,
+so that it stands without its parts; with --mixture-loss it learns, for that share, from the mixture's loss instead,
+which asks little of it where a part already predicts the token.
 
     python learn.py --out runs/main --parts cache
     python learn.py --out runs/original --model original --cooldown 0.1 --hours 24
@@ -81,6 +83,29 @@ class RowAdagrad:
         self.sums.index_add_(0, rows, values.square().mean(1))
         self.weight.index_add_(0, rows, values * (-self.lr / (self.sums[rows].sqrt() + self.eps))[:, None])
         self.weight.grad = None
+
+
+def batch_losses(model, gate, parts, x, y, mixture_loss=0.0):
+    """A batch's losses when parts predict beside the model: the model's own, the mixture's, the gate's log-weights,
+    and what to minimize. The parts that learn by counting count the batch. The gate learns from the mixture alone,
+    reading the model's hidden state as it is. The model learns from its own loss, and for the share `mixture_loss`
+    from the mixture's loss under the gate's weights as they are: there a token weighs as much as the model's part
+    in predicting it, so the model is asked little where a part already predicts the token."""
+    losses, hidden = model(x, y, reduction="none", hidden=True)
+    with torch.no_grad():
+        outputs = part_outputs(parts, x, y)
+        for part in parts:
+            if hasattr(part, "update"):
+                part.update(x, y)
+    log_weights = gate(hidden.detach(), [feature for _, feature in outputs])
+    theirs = [log_probs for log_probs, _ in outputs]
+    own, log_probs = losses.mean(), -losses.view(y.shape)
+    mixed = -mix(log_weights, [log_probs.detach()] + theirs).mean()  # only the gate learns from this
+    objective = own + mixed
+    if mixture_loss:
+        shared = -mix(log_weights.detach(), [log_probs] + theirs).mean()  # only the model learns from this
+        objective = (1 - mixture_loss) * own + mixture_loss * shared + mixed
+    return own, mixed, log_weights, objective
 
 
 def resident_mb():
@@ -228,6 +253,8 @@ def main():
     parser.add_argument("--ngram-lr", type=float, default=0.01)
     parser.add_argument("--parts", nargs="*", default=[], choices=sorted(PARTS))
     parser.add_argument("--gate-lr", type=float, default=1e-3)
+    parser.add_argument("--mixture-loss", type=float, default=0.0,
+                        help="the share of the model's loss that is the mixture's with its parts (0: its own alone)")
     parser.add_argument("--eval-core", action="store_true", help="also score the model without its parts")
     parser.add_argument("--eval-each", action="store_true", help="also score the model with each part alone")
     parser.add_argument("--eval-rc", action="store_true", help="also score accuracy on qa_rc (and the model without "
@@ -346,19 +373,10 @@ def main():
                 loss.backward()
                 total += loss.item()
                 continue
-            losses, hidden = model(x, y, reduction="none", hidden=True)
-            loss = losses.mean() / accumulation  # the model learns from its own loss alone
-            loss.backward()
-            total += loss.item()
-            with torch.no_grad():
-                outputs = part_outputs(parts, x, y)
-                for part in parts:
-                    if hasattr(part, "update"):
-                        part.update(x, y)  # parts that learn by counting
-            log_weights = gate(hidden.detach(), [feature for _, feature in outputs])
-            mixed = -mix(log_weights, [-losses.detach().view(y.shape)] + [lp for lp, _ in outputs]).mean() / accumulation
-            mixed.backward()  # only the gate learns from the mixture
-            mixed_total += mixed.item()
+            own, mixed, log_weights, objective = batch_losses(model, gate, parts, x, y, args.mixture_loss)
+            (objective / accumulation).backward()
+            total += (own / accumulation).item()
+            mixed_total += (mixed / accumulation).item()
             weights += log_weights.detach().exp().mean((0, 1)) / accumulation
         optimizer.step()
         for table in tables:
