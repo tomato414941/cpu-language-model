@@ -13,8 +13,9 @@ recording (mixing.py record) that the store already holds under KEY: for each si
 tokens of each source, read each alone and all side by side, and the scores come back, one file for each size.
 
 `job-runner run DIRECTORY` carries a run, given the store's key (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and
-AWS_ENDPOINT_URL), the Hetzner Cloud token (HCLOUD_TOKEN, which job-runner's own .env can give) and the file holding
-the private half of the key that the Hetzner project knows as dev-ovh-sg-servers (HETZNER_SSH_KEY_FILE).
+AWS_ENDPOINT_URL), the Hetzner Cloud token (HCLOUD_TOKEN, which job-runner takes from its own .env, the one its
+watcher runs with) and the file holding the private key whose public half the servers are given
+(HETZNER_SSH_KEY_FILE).
 """
 import argparse
 import io
@@ -26,8 +27,8 @@ from pathlib import Path
 
 from olmes import SELECTION
 
-MACHINE = {"kind": "hetzner", "server_type": "cx23", "location": "hel1", "image": "ubuntu-24.04",
-           "ssh_key": "dev-ovh-sg-servers"}  # the main line's machines' type and place, for comparable runs
+# the main line's machines' type and place, for comparable runs
+MACHINE = {"kind": "hetzner", "server_type": "cx23", "location": "hel1", "image": "ubuntu-24.04"}
 BUCKET = "cpu-language-model"
 UV = "0.13.5"
 SOURCES = (("fineweb-edu", 20), ("finemath-4plus", 4), ("common-pile", 2), ("cosmopedia-v2", 1),
