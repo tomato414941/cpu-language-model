@@ -21,6 +21,7 @@ import time
 
 import olmes_measure
 
+from corpus_index_server import open_corpus_index
 from gpt import GPT, GPTConfig
 from learn import EVAL_LENGTH, load_scored, score, score_rc
 from olmes import SELECTION
@@ -29,9 +30,18 @@ from parts import PARTS, Gate, Mixture, OnlineMixture
 from tokenizer import Tokenizer
 
 
-def load_point(point, data="data", names=None):
+def point_parts(names, vocab, bos, corpus_indexes=()):
+    """The parts of these names: those that PARTS builds, and corpus indexes, which must be given (`corpus_indexes`,
+    each under its name). A corpus index that is not given is left out, as a part that failed would be."""
+    given = {corpus_index.name: corpus_index for corpus_index in corpus_indexes}
+    return [PARTS[name](vocab, bos) if name in PARTS else given[name] for name in names
+            if name in PARTS or name in given]
+
+
+def load_point(point, data="data", names=None, corpus_indexes=()):
     """A measured point's scored weights as (saved, model, parts, gate, tokenizer), with the parts `names` (all of the
-    point's by default; [] for the model alone), their states and the gate's weights."""
+    point's by default; [] for the model alone), their states and the gate's weights. The point's parts that are
+    corpus indexes are taken from `corpus_indexes` (point_parts)."""
     saved = load_scored(point)
     config = dict(saved["config"])
     if saved["kind"] != "original":
@@ -42,7 +52,7 @@ def load_point(point, data="data", names=None):
     model.load_state_dict(saved["model"])
     tokenizer = Tokenizer.load(os.path.join(data, "tokenizer"))
     names = saved["parts"] if names is None else [name for name in saved["parts"] if name in names]
-    parts = [PARTS[name](tokenizer.vocab, tokenizer.bos) for name in names]
+    parts = point_parts(names, tokenizer.vocab, tokenizer.bos, corpus_indexes)
     for part in parts:
         if part.name in saved.get("part_states", {}):
             part.load_state_dict(saved["part_states"][part.name])
@@ -68,25 +78,26 @@ def main():
     parser.add_argument("--continuous-cache-prior", type=float, default=0.1,
                         help="a continuous cache's weight at a row's start")
     parser.add_argument("--corpus-indexes", nargs="+", default=[], metavar="DIRECTORY",
-                        help="mix in the predictions of each of these corpus indexes (corpus_index.py), or of those "
-                             "that a server keeps, as NAME@HOST:PORT (corpus_index_server.py)")
+                        help="corpus indexes (corpus_index.py), or those that a server keeps, as NAME@HOST:PORT "
+                             "(corpus_index_server.py): one that the point learned beside, by its name, is the "
+                             "point's part again, and the others' predictions are mixed in at a prior weight")
     parser.add_argument("--corpus-index-prior", type=float, default=0.05,
                         help="a corpus index's weight at a row's start")
     parser.add_argument("--corpus-index-lowest", type=int, default=1,
                         help="the lowest order at which a corpus index predicts")
     parser.add_argument("--corpus-index-discount", type=float, default=0.75, help="the corpus indexes' discount")
     args = parser.parse_args()
+    tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
+    opened = [open_corpus_index(entry, tokenizer.vocab, tokenizer.bos, threads=os.cpu_count() or 2,
+                                lowest=args.corpus_index_lowest, discount=args.corpus_index_discount)
+              for entry in args.corpus_indexes]
     saved, model, parts, gate, tokenizer = load_point(args.point, args.data,
-                                                      [] if args.model_alone else args.parts)
+                                                      [] if args.model_alone else args.parts, opened)
     names = [part.name for part in parts]
     predictor = Mixture(model, parts, gate) if parts else model
-    corpus_indexes, indexed = [], {}
-    if args.corpus_indexes:
-        from corpus_index_server import name_of, open_corpus_index
-        corpus_indexes = [open_corpus_index(entry, tokenizer.vocab, tokenizer.bos, threads=os.cpu_count() or 2,
-                                            lowest=args.corpus_index_lowest, discount=args.corpus_index_discount)
-                          for entry in args.corpus_indexes]
-        indexed = dict(corpus_indexes=[name_of(entry) for entry in args.corpus_indexes],
+    corpus_indexes, indexed = [corpus_index for corpus_index in opened if corpus_index.name not in names], {}
+    if corpus_indexes:
+        indexed = dict(corpus_indexes=[corpus_index.name for corpus_index in corpus_indexes],
                        corpus_index_prior=args.corpus_index_prior, corpus_index_lowest=args.corpus_index_lowest,
                        corpus_index_discount=args.corpus_index_discount)
     if args.online or args.continuous_caches or corpus_indexes:

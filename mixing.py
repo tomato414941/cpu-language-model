@@ -261,7 +261,10 @@ def main():
     if args.action == "record":
         from parts import Mixture
         from score import load_point
-        _, model, parts, gate, tokenizer = load_point(args.point, args.data)
+        tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
+        opened = [open_corpus_index(entry, tokenizer.vocab, tokenizer.bos, threads=os.cpu_count() or 2)
+                  for entry in args.corpus_indexes]   # those that the point learned beside, its parts again
+        _, model, parts, gate, tokenizer = load_point(args.point, args.data, corpus_indexes=opened)
         model.eval()
         olmes_measure.check(selection)
         torch.save(record(Mixture(model, parts, gate), tokenizer.encode, tokenizer.bos, selection,

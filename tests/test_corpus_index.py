@@ -145,7 +145,7 @@ class Words:
         return [[BOS] * bos + [int(word) for word in text.split()] for text in texts]
 
 
-def test_collecting_takes_each_sources_first_whole_documents_within_its_count(tmp_path):
+def test_collecting_takes_each_sources_first_whole_documents_within_its_count_after_those_it_skips(tmp_path):
     for name, texts in (("finemath-4plus", ["1 2 3", "4 5", "1 1 1 1"]), ("cosmopedia-v2", ["2 2", "3 3 3"])):
         (tmp_path / name).mkdir()
         pq.write_table(pa.table({"text": texts}), tmp_path / name / "train-0.parquet")
@@ -153,3 +153,6 @@ def test_collecting_takes_each_sources_first_whole_documents_within_its_count(tm
     assert text[::-1].tolist() == [BOS, 1, 2, 3, BOS, 4, 5, BOS, 2, 2, BOS, 3, 3, 3]   # "1 1 1 1" would pass 8
     assert text.dtype == np.uint16
     assert taken == {"finemath-4plus": dict(documents=2, tokens=7), "cosmopedia-v2": dict(documents=2, tokens=7)}
+    later, taken = collect(tmp_path, {"finemath-4plus": 100}, Words(), batch=2, skips={"finemath-4plus": 1})
+    assert later[::-1].tolist() == [BOS, 4, 5, BOS, 1, 1, 1, 1]   # after the first document
+    assert taken == {"finemath-4plus": dict(documents=2, tokens=8, skipped=1)}

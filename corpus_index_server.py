@@ -155,12 +155,16 @@ def name_of(entry):
 
 
 def open_corpus_index(entry, vocab, bos, threads=1, **settings):
-    """The corpus index that `entry` stands for: the one kept in a directory (CorpusIndex.load, its rows split among
-    `threads`), or for NAME@HOST:PORT the one that the server there keeps under NAME."""
+    """The corpus index that `entry` stands for, named as name_of names it: the one kept in a directory
+    (CorpusIndex.load, its rows split among `threads`), or for NAME@HOST:PORT the one that the server there keeps
+    under NAME."""
     served = SERVED.fullmatch(entry)
     if served:
-        return RemoteCorpusIndex((served.group(2), int(served.group(3))), served.group(1), vocab, **settings)
-    return CorpusIndex.load(entry, vocab, bos, threads=threads, **settings)
+        corpus_index = RemoteCorpusIndex((served.group(2), int(served.group(3))), served.group(1), vocab, **settings)
+    else:
+        corpus_index = CorpusIndex.load(entry, vocab, bos, threads=threads, **settings)
+    corpus_index.name = name_of(entry)
+    return corpus_index
 
 
 def main():

@@ -39,6 +39,7 @@ import time
 import olmes_measure
 import torch
 
+from corpus_index_server import open_corpus_index
 from gpt import GPT, GPTConfig, current_names
 from olmes import RC_SUITES, SELECTION, SUITES
 from olmes import evaluate as evaluate_olmes
@@ -253,6 +254,10 @@ def main():
                         help="width of the n-gram tables (0: the model's width); narrower ones are projected up")
     parser.add_argument("--ngram-lr", type=float, default=0.01)
     parser.add_argument("--parts", nargs="*", default=[], choices=sorted(PARTS))
+    parser.add_argument("--corpus-indexes", nargs="*", default=[], metavar="DIRECTORY",
+                        help="corpus indexes that predict beside the model as parts, each named after its directory "
+                             "(corpus_index.py), or NAME@HOST:PORT for one that a server keeps; none may hold the "
+                             "documents that the run learns from")
     parser.add_argument("--gate-lr", type=float, default=1e-3)
     parser.add_argument("--mixture-loss", type=float, default=0.0,
                         help="the share of the model's loss that is the mixture's with its parts (0: its own alone)")
@@ -277,6 +282,8 @@ def main():
     optimizer = model.setup_optimizer(**recipe["learning"])
     tables = [RowAdagrad(table.weight, args.ngram_lr) for table in model.ngrams]
     parts = [PARTS[name](tokenizer.vocab, tokenizer.bos) for name in args.parts]
+    parts += [open_corpus_index(entry, tokenizer.vocab, tokenizer.bos, threads=os.cpu_count() or 2)
+              for entry in args.corpus_indexes]
     gate = Gate(model.config.n_embd, parts)
     gate_optimizer = torch.optim.AdamW(gate.parameters(), lr=args.gate_lr, weight_decay=0.0) if parts else None
     dense = model.dense_parameters()

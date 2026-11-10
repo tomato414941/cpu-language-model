@@ -4,10 +4,12 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
 from learn import batch_losses, load_scored, next_point, parse_mix, save_scored
 from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, mix, part_outputs
+from score import point_parts
 from test_mixing import small_mixture
 
 
@@ -55,6 +57,34 @@ def test_the_gate_learns_from_the_mixture_and_the_model_from_its_own_loss_or_for
         for got, wanted in zip(gate_gradients, gates):  # whatever the model learns from
             assert torch.allclose(got, wanted, atol=1e-6)
     assert any(not torch.allclose(alone, mixture, atol=1e-4) for alone, mixture in zip(own, shared))
+
+
+def test_a_corpus_index_predicts_beside_the_model_as_a_part_that_the_gate_weighs_under_its_name():
+    torch.manual_seed(1)
+    x = torch.randint(1, 64, (2, 16))
+    x[:, 0] = 0
+    y = torch.cat([x[:, 1:], torch.randint(1, 64, (2, 1))], 1)
+    mixture = small_mixture()
+    corpus_index = CorpusIndex.of(x.flatten().tolist(), 64, 0)   # a corpus that holds the rows themselves
+    corpus_index.name = "rows"
+    parts = [*mixture.parts, corpus_index]
+    gate = Gate(32, parts)
+    with torch.no_grad():
+        gate.logits["rows"].bias.fill_(2.0)   # a gate that has come to trust the corpus index
+    without = batch_losses(mixture.model.train(), mixture.gate, mixture.parts, x, y)[1]
+    own, mixed, log_weights, objective = batch_losses(mixture.model, gate, parts, x, y)
+    assert log_weights.shape == (2, 16, 1 + len(parts)) and torch.isfinite(objective)
+    assert mixed < without - 0.5   # the corpus index knows what follows in its own corpus
+    objective.backward()
+    assert gate.logits["rows"].weight.grad.abs().sum() > 0
+
+
+def test_a_points_parts_are_built_by_name_and_its_corpus_indexes_are_those_given():
+    corpus_index = CorpusIndex.of([0, 1, 2, 3], 64, 0)
+    corpus_index.name = "web"
+    parts = point_parts(["cache", "web", "match"], 64, 0, [corpus_index])
+    assert [part.name for part in parts] == ["cache", "web", "match"] and parts[1] is corpus_index
+    assert [part.name for part in point_parts(["cache", "web", "match"], 64, 0)] == ["cache", "match"]
 
 
 @pytest.mark.parametrize("shared", [True, False], ids=["averaged", "cooled"])
