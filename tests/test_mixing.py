@@ -7,7 +7,7 @@ import torch
 from gpt import GPT, GPTConfig
 from library import Library
 from mixing import (components, evidence_mixer, gate_mixer, library_readings, online_mixer, read_again, record,
-                    score_recording)
+                    score_recording, ungated)
 from olmes import evaluate
 from parts import PARTS, Gate, Mixture, OnlineMixture, document_memory
 from test_olmes import make_selection
@@ -57,6 +57,24 @@ def test_an_online_mixture_scores_the_questions_as_the_online_mixer_scores_a_rec
                            sharpness=(5.0, 20.0))
         got, = score_recording(recording, selection, online_mixer(0.3), suites=SUITES, prior=0.1)
         assert abs(got["bpb"] - expected["bpb"]) < 1e-5
+
+
+def test_readers_kept_without_the_gate_mix_from_their_prior_weights_alone(tmp_path):
+    selection = make_selection(tmp_path)
+    mixture = small_mixture()
+    recording = record(mixture, encode, 0, selection, context=16, batch_tokens=40, suites=SUITES)
+    score = lambda readers, prior: score_recording(ungated(recording, readers), selection, gate_mixer, suites=SUITES,
+                                                   prior=prior)[0]["bpb"]
+    model = evaluate(mixture.core, encode, 0, 16, selection, suites=SUITES, batch_tokens=40)["bpb"]
+    assert abs(score(["model"], [1.0]) - model) < 1e-5  # the model alone, as its own evaluation scores it
+    assert score(["cache", "match"], [1.0, 0.0]) == pytest.approx(score(["cache"], [1.0]))
+    # two readers at a half each: as one reader that gives every token the mean of their probabilities
+    names = recording["names"]
+    mean = math.log(0.5) + torch.logaddexp(recording["log_probs"][:, names.index("cache")],
+                                           recording["log_probs"][:, names.index("match")])
+    one = dict(recording, names=["mean"], log_probs=mean[:, None], log_weights=recording["log_weights"][:, :0])
+    expected, = score_recording(one, selection, gate_mixer, suites=SUITES, prior=[1.0])
+    assert score(["cache", "match"], [0.5, 0.5]) == pytest.approx(expected["bpb"])
 
 
 def answered_library(**settings):

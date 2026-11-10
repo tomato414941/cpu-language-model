@@ -8,7 +8,8 @@ A window's positions before its answer are its question, so a mixer learns from 
 `record` also keeps document memories as further readers (Grave et al.'s continuous cache over the model's final
 hidden states), which the gate never saw; mixers give them a prior weight. `library` reads the same positions with
 libraries (library.py) under a few settings, and `score` then scores each reading beside the other readers at a prior
-weight.
+weight; with --together it also scores the readers that only count or look up (the parts and the libraries) without
+the model.
 
     python mixing.py record runs/main/points/00004.000h   # POINT/mixing-SELECTION.pt
     python mixing.py score runs/main/points/00004.000h    # the mixers' suite scores, on all questions and on halves
@@ -121,6 +122,14 @@ def library_readings(recording, library, encode, bos, selection, settings=LIBRAR
     return dict(names=names, log_probs=values[:, :len(settings)].clone(), features=values[:, len(settings):].clone())
 
 
+def ungated(recording, readers):
+    """The recording with only `readers` (names), none of them weighed by the gate, so that they mix from their prior
+    weights alone: for mixtures without the model, whose hidden state the gate reads."""
+    columns = [recording["names"].index(name) for name in readers]
+    return dict(recording, names=list(readers), log_probs=recording["log_probs"][:, columns],
+                log_weights=recording["log_weights"][:, :0])
+
+
 def _logsumexp(values):
     top = values.max(-1, keepdims=True)
     top = np.where(np.isfinite(top), top, 0.0)
@@ -179,9 +188,9 @@ def task_totals(recording, alias, mixer, prior=0.0):
     log_weights = np.zeros(log_probs.shape)  # past a window's end: uniform, and never counted
     extra = log_probs.shape[2] - gated
     priors = np.broadcast_to(np.asarray(prior, dtype=float), (extra,))
-    with np.errstate(divide="ignore"):
+    with np.errstate(divide="ignore", invalid="ignore"):
         log_weights[..., gated:] = np.log(priors)
-        shift = np.log(1.0 - priors.sum())
+        shift = np.log(1.0 - priors.sum())  # what the gate's readers share, if there are any
     for line, (_, offset, length, _) in enumerate(windows):
         log_probs[line, :length] = recording["log_probs"][offset:offset + length].double().numpy()
         log_weights[line, :length, :gated] = recording["log_weights"][offset:offset + length].double().numpy() + shift
@@ -287,6 +296,14 @@ def main():
                 for prior in args.priors:
                     show(f"together: {reader} at {prior:g} each", beside, online_mixer(0.3),
                          [0.1] * memories + [prior] * len(columns))
+                if reader.startswith("model+"):
+                    continue
+                # without the model: the readers that only count or look up, starting at equal weights
+                parts = recording["names"][1:recording["log_weights"].shape[1]]
+                libraries = beside["names"][len(recording["names"]):]
+                for name, kept in (("the parts and the libraries", parts + libraries), ("the libraries", libraries)):
+                    show(f"without the model, {name}: {reader}", ungated(beside, kept), online_mixer(0.3),
+                         [1 / len(kept)] * len(kept))
             return
         for directory in args.libraries:
             readings = torch.load(readings_path(directory), weights_only=False)
