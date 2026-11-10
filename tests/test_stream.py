@@ -1,6 +1,9 @@
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import torch
 
-from stream import Documents, best_fit_rows, packed_rows
+from stream import Documents, best_fit_rows, packed_rows, read_parquet
 
 
 class Bytes:
@@ -31,3 +34,15 @@ def test_packed_rows_continue_the_token_stream_across_batches():
 def test_documents_skip_what_a_previous_run_consumed():
     stream = Documents(["file"], lambda path: iter(["a", "b", "c"]), skip=2)
     assert stream.take(2) == ["c", "a"] and stream.consumed == 4
+
+
+def test_reading_a_parquet_file_holds_only_the_part_being_read(tmp_path):
+    random = np.random.default_rng(0)
+    texts = [random.bytes(2048).hex() for _ in range(8 * 1024)]  # 32 MiB that does not compress away
+    pq.write_table(pa.table({"text": texts}), tmp_path / "train.parquet", row_group_size=64)
+    before, held = pa.total_allocated_bytes(), 0
+    for index, text in enumerate(read_parquet(tmp_path / "train.parquet")):
+        assert text == texts[index]
+        if index % 1024 == 512:  # in the middle of each batch of documents
+            held = max(held, pa.total_allocated_bytes() - before)
+    assert held < 8 * 2**20  # a batch of 1,024 documents is 4 MiB of the file's 32

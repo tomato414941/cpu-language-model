@@ -16,7 +16,9 @@ from sources import HELD_OUT
 
 
 def read_parquet(path):
-    for batch in pq.ParquetFile(path).iter_batches(batch_size=1024, columns=["text"]):
+    # not pre-buffered: a pre-buffering reader keeps every byte it has read until the file is closed, so a stream
+    # that takes a day to read a file would hold the whole of it by the end
+    for batch in pq.ParquetFile(path, pre_buffer=False).iter_batches(batch_size=1024, columns=["text"]):
         yield from batch.column(0).to_pylist()
 
 
