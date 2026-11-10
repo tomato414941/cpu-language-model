@@ -84,24 +84,28 @@ def held_out(data):
 
 def best_fit_rows(documents, tokenizer, batch, length, buffer_size=1000, encode_batch=128):
     """Batches of rows of length + 1 tokens, each starting at a document's BOS: the largest buffered document that
-    fits goes in next, and when none fits, the shortest is cropped to fill the row. Yields (inputs, targets)."""
-    buffer = []
+    fits goes in next, and when none fits, the shortest is cropped to fill the row. A document too long for a row
+    waits in the buffer until it is the shortest there, so the longest ones seen stay for good: the buffer keeps of
+    each document its length and only the tokens that a row can take. Yields (inputs, targets)."""
+    buffer = []  # (a document's length, its first length + 1 tokens)
     rows = torch.empty((batch, length + 1), dtype=torch.long)
     while True:
         for row in range(batch):
             position = 0
             while position < length + 1:
                 while len(buffer) < buffer_size:
-                    buffer.extend(tokenizer.encode(documents.take(encode_batch), bos=True))
+                    buffer.extend((len(tokens), tokens[:length + 1])
+                                  for tokens in tokenizer.encode(documents.take(encode_batch), bos=True))
                 remaining = length + 1 - position
                 best, best_length = -1, 0
-                for index, document in enumerate(buffer):
-                    if best_length < len(document) <= remaining:
-                        best, best_length = index, len(document)
+                for index, (size, _) in enumerate(buffer):
+                    if best_length < size <= remaining:
+                        best, best_length = index, size
                 if best >= 0:
-                    document = buffer.pop(best)
+                    document = buffer.pop(best)[1]
                 else:
-                    document = buffer.pop(min(range(len(buffer)), key=lambda index: len(buffer[index])))[:remaining]
+                    shortest = min(range(len(buffer)), key=lambda index: buffer[index][0])
+                    document = buffer.pop(shortest)[1][:remaining]
                 rows[row, position:position + len(document)] = torch.tensor(document)
                 position += len(document)
         yield rows[:, :-1].clone(), rows[:, 1:].clone()
