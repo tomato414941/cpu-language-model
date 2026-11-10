@@ -6,13 +6,19 @@ follows, with the gate's log-weights. `score` scores ways of mixing them with ol
 as trained (the point's own scores), and mixers that go on learning while they read each window, as PAQ's mixers do.
 A window's positions before its answer are its question, so a mixer learns from them which reader to trust.
 `record` also keeps document memories as further readers (Grave et al.'s continuous cache over the model's final
-hidden states), which the gate never saw; mixers give them a prior weight.
+hidden states), which the gate never saw; mixers give them a prior weight. `library` reads the same positions with
+libraries (library.py), each on its own and as a correction of the model's recorded probabilities, and `score` then
+scores them too: beside the other readers at a prior weight, or in the model's place.
 
     python mixing.py record runs/main/points/00004.000h   # POINT/mixing-SELECTION.pt
     python mixing.py score runs/main/points/00004.000h    # the mixers' suite scores, on all questions and on halves
+    python mixing.py library runs/main/points/00004.000h --libraries runs/library   # POINT/library-NAME-SELECTION.pt
+    python mixing.py score runs/main/points/00004.000h --libraries runs/library
 """
 import argparse
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import olmes_measure
@@ -21,6 +27,7 @@ import torch
 from learn import EVAL_LENGTH
 from olmes import SELECTION, SUITES
 from parts import document_memory, part_outputs
+from tokenizer import Tokenizer
 
 
 @torch.no_grad()
@@ -44,16 +51,15 @@ def task_rows(encode, bos, groups, metrics, tasks, suites):
     return rows
 
 
-def record(mixture, encode, bos, selection, context=EVAL_LENGTH, batch_tokens=4096, suites=SUITES, sharpness=()):
-    """The readers' log-probabilities and the gate's log-weights at every position of every window of the suites'
-    questions: (N, P) tensors, with each task's windows as rows of (row, offset, length, answer's first position)."""
+def window_batches(encode, bos, selection, context=EVAL_LENGTH, batch_tokens=4096, suites=SUITES):
+    """The windows of the suites' questions in batches, each task's longest first: (task, inputs, targets, windows),
+    a window being (row, start, end, the answer's first position) in its row's tokens."""
     groups, metrics, tasks = olmes_measure.read_selection(selection)
-    log_probs, log_weights, windows, offset = [], [], {}, 0
     for alias, rows in task_rows(encode, bos, groups, metrics, tasks, suites).items():
         cut = sorted(((index, *window) for index, (tokens, answer) in enumerate(rows)
                       for window in olmes_measure.windows(len(tokens) - 1, answer, context)),
                      key=lambda window: window[2] - window[1], reverse=True)
-        kept, at = [], 0
+        at = 0
         while at < len(cut):
             longest = cut[at][2] - cut[at][1]
             batch = cut[at:at + max(1, batch_tokens // longest)]
@@ -64,15 +70,63 @@ def record(mixture, encode, bos, selection, context=EVAL_LENGTH, batch_tokens=40
                 tokens = torch.as_tensor(rows[index][0])
                 inputs[line, :end - start] = tokens[start:end]
                 targets[line, :end - start] = tokens[start + 1:end + 1]
-            lp, lw = components(mixture, inputs, targets, sharpness)
-            for line, (index, start, end, first) in enumerate(batch):
-                log_probs.append(lp[line, :end - start].float())
-                log_weights.append(lw[line, :end - start].float())
-                kept.append((index, offset, end - start, first - start))
-                offset += end - start
-        windows[alias] = torch.tensor(kept, dtype=torch.long)
+            yield alias, inputs, targets, batch
+
+
+def record(mixture, encode, bos, selection, context=EVAL_LENGTH, batch_tokens=4096, suites=SUITES, sharpness=()):
+    """The readers' log-probabilities and the gate's log-weights at every position of every window of the suites'
+    questions: (N, P) tensors, with each task's windows as rows of (row, offset, length, answer's first position)."""
+    log_probs, log_weights, windows, offset = [], [], {}, 0
+    for alias, inputs, targets, batch in window_batches(encode, bos, selection, context, batch_tokens, suites):
+        lp, lw = components(mixture, inputs, targets, sharpness)
+        for line, (index, start, end, first) in enumerate(batch):
+            log_probs.append(lp[line, :end - start].float())
+            log_weights.append(lw[line, :end - start].float())
+            windows.setdefault(alias, []).append((index, offset, end - start, first - start))
+            offset += end - start
     return dict(names=["model"] + list(mixture.names) + [f"memory {s:g}" for s in sharpness], context=context,
-                windows=windows, log_probs=torch.cat(log_probs), log_weights=torch.cat(log_weights))
+                windows={alias: torch.tensor(kept, dtype=torch.long) for alias, kept in windows.items()},
+                log_probs=torch.cat(log_probs), log_weights=torch.cat(log_weights))
+
+
+def read_again(recording, read, encode, bos, selection, batch_tokens=4096, suites=SUITES):
+    """What `read(inputs, targets, model)` gives at every position of a recording, in the recording's order: (N, R)
+    from its (B, T, R). `model` is the model's recorded log-probability of each target, (B, T)."""
+    values, offset, lines = [], 0, {}
+    for alias, inputs, targets, batch in window_batches(encode, bos, selection, recording["context"], batch_tokens,
+                                                        suites):
+        model = torch.zeros(inputs.shape)
+        line = lines.get(alias, 0)
+        for row, (index, start, end, first) in enumerate(batch):
+            if recording["windows"][alias][line + row].tolist() != [index, offset, end - start, first - start]:
+                raise ValueError(f"{alias}: the recording holds other windows")
+            model[row, :end - start] = recording["log_probs"][offset:offset + end - start, 0]
+            offset += end - start
+        lines[alias] = line + len(batch)
+        read_values = read(inputs, targets, model)
+        values.extend(read_values[row, :end - start].float() for row, (_, start, end, _) in enumerate(batch))
+    return torch.cat(values)
+
+
+# how a library is read for a recording: (lowest order, discount, whether it corrects the model's probabilities)
+LIBRARY_SETTINGS = [(1, 0.75, False)] + [(lowest, discount, True)
+                                         for lowest in (2, 4) for discount in (0.6, 0.75, 0.9, 0.95)]
+
+
+def library_readings(recording, library, encode, bos, selection, settings=LIBRARY_SETTINGS, threads=2,
+                     suites=SUITES):
+    """A library's readings of a recording's positions under each setting, and its features there: names, (N, S) and
+    (N, 2). Each batch's rows are read by `threads` threads."""
+
+    def read(inputs, targets, model):
+        with ThreadPoolExecutor(threads) as pool:
+            parts = list(pool.map(lambda chunk: torch.cat(library.readings(*chunk[:2], settings, chunk[2]), -1),
+                                  zip(*(tensor.chunk(threads) for tensor in (inputs, targets, model)))))
+        return torch.cat(parts)
+
+    values = read_again(recording, read, encode, bos, selection, suites=suites)
+    names = [f"{'model+' if based else ''}library {lowest} {discount:g}" for lowest, discount, based in settings]
+    return dict(names=names, log_probs=values[:, :len(settings)].clone(), features=values[:, len(settings):].clone())
 
 
 def _logsumexp(values):
@@ -124,16 +178,18 @@ def evidence_mixer(rate, keep):
 
 def task_totals(recording, alias, mixer, prior=0.0):
     """Each row's log-likelihood of its answer under `mixer`, summed over the row's windows. The readers that the
-    gate does not weigh (document memories) start at weight `prior` each, the gate's readers sharing the rest."""
+    gate does not weigh (document memories, libraries) start at weight `prior` (one for all, or one for each), the
+    gate's readers sharing the rest."""
     windows = recording["windows"][alias].numpy()
     lengths = windows[:, 2]
     gated = recording["log_weights"].shape[1]
     log_probs = np.full((len(windows), lengths.max(), len(recording["names"])), 0.0)
     log_weights = np.zeros(log_probs.shape)  # past a window's end: uniform, and never counted
     extra = log_probs.shape[2] - gated
+    priors = np.broadcast_to(np.asarray(prior, dtype=float), (extra,))
     with np.errstate(divide="ignore"):
-        log_weights[..., gated:] = np.log(prior)
-        shift = np.log(1.0 - prior * extra)
+        log_weights[..., gated:] = np.log(priors)
+        shift = np.log(1.0 - priors.sum())
     for line, (_, offset, length, _) in enumerate(windows):
         log_probs[line, :length] = recording["log_probs"][offset:offset + length].double().numpy()
         log_weights[line, :length, :gated] = recording["log_weights"][offset:offset + length].double().numpy() + shift
@@ -169,15 +225,23 @@ def score_recording(recording, selection, mixer, suites=SUITES, keeps=(None,), p
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("action", choices=["record", "score"])
+    parser.add_argument("action", choices=["record", "library", "score"])
     parser.add_argument("point")
     parser.add_argument("--selection", default=None, help=f"default: data/{SELECTION}")
     parser.add_argument("--data", default="data")
     parser.add_argument("--sharpness", type=float, nargs="*", default=[5.0, 10.0, 20.0],
                         help="record a document memory of each sharpness")
+    parser.add_argument("--libraries", nargs="*", default=[], metavar="DIRECTORY",
+                        help="the libraries to read the recording's positions with, or whose readings to score")
+    parser.add_argument("--priors", type=float, nargs="*", default=[0.1, 0.3],
+                        help="score a library's readings beside the other readers at each of these prior weights")
+    parser.add_argument("--readers", nargs="*", default=None, help="score only these of a library's readings")
     args = parser.parse_args()
     selection = args.selection or os.path.join(args.data, SELECTION)
-    path = os.path.join(args.point, f"mixing-{os.path.basename(os.path.normpath(selection))}.pt")
+    named = os.path.basename(os.path.normpath(selection))
+    path = os.path.join(args.point, f"mixing-{named}.pt")
+    readings_path = lambda directory: os.path.join(
+        args.point, f"library-{os.path.basename(os.path.normpath(directory))}-{named}.pt")
     if args.action == "record":
         from parts import Mixture
         from score import load_point
@@ -189,22 +253,56 @@ def main():
         print(f"recorded {path}", flush=True)
         return
     recording = torch.load(path, weights_only=False)
+    if args.action == "library":
+        from library import Library
+        tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
+        for directory in args.libraries:
+            start = time.time()
+            library = Library.load(directory, tokenizer.vocab, tokenizer.bos)
+            torch.save(library_readings(recording, library, tokenizer.encode, tokenizer.bos, selection),
+                       readings_path(directory))
+            print(f"read {readings_path(directory)} in {time.time() - start:.0f} s", flush=True)
+        return
+
+    def show(name, recording, mixer, prior):
+        whole, even, odd = score_recording(recording, selection, mixer, prior=prior,
+                                           keeps=(None, lambda i: i % 2 == 0, lambda i: i % 2 == 1))
+        print(f"{name:44s} " + "  ".join(f"{field} {whole[field]:.4f} ({even[field]:.4f}/{odd[field]:.4f})"
+                                         for field in whole), flush=True)
+
+    print("readers:", ", ".join(recording["names"]), flush=True)
+    memories = len(recording["names"]) - recording["log_weights"].shape[1]
+    if args.libraries:  # beside, or in the model's place in, the mixing that score.py does: online 0.3, memories 0.1
+        show("gate", recording, gate_mixer, 0.0)
+        show("online 0.3, memories 0.1", recording, online_mixer(0.3), 0.1)
+        for directory in args.libraries:
+            readings = torch.load(readings_path(directory), weights_only=False)
+            label = os.path.basename(os.path.normpath(directory))
+            for column, reader in enumerate(readings["names"]):
+                if args.readers is not None and reader not in args.readers:
+                    continue
+                values = readings["log_probs"][:, column:column + 1]
+                beside = dict(recording, names=recording["names"] + [reader],
+                              log_probs=torch.cat([recording["log_probs"], values], 1))
+                show(f"{label}: {reader} alone", beside, lambda log_probs, log_weights, valid: log_probs[..., -1], 0.0)
+                for prior in args.priors:
+                    show(f"{label}: {reader} at {prior:g}", beside, online_mixer(0.3), [0.1] * memories + [prior])
+                if reader.startswith("model+"):
+                    instead = dict(recording, log_probs=torch.cat([values, recording["log_probs"][:, 1:]], 1))
+                    show(f"{label}: {reader} as the model", instead, online_mixer(0.3), 0.1)
+        return
     model_alone = lambda log_probs, log_weights, valid: log_probs[..., 0]
     mixers = {"model alone": (model_alone, 0.0), "gate": (gate_mixer, 0.0),
               **{f"online {rate}": (online_mixer(rate), 0.0) for rate in (0.01, 0.03, 0.1, 0.3, 1.0)},
               **{f"evidence {rate} keep {keep}": (evidence_mixer(rate, keep), 0.0)
                  for rate in (0.1, 0.3, 1.0) for keep in (0.9, 0.99, 1.0)}}
-    if len(recording["names"]) > recording["log_weights"].shape[1]:  # document memories, at a few prior weights
+    if memories:  # document memories, at a few prior weights
         for prior in (0.01, 0.03, 0.1):
             mixers[f"gate, memories {prior}"] = (gate_mixer, prior)
             for rate in (0.1, 0.3):
                 mixers[f"online {rate}, memories {prior}"] = (online_mixer(rate), prior)
-    print("readers:", ", ".join(recording["names"]), flush=True)
     for name, (mixer, prior) in mixers.items():
-        whole, even, odd = score_recording(recording, selection, mixer, prior=prior,
-                                           keeps=(None, lambda i: i % 2 == 0, lambda i: i % 2 == 1))
-        print(f"{name:28s} " + "  ".join(f"{field} {whole[field]:.4f} ({even[field]:.4f}/{odd[field]:.4f})"
-                                         for field in whole), flush=True)
+        show(name, recording, mixer, prior)
 
 
 if __name__ == "__main__":

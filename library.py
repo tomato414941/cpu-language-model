@@ -1,0 +1,135 @@
+"""A library: a corpus kept whole and indexed, in which the model looks up the tokens it has just read.
+
+The dense model reads a few hundred million tokens a day on a small CPU. Sorting a corpus's suffixes takes no learning
+and about a minute per hundred million tokens, so a library can hold far more text than the model has read, six bytes
+a token on disk. At every position it finds the earlier occurrences of the last tokens, as long a run of them as occurs
+at all, and predicts from what followed them (native/library.c): an n-gram model of unbounded order, as infini-gram's.
+
+    python library.py runs/library --take fineweb-edu:50e6 finemath-4plus:25e6 common-pile:25e6
+
+indexes the first tokens of each source, whole documents in file order, each after a BOS: text.bin (the corpus
+reversed, uint16), suffixes.bin (its suffix array, int32) and library.json (what was taken).
+"""
+import argparse
+import json
+import os
+import time
+
+import numpy as np
+
+from native import library_distributions, library_index, library_targets
+from stream import source
+from tokenizer import Tokenizer
+
+
+class Library:
+    """A part that predicts from a library. Its features: log(1 + the longest order whose context occurs) and
+    log(1 + that context's occurrences). It reads the orders from `lowest` up, each with the same `discount`, and
+    counts at most `samples` occurrences per order; with a `base` (the log-probabilities of another reader) it starts
+    from that reader's distribution instead of the uniform one, so that it is that reader corrected by the corpus."""
+
+    name = "library"
+    features = 2
+
+    def __init__(self, text, suffixes, vocab, bos, lowest=1, orders=16, samples=256, discount=0.75):
+        if not 0 < samples < 1 << 16:
+            raise ValueError("samples must fit a 16-bit count")
+        self.text, self.suffixes, self.vocab, self.bos = text, suffixes, vocab, bos
+        self.lowest, self.orders, self.samples, self.discount = lowest, orders, samples, discount
+        counts = np.zeros(vocab, dtype=np.int64)
+        for at in range(0, len(text), 1 << 24):  # in blocks: bincount widens its input to 64 bits
+            block = np.bincount(text[at:at + (1 << 24)], minlength=vocab)
+            if len(block) > vocab:
+                raise ValueError("the library holds tokens outside the vocabulary")
+            counts += block
+        self.first = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
+
+    @classmethod
+    def of(cls, tokens, vocab, bos, **settings):
+        """The library of a corpus given as its tokens."""
+        text = np.ascontiguousarray(np.asarray(tokens, dtype=np.uint16)[::-1])
+        return cls(text, index(text), vocab, bos, **settings)
+
+    @classmethod
+    def load(cls, directory, vocab, bos, **settings):
+        """A library kept by `build`, mapped from its files."""
+        return cls(np.memmap(os.path.join(directory, "text.bin"), dtype=np.uint16, mode="r"),
+                   np.memmap(os.path.join(directory, "suffixes.bin"), dtype=np.int32, mode="r"), vocab, bos, **settings)
+
+    def readings(self, x, y, settings, base=None):
+        """log p(y_t | the tokens up to t) under each of `settings`, (B, T, len(settings)), and the features,
+        (B, T, 2). A setting is (lowest order, discount, whether to start from `base`), with `base` the targets'
+        log-probabilities under another reader, (B, T)."""
+        return library_targets(self.text, self.suffixes, self.first, self.vocab, x, y, self.bos, self.orders,
+                               self.samples, [lowest for lowest, _, _ in settings],
+                               [[discount] * (self.orders + 1) for _, discount, _ in settings],
+                               [based for _, _, based in settings], base)
+
+    def target_log_probs(self, x, y, base=None):
+        log_probs, features = self.readings(x, y, [(self.lowest, self.discount, base is not None)], base)
+        return log_probs[..., 0], features
+
+    def log_probs(self, x, base=None):
+        """log p(w | the tokens up to t) for every w, (B, T, V), and the features; `base` is (B, T, V)."""
+        return library_distributions(self.text, self.suffixes, self.first, self.vocab, x, self.bos, self.orders,
+                                     self.samples, self.lowest, [self.discount] * (self.orders + 1), base)
+
+
+def index(text):
+    """The suffix array (int32) of a text of 16-bit tokens."""
+    suffixes = np.empty(len(text), dtype=np.int32)
+    library_index(text, suffixes)
+    return suffixes
+
+
+def collect(data, takes, tokenizer, batch=256):
+    """The first documents of each source in file order, each after a BOS, for as long as they fit the source's count
+    of tokens in `takes` ({source: tokens}). Returns the corpus reversed (uint16) and what was taken of each source."""
+    text = np.empty(int(sum(takes.values())), dtype=np.uint16)
+    end, taken = len(text), {}
+    for name, count in takes.items():
+        documents, used, read = source(data, name), 0, 0
+        texts = (text_ for path in documents.paths for text_ in documents.read(path))
+        full = False
+        while not full:
+            chunk = [text_ for _, text_ in zip(range(batch), texts)]
+            if not chunk:
+                break
+            for tokens in tokenizer.encode(chunk, bos=True):
+                if used + len(tokens) > count:
+                    full = True
+                    break
+                text[end - len(tokens):end] = tokens[::-1]
+                end, used, read = end - len(tokens), used + len(tokens), read + 1
+        taken[name] = dict(documents=read, tokens=used)
+    return np.ascontiguousarray(text[end:]), taken
+
+
+def build(directory, data, takes):
+    start = time.time()
+    text, taken = collect(data, takes, Tokenizer.load(os.path.join(data, "tokenizer")))
+    read = time.time()
+    suffixes = index(text)
+    os.makedirs(directory, exist_ok=True)
+    text.tofile(os.path.join(directory, "text.bin"))
+    suffixes.tofile(os.path.join(directory, "suffixes.bin"))
+    record = dict(tokens=len(text), sources=taken, read_seconds=round(read - start, 1),
+                  index_seconds=round(time.time() - read, 1))
+    with open(os.path.join(directory, "library.json"), "w") as file:
+        file.write(json.dumps(record, indent=2) + "\n")
+    print(json.dumps(record), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("directory")
+    parser.add_argument("--take", nargs="+", required=True, metavar="SOURCE:TOKENS",
+                        help="how many tokens to index of each source, as fineweb-edu:50e6")
+    parser.add_argument("--data", default="data")
+    args = parser.parse_args()
+    takes = {name: int(float(count)) for name, count in (take.split(":") for take in args.take)}
+    build(args.directory, args.data, takes)
+
+
+if __name__ == "__main__":
+    main()

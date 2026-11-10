@@ -1,0 +1,130 @@
+import math
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import torch
+
+from library import Library, collect
+
+BOS, VOCAB = 0, 6
+
+
+def corpus(length=400, seed=0):
+    """Documents of a few random tokens each, so that contexts of several lengths repeat."""
+    generator = torch.Generator().manual_seed(seed)
+    tokens = torch.randint(1, VOCAB, (length,), generator=generator)
+    tokens[torch.rand(length, generator=generator) < 0.1] = BOS
+    return tokens.tolist()
+
+
+def rows(seed=1, batch=2, length=40):
+    generator = torch.Generator().manual_seed(seed)
+    x = torch.randint(1, VOCAB, (batch, length), generator=generator)
+    x[:, 0] = BOS
+    x[0, 17] = BOS
+    return x, torch.randint(0, VOCAB, (batch, length), generator=generator)
+
+
+def by_hand(tokens, row, t, target, lowest, orders, discount):
+    """The probability of `target` after row[..t], and the longest order that occurs with its occurrences, counted
+    over the corpus one position at a time."""
+    start = max(i for i in range(t + 1) if row[i] == BOS or i == 0)
+    p, longest, occurrences = 1 / VOCAB, 0, 0
+    for k in range(1, min(orders, t - start + 1) + 1):
+        context = row[t - k + 1:t + 1]
+        places = [i for i in range(len(tokens) - k + 1) if tokens[i:i + k] == context]
+        if not places:
+            break
+        longest, occurrences = k, len(places)
+        followers = [tokens[i + k] for i in places if i + k < len(tokens)]
+        if k < lowest or not followers:
+            continue
+        count = followers.count(target)
+        p = ((count - discount if count else 0.0) + discount * len(set(followers)) * p) / len(followers)
+    return p, longest, occurrences
+
+
+def test_a_library_gives_what_followed_a_context_in_its_corpus_the_most_probability():
+    library = Library.of([BOS, 1, 2, 3, 4, BOS, 5, 2, 3, 4, BOS, 1, 2, 3, 5], VOCAB, BOS)
+    x = torch.tensor([[BOS, 5, 2, 3], [BOS, 1, 2, 3]])
+    full, features = library.log_probs(x)
+    assert full[0, 3].argmax() == 4                       # "5 2 3" was followed by 4
+    assert full[1, 3, 4] > full[1, 3, 5] > full[1, 3, 1]  # "1 2 3" by 4 and by 5, "2 3" more often by 4, never by 1
+    assert features[0, 3, 0] == pytest.approx(math.log1p(4))           # "BOS 5 2 3" occurs, once
+    assert features[0, 3, 1] == pytest.approx(math.log1p(1))
+
+
+@pytest.mark.parametrize("lowest", [1, 3])
+def test_its_probabilities_are_those_of_counting_the_corpus_by_hand(lowest):
+    tokens = corpus()
+    library = Library.of(tokens, VOCAB, BOS, lowest=lowest, orders=8, samples=len(tokens), discount=0.7)
+    x, y = rows()
+    log_probs, features = library.target_log_probs(x, y)
+    for line in range(x.shape[0]):
+        for t in range(x.shape[1]):
+            p, longest, occurrences = by_hand(tokens, x[line].tolist(), t, int(y[line, t]), lowest, 8, 0.7)
+            assert log_probs[line, t].exp() == pytest.approx(p, rel=1e-5)
+            assert features[line, t].tolist() == pytest.approx([math.log1p(longest), math.log1p(occurrences)])
+
+
+@pytest.mark.parametrize("samples", [3, 256])
+@pytest.mark.parametrize("based", [False, True])
+def test_its_distributions_sum_to_one_and_agree_with_the_targets_view(samples, based):
+    library = Library.of(corpus(), VOCAB, BOS, lowest=2, orders=8, samples=samples, discount=0.8)
+    x, y = rows()
+    base = torch.log_softmax(torch.randn(*x.shape, VOCAB, generator=torch.Generator().manual_seed(2)), -1)
+    full, features = library.log_probs(x, base if based else None)
+    assert torch.allclose(full.exp().sum(-1), torch.ones(x.shape), atol=1e-5)
+    targets, target_features = library.target_log_probs(x, y, base.gather(-1, y[..., None])[..., 0] if based else None)
+    assert torch.allclose(full.gather(-1, y[..., None])[..., 0], targets, atol=1e-5)
+    assert torch.equal(features, target_features)
+
+
+def test_it_reads_several_settings_at_once_as_it_reads_each_alone():
+    tokens = corpus()
+    x, y = rows()
+    base = torch.log_softmax(torch.randn(*x.shape, generator=torch.Generator().manual_seed(3)), -1)
+    settings = [(1, 0.75, False), (2, 0.6, True), (4, 0.9, True)]
+    together, _ = Library.of(tokens, VOCAB, BOS, orders=8).readings(x, y, settings, base)
+    for column, (lowest, discount, on_base) in enumerate(settings):
+        alone = Library.of(tokens, VOCAB, BOS, lowest=lowest, orders=8, discount=discount)
+        expected, _ = alone.target_log_probs(x, y, base if on_base else None)
+        assert torch.allclose(together[..., column], expected, atol=1e-6)
+
+
+def test_contexts_never_reach_back_past_a_document_start():
+    library = Library.of([BOS, 1, 2, 3, 4, 5], VOCAB, BOS)
+    _, features = library.log_probs(torch.tensor([[BOS, 1, 2, BOS, 3, 4]]))
+    assert features[0, 2, 0] == pytest.approx(math.log1p(3))   # "BOS 1 2" is in the corpus
+    assert features[0, 5, 0] == pytest.approx(math.log1p(2))   # "3 4" is; "BOS 3 4" is not, and "2 BOS 3 4" is not read
+
+
+def test_a_context_that_occurs_nowhere_leaves_the_base_as_it_is():
+    library = Library.of([BOS, 1, 2, 3], VOCAB, BOS)
+    x = torch.tensor([[BOS, 4, 5]])
+    base = torch.log_softmax(torch.randn(1, 3, VOCAB, generator=torch.Generator().manual_seed(4)), -1)
+    full, features = library.log_probs(x, base)
+    assert torch.allclose(full[0, 1:], base[0, 1:], atol=1e-6)   # neither 4 nor 5 is in the corpus
+    assert features[0, 1:].abs().sum() == 0
+    uniform, _ = library.log_probs(x)
+    assert torch.allclose(uniform[0, 1:].exp(), torch.full((2, VOCAB), 1 / VOCAB))
+
+
+class Words:
+    """A tokenizer of one token per word: its number."""
+    bos = BOS
+
+    def encode(self, texts, bos=False):
+        return [[BOS] * bos + [int(word) for word in text.split()] for text in texts]
+
+
+def test_collecting_takes_each_sources_first_whole_documents_within_its_count(tmp_path):
+    for name, texts in (("finemath-4plus", ["1 2 3", "4 5", "1 1 1 1"]), ("cosmopedia-v2", ["2 2", "3 3 3"])):
+        (tmp_path / name).mkdir()
+        pq.write_table(pa.table({"text": texts}), tmp_path / name / "train-0.parquet")
+    text, taken = collect(tmp_path, {"finemath-4plus": 8, "cosmopedia-v2": 100}, Words(), batch=2)
+    assert text[::-1].tolist() == [BOS, 1, 2, 3, BOS, 4, 5, BOS, 2, 2, BOS, 3, 3, 3]   # "1 1 1 1" would pass 8
+    assert text.dtype == np.uint16
+    assert taken == {"finemath-4plus": dict(documents=2, tokens=7), "cosmopedia-v2": dict(documents=2, tokens=7)}

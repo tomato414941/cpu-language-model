@@ -4,7 +4,9 @@ import numpy as np
 import torch
 
 from gpt import GPT, GPTConfig
-from mixing import evidence_mixer, gate_mixer, online_mixer, record, score_recording
+from library import Library
+from mixing import (components, evidence_mixer, gate_mixer, library_readings, online_mixer, read_again, record,
+                    score_recording)
 from olmes import evaluate
 from parts import PARTS, Gate, Mixture, OnlineMixture, document_memory
 from test_olmes import make_selection
@@ -99,3 +101,33 @@ def test_a_document_memory_gives_a_target_the_weight_of_the_earlier_positions_li
     assert math.isclose(log_p[0, 0].item(), math.log(1 / 10), rel_tol=1e-6)  # nothing read before it
     assert log_p[0, 5].exp().item() > 0.9  # its twin at position 2 was followed by the same token
     assert log_p[0, 3].exp().item() < 0.01  # no earlier position was followed by its target
+
+
+def test_reading_a_recording_again_meets_the_same_tokens_at_the_same_positions(tmp_path):
+    selection = make_selection(tmp_path)
+    mixture = small_mixture()
+    recording = record(mixture, encode, 0, selection, context=6, batch_tokens=40, suites=SUITES)
+
+    def read(inputs, targets, model):
+        again, _ = components(mixture, inputs, targets)
+        return torch.stack([again[..., 0], model], -1)
+
+    values = read_again(recording, read, encode, 0, selection, batch_tokens=17, suites=SUITES)  # in other batches
+    assert torch.allclose(values[:, 0], recording["log_probs"][:, 0], atol=1e-5)
+    assert torch.equal(values[:, 1], recording["log_probs"][:, 0])
+
+
+def test_a_library_corrects_the_recorded_model_only_where_its_corpus_holds_the_context(tmp_path):
+    selection = make_selection(tmp_path)
+    recording = record(small_mixture(), encode, 0, selection, context=6, batch_tokens=40, suites=SUITES)
+    model = recording["log_probs"][:, 0]
+    apart = library_readings(recording, Library.of([0, 0, 0], 64, 0), encode, 0, selection, suites=SUITES)
+    corrected = [column for column, name in enumerate(apart["names"]) if name.startswith("model+")]
+    assert len(corrected) == len(apart["names"]) - 1 and apart["names"][0].startswith("library")
+    for column in corrected:  # a corpus of document starts alone shares no context of two tokens with the questions
+        assert torch.allclose(apart["log_probs"][:, column], model, atol=1e-6)
+    assert apart["features"].shape == (len(model), 2)
+    answered = [token for text in ("Q0? A: aaaa", "Q1? A: aab") for token in [0, *encode([text])[0]]]
+    read = library_readings(recording, Library.of(answered, 64, 0), encode, 0, selection, suites=SUITES)
+    for column in corrected:  # a corpus that holds the questions with their answers
+        assert read["log_probs"][:, column].sum() > model.sum() + 1
