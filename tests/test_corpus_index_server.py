@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from corpus_index import CorpusIndex
-from corpus_index_server import CorpusIndexServer, RemoteCorpusIndex
+from corpus_index_server import CorpusIndexServer, RemoteCorpusIndex, name_of, open_corpus_index
 from test_corpus_index import BOS, VOCAB, corpus, rows
 
 
@@ -51,3 +51,19 @@ def test_a_client_is_told_what_was_wrong_with_its_request_and_the_server_goes_on
         RemoteCorpusIndex(address, "first", VOCAB, orders=0).target_log_probs(x, y)
     got, _ = RemoteCorpusIndex(address, "first", VOCAB, orders=8).target_log_probs(x, y)
     assert torch.equal(got, corpus_indexes["first"].target_log_probs(x, y)[0])
+
+
+def test_an_entry_stands_for_the_corpus_index_in_a_directory_or_for_one_that_a_server_keeps(served, tmp_path):
+    address, corpus_indexes = served
+    local = corpus_indexes["first"]
+    directory = tmp_path / "small"
+    directory.mkdir()
+    local.text.tofile(directory / "text.bin")
+    local.suffixes.tofile(directory / "suffixes.bin")
+    x, y = rows()
+    for entry, name in ((str(directory), "small"), (f"first@{address[0]}:{address[1]}", "first")):
+        assert name_of(entry) == name
+        opened = open_corpus_index(entry, VOCAB, BOS, orders=8, lowest=2)
+        expected = CorpusIndex.of(corpus(), VOCAB, BOS, orders=8, lowest=2).target_log_probs(x, y)
+        for got, wanted in zip(opened.target_log_probs(x, y), expected):
+            assert torch.equal(got, wanted)

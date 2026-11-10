@@ -9,6 +9,9 @@ rows can be sent ahead of the model.
 
     python corpus_index_server.py web=runs/corpus-index-fineweb-edu-200m code=runs/corpus-index-common-pile-200m
 
+Where a command takes corpus indexes (score.py, mixing.py), NAME@HOST:PORT stands for the one that the server at
+HOST:PORT keeps under NAME, in place of a directory.
+
 A message, either way, is a 4-byte length (big-endian), that many bytes of JSON, and then as many bytes of arrays as
 the JSON's "bytes" says, little-endian. A request names a corpus index and gives the rows' shape, the settings (each a
 lowest order and a discount), the orders and the samples, followed by the rows and their targets as 32-bit integers.
@@ -20,6 +23,7 @@ import argparse
 import copy
 import json
 import os
+import re
 import socket
 import socketserver
 import struct
@@ -139,6 +143,24 @@ class RemoteCorpusIndex(IndexPredictions):
                            .view(B, T, len(settings)) for part in (0, 1))
         features = torch.from_numpy(np.frombuffer(payload, "<f4", B * T * 2, 2 * count * 8).copy()).view(B, T, 2)
         return counted, passed, features
+
+
+SERVED = re.compile(r"([^@/]+)@([^@/:]+):(\d+)")   # NAME@HOST:PORT
+
+
+def name_of(entry):
+    """What to call the corpus index that `entry` stands for: a directory's last part, or the NAME of NAME@HOST:PORT."""
+    served = SERVED.fullmatch(entry)
+    return served.group(1) if served else os.path.basename(os.path.normpath(entry))
+
+
+def open_corpus_index(entry, vocab, bos, threads=1, **settings):
+    """The corpus index that `entry` stands for: the one kept in a directory (CorpusIndex.load, its rows split among
+    `threads`), or for NAME@HOST:PORT the one that the server there keeps under NAME."""
+    served = SERVED.fullmatch(entry)
+    if served:
+        return RemoteCorpusIndex((served.group(2), int(served.group(3))), served.group(1), vocab, **settings)
+    return CorpusIndex.load(entry, vocab, bos, threads=threads, **settings)
 
 
 def main():

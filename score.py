@@ -68,7 +68,8 @@ def main():
     parser.add_argument("--continuous-cache-prior", type=float, default=0.1,
                         help="a continuous cache's weight at a row's start")
     parser.add_argument("--corpus-indexes", nargs="+", default=[], metavar="DIRECTORY",
-                        help="mix in the predictions of each of these corpus indexes (corpus_index.py)")
+                        help="mix in the predictions of each of these corpus indexes (corpus_index.py), or of those "
+                             "that a server keeps, as NAME@HOST:PORT (corpus_index_server.py)")
     parser.add_argument("--corpus-index-prior", type=float, default=0.05,
                         help="a corpus index's weight at a row's start")
     parser.add_argument("--corpus-index-lowest", type=int, default=1,
@@ -81,12 +82,11 @@ def main():
     predictor = Mixture(model, parts, gate) if parts else model
     corpus_indexes, indexed = [], {}
     if args.corpus_indexes:
-        from corpus_index import CorpusIndex
-        corpus_indexes = [CorpusIndex.load(directory, tokenizer.vocab, tokenizer.bos, lowest=args.corpus_index_lowest,
-                                           discount=args.corpus_index_discount, threads=os.cpu_count() or 2)
-                          for directory in args.corpus_indexes]
-        indexed = dict(corpus_indexes=[os.path.basename(os.path.normpath(directory))
-                                       for directory in args.corpus_indexes],
+        from corpus_index_server import name_of, open_corpus_index
+        corpus_indexes = [open_corpus_index(entry, tokenizer.vocab, tokenizer.bos, threads=os.cpu_count() or 2,
+                                            lowest=args.corpus_index_lowest, discount=args.corpus_index_discount)
+                          for entry in args.corpus_indexes]
+        indexed = dict(corpus_indexes=[name_of(entry) for entry in args.corpus_indexes],
                        corpus_index_prior=args.corpus_index_prior, corpus_index_lowest=args.corpus_index_lowest,
                        corpus_index_discount=args.corpus_index_discount)
     if args.online or args.continuous_caches or corpus_indexes:

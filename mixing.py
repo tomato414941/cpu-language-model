@@ -25,6 +25,7 @@ import numpy as np
 import olmes_measure
 import torch
 
+from corpus_index_server import name_of, open_corpus_index
 from learn import EVAL_LENGTH
 from olmes import SELECTION, SUITES
 from parts import continuous_cache, part_outputs
@@ -237,7 +238,7 @@ def main():
                         help="record a continuous cache of each sharpness")
     parser.add_argument("--corpus-indexes", nargs="*", default=[], metavar="DIRECTORY",
                         help="the corpus indexes to predict the recording's positions with, or whose predictions to "
-                             "score")
+                             "score; NAME@HOST:PORT for one that a server keeps (corpus_index_server.py)")
     parser.add_argument("--priors", type=float, nargs="*", default=[0.1],
                         help="score a corpus index's predictions beside the other predictors at each of these prior "
                              "weights")
@@ -254,10 +255,9 @@ def main():
     named = os.path.basename(os.path.normpath(selection))
     path = os.path.join(args.point, f"mixing-{named}.pt")
     # a corpus index's name with its orders and samples, when not the default ones
-    label = lambda directory: (os.path.basename(os.path.normpath(directory))
-                               + ("" if args.orders == 16 else f"-orders{args.orders}")
-                               + ("" if args.samples == 256 else f"-samples{args.samples}"))
-    predictions_path = lambda directory: os.path.join(args.point, f"corpus-index-{label(directory)}-{named}.pt")
+    label = lambda entry: (name_of(entry) + ("" if args.orders == 16 else f"-orders{args.orders}")
+                           + ("" if args.samples == 256 else f"-samples{args.samples}"))
+    predictions_path = lambda entry: os.path.join(args.point, f"corpus-index-{label(entry)}-{named}.pt")
     if args.action == "record":
         from parts import Mixture
         from score import load_point
@@ -270,18 +270,17 @@ def main():
         return
     recording = torch.load(path, weights_only=False)
     if args.action == "corpus-index":
-        from corpus_index import CorpusIndex
         tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
         # only the model's predictions are needed again: leave the memory to the corpus index
         recording = dict(context=recording["context"], windows=recording["windows"],
                          log_probs=recording["log_probs"][:, :1].clone())
-        for directory in args.corpus_indexes:
+        for entry in args.corpus_indexes:
             start = time.time()
-            corpus_index = CorpusIndex.load(directory, tokenizer.vocab, tokenizer.bos, orders=args.orders,
-                                            samples=args.samples, threads=os.cpu_count() or 2)
+            corpus_index = open_corpus_index(entry, tokenizer.vocab, tokenizer.bos, threads=os.cpu_count() or 2,
+                                             orders=args.orders, samples=args.samples)
             torch.save(corpus_index_predictions(recording, corpus_index, tokenizer.encode, tokenizer.bos, selection),
-                       predictions_path(directory))
-            print(f"predicted {predictions_path(directory)} in {time.time() - start:.0f} s", flush=True)
+                       predictions_path(entry))
+            print(f"predicted {predictions_path(entry)} in {time.time() - start:.0f} s", flush=True)
         return
 
     def show(name, recording, mixer, prior):
