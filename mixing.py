@@ -14,6 +14,7 @@ weight.
     python mixing.py score runs/main/points/00004.000h    # the mixers' suite scores, on all questions and on halves
     python mixing.py library runs/main/points/00004.000h --libraries runs/library   # POINT/library-NAME-SELECTION.pt
     python mixing.py score runs/main/points/00004.000h --libraries runs/library
+    python mixing.py score runs/main/points/00004.000h --libraries runs/web runs/code --together   # side by side
 """
 import argparse
 import os
@@ -227,6 +228,8 @@ def main():
     parser.add_argument("--priors", type=float, nargs="*", default=[0.1],
                         help="score a library's readings beside the other readers at each of these prior weights")
     parser.add_argument("--readers", nargs="*", default=None, help="score only these of a library's readings")
+    parser.add_argument("--together", action="store_true",
+                        help="score the libraries' readings side by side, each library a reader of its own")
     parser.add_argument("--orders", type=int, default=16, help="the longest order a library is read at")
     parser.add_argument("--samples", type=int, default=256, help="the most occurrences a library counts per order")
     args = parser.parse_args()
@@ -275,6 +278,16 @@ def main():
     if args.libraries:  # beside the readers of the mixing that score.py does: online 0.3, memories 0.1
         show("gate", recording, gate_mixer, 0.0)
         show("online 0.3, memories 0.1", recording, online_mixer(0.3), 0.1)
+        if args.together:
+            every = [torch.load(readings_path(directory), weights_only=False) for directory in args.libraries]
+            for reader in args.readers or every[0]["names"]:
+                columns = [readings["log_probs"][:, readings["names"].index(reader)][:, None] for readings in every]
+                beside = dict(recording, log_probs=torch.cat([recording["log_probs"], *columns], 1),
+                              names=recording["names"] + [f"{label(d)} {reader}" for d in args.libraries])
+                for prior in args.priors:
+                    show(f"together: {reader} at {prior:g} each", beside, online_mixer(0.3),
+                         [0.1] * memories + [prior] * len(columns))
+            return
         for directory in args.libraries:
             readings = torch.load(readings_path(directory), weights_only=False)
             for column, reader in enumerate(readings["names"]):
