@@ -65,19 +65,20 @@ def answered_library(**settings):
     return Library.of(answered, 64, 0, **settings)
 
 
-def test_an_online_mixture_with_a_library_scores_the_questions_as_a_recording_read_with_the_library_for_the_model(
+def test_an_online_mixture_with_a_library_scores_the_questions_as_the_online_mixer_scores_a_recording_with_its_reading(
         tmp_path):
     selection = make_selection(tmp_path)
     mixture = small_mixture()
-    library = answered_library(lowest=2, discount=0.9, threads=2)
+    library = answered_library(lowest=1, discount=0.75, threads=2)
     for context in (16, 6):
-        online = OnlineMixture(mixture, 0.3, sharpness=(5.0,), prior=0.1, library=library)
+        online = OnlineMixture(mixture, 0.3, sharpness=(5.0,), prior=0.1, library=library, library_prior=0.2)
         expected = evaluate(online, encode, 0, context, selection, suites=SUITES, batch_tokens=40)
         recording = record(mixture, encode, 0, selection, context=context, batch_tokens=40, suites=SUITES,
                            sharpness=(5.0,))
-        read = library_readings(recording, library, encode, 0, selection, settings=[(2, 0.9, True)], suites=SUITES)
-        instead = dict(recording, log_probs=torch.cat([read["log_probs"], recording["log_probs"][:, 1:]], 1))
-        got, = score_recording(instead, selection, online_mixer(0.3), suites=SUITES, prior=0.1)
+        read = library_readings(recording, library, encode, 0, selection, settings=[(1, 0.75, False)], suites=SUITES)
+        beside = dict(recording, names=recording["names"] + read["names"],
+                      log_probs=torch.cat([recording["log_probs"], read["log_probs"]], 1))
+        got, = score_recording(beside, selection, online_mixer(0.3), suites=SUITES, prior=[0.1, 0.2])
         assert abs(got["bpb"] - expected["bpb"]) < 1e-5
         plain = evaluate(OnlineMixture(mixture, 0.3, sharpness=(5.0,), prior=0.1), encode, 0, context, selection,
                          suites=SUITES, batch_tokens=40)
@@ -99,8 +100,8 @@ def test_an_online_mixtures_distributions_sum_to_one_and_give_each_next_token_th
     mixture = small_mixture()
     tokens = torch.randint(1, 64, (3, 25))
     idx, targets = tokens[:, :-1], tokens[:, 1:]
-    library = Library.of(tokens.flatten().tolist() * 2, 64, 0, lowest=2, discount=0.9) if with_library else None
-    online = OnlineMixture(mixture, 0.3, sharpness=(5.0,), prior=0.1, library=library)
+    library = Library.of(tokens.flatten().tolist() * 2, 64, 0) if with_library else None
+    online = OnlineMixture(mixture, 0.3, sharpness=(5.0,), prior=0.1, library=library, library_prior=0.2)
     with torch.no_grad():
         whole = online(idx)
         scored = -online(idx, targets, reduction="none").view(targets.shape)
