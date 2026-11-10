@@ -25,15 +25,23 @@ def test_the_results_step_gathers_the_log_settings_and_scores_without_the_weight
     assert kept == ["log.jsonl", "points/00002.000h/scores.jsonl", "run.json"]
 
 
-def test_a_library_run_measures_each_size_in_the_training_mixs_shares_on_the_recording_and_returns_its_scores():
-    first, second = library_steps([400, 1600])
-    assert (first["name"], first["inputs"], first["outputs"]) == ("library-400m", [RECORDING],
-                                                                  ["results/library-400m.txt"])
-    command = second["command"][2]
-    assert ("library.py runs/library-1600m --take fineweb-edu:400000000 cosmopedia-v2:400000000 "
-            "finemath-4plus:200000000 infiwebmath-4plus:200000000 common-pile:400000000 ") in command
-    assert "mixing.py library point --libraries runs/library-1600m" in command
-    assert "mixing.py score point --libraries runs/library-1600m > results/library-1600m.txt" in command
+def test_a_library_run_measures_a_library_of_each_source_alone_and_all_side_by_side_and_returns_the_scores(tmp_path):
+    first, second = library_steps([200, 800])
+    assert (first["name"], first["inputs"], first["outputs"]) == ("libraries-200m", [RECORDING],
+                                                                  ["results/libraries-200m.txt"])
     files = [dict(path=RECORDING, key="inputs/recording.pt", sha256="0" * 64, bytes=1)]
     value = spec("libraries", [first, second], files=files)
-    assert value["files"] == files and [step["name"] for step in value["steps"]] == ["library-400m", "library-1600m"]
+    assert value["files"] == files and [step["name"] for step in value["steps"]] == ["libraries-200m", "libraries-800m"]
+    # run the step with a python that only records how it was called
+    (tmp_path / ".venv" / "bin").mkdir(parents=True)
+    fake = tmp_path / ".venv" / "bin" / "python"
+    fake.write_text('#!/bin/sh\necho "$@" >> calls.txt\n'
+                    'case "$2" in library.py) mkdir -p "$3"; echo "{}" > "$3/library.json"; : > "$3/text.bin";; esac\n')
+    fake.chmod(0o755)
+    subprocess.run(second["command"], cwd=tmp_path, check=True)
+    calls = (tmp_path / "calls.txt").read_text().splitlines()
+    assert calls[0] == "-u library.py runs/library-fineweb-edu-800m --take fineweb-edu:800e6"
+    assert calls[1] == "-u mixing.py library point --libraries runs/library-fineweb-edu-800m"
+    assert len(calls) == 12 and "--together" in calls[-1] and calls[-1].count("runs/library-") == 5
+    assert calls[-2].endswith("--readers library 1 0.75") and calls[-2].count("runs/library-") == 5
+    assert not list(tmp_path.glob("runs/*/*.bin")) and (tmp_path / "results" / "libraries-800m.txt").exists()

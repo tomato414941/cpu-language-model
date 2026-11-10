@@ -65,24 +65,26 @@ def answered_library(**settings):
     return Library.of(answered, 64, 0, **settings)
 
 
-def test_an_online_mixture_with_a_library_scores_the_questions_as_the_online_mixer_scores_a_recording_with_its_reading(
+def test_an_online_mixture_with_libraries_scores_the_questions_as_the_online_mixer_scores_their_recorded_readings(
         tmp_path):
     selection = make_selection(tmp_path)
     mixture = small_mixture()
-    library = answered_library(lowest=1, discount=0.75, threads=2)
+    libraries = [answered_library(threads=2), Library.of([0, *encode(["Q0? B: none of these"])[0]], 64, 0)]
+    setting = [(libraries[0].lowest, libraries[0].discount, False)]
     for context in (16, 6):
-        online = OnlineMixture(mixture, 0.3, sharpness=(5.0,), prior=0.1, library=library, library_prior=0.2)
+        online = OnlineMixture(mixture, 0.3, sharpness=(5.0,), prior=0.1, libraries=libraries, library_prior=0.2)
         expected = evaluate(online, encode, 0, context, selection, suites=SUITES, batch_tokens=40)
         recording = record(mixture, encode, 0, selection, context=context, batch_tokens=40, suites=SUITES,
                            sharpness=(5.0,))
-        read = library_readings(recording, library, encode, 0, selection, settings=[(1, 0.75, False)], suites=SUITES)
-        beside = dict(recording, names=recording["names"] + read["names"],
-                      log_probs=torch.cat([recording["log_probs"], read["log_probs"]], 1))
-        got, = score_recording(beside, selection, online_mixer(0.3), suites=SUITES, prior=[0.1, 0.2])
+        read = [library_readings(recording, library, encode, 0, selection, settings=setting, suites=SUITES)
+                for library in libraries]
+        beside = dict(recording, names=recording["names"] + ["first", "second"],
+                      log_probs=torch.cat([recording["log_probs"], *(each["log_probs"] for each in read)], 1))
+        got, = score_recording(beside, selection, online_mixer(0.3), suites=SUITES, prior=[0.1, 0.2, 0.2])
         assert abs(got["bpb"] - expected["bpb"]) < 1e-5
         plain = evaluate(OnlineMixture(mixture, 0.3, sharpness=(5.0,), prior=0.1), encode, 0, context, selection,
                          suites=SUITES, batch_tokens=40)
-        assert expected["bpb"] < plain["bpb"] - 0.1  # the corpus holds the answers
+        assert expected["bpb"] < plain["bpb"] - 0.1  # the first corpus holds the answers
 
 
 def test_an_online_mixture_that_does_not_learn_and_remembers_nothing_reads_as_its_mixture():
@@ -100,8 +102,8 @@ def test_an_online_mixtures_distributions_sum_to_one_and_give_each_next_token_th
     mixture = small_mixture()
     tokens = torch.randint(1, 64, (3, 25))
     idx, targets = tokens[:, :-1], tokens[:, 1:]
-    library = Library.of(tokens.flatten().tolist() * 2, 64, 0) if with_library else None
-    online = OnlineMixture(mixture, 0.3, sharpness=(5.0,), prior=0.1, library=library, library_prior=0.2)
+    libraries = [Library.of(tokens.flatten().tolist() * 2, 64, 0), Library.of([0, 1, 2, 3], 64, 0)] * with_library
+    online = OnlineMixture(mixture, 0.3, sharpness=(5.0,), prior=0.1, libraries=libraries, library_prior=0.2)
     with torch.no_grad():
         whole = online(idx)
         scored = -online(idx, targets, reduction="none").view(targets.shape)

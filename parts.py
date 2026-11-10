@@ -7,8 +7,8 @@ by counting), and only the gate learns from the mixture, so that a part can be a
 retraining the others. A part enters with a weight near zero, so adding it barely changes the predictions, and a part
 that fails (an error, or a value that is not finite) is left out of the sum, the others' weights scaled to fill in.
 An OnlineMixture goes on learning while it reads, as PAQ's mixers do: the weights move toward the parts that have
-been right in the row, and document memories over the GPT's hidden states join the parts, as can a library, a
-corpus kept whole and indexed (library.py).
+been right in the row, and document memories over the GPT's hidden states join the parts, as can libraries,
+corpora kept whole and indexed (library.py).
 """
 import math
 
@@ -263,14 +263,14 @@ class OnlineMixture(nn.Module):
     zero in each row and moves after every position (online_log_weights), so that the readers that have been right
     in the row gain weight. Beside the GPT and the parts it reads a document memory of each sharpness
     (document_memory), which the gate does not weigh: each starts at weight `prior`, the gate's readers sharing the
-    rest. A `library` (library.Library) is one more such reader, starting at weight `library_prior`. It takes the
-    token that follows each position from the input itself, so that positions that are read but not scored (a
-    question before its answer) teach it too. Its interface is the GPT's."""
+    rest. Each of `libraries` (library.Library) is one more such reader, starting at weight `library_prior`. It
+    takes the token that follows each position from the input itself, so that positions that are read but not scored
+    (a question before its answer) teach it too. Its interface is the GPT's."""
 
-    def __init__(self, mixture, rate, sharpness=(), prior=0.0, floor=0.01, library=None, library_prior=0.1):
+    def __init__(self, mixture, rate, sharpness=(), prior=0.0, floor=0.01, libraries=(), library_prior=0.1):
         super().__init__()
         self.mixture, self.rate, self.sharpness, self.prior, self.floor = mixture, rate, tuple(sharpness), prior, floor
-        self.library, self.library_prior = library, library_prior
+        self.libraries, self.library_prior = tuple(libraries), library_prior
 
     def forward(self, idx, targets=None, reduction="mean"):
         mixture, whole = self.mixture, targets is None
@@ -291,8 +291,8 @@ class OnlineMixture(nn.Module):
         log_probs = [core] + [lp for lp, _ in outputs] + [
             document_memory(hidden, following, sharpness, vocab, self.floor, whole) for sharpness in self.sharpness]
         priors = [self.prior] * len(self.sharpness)
-        if self.library is not None:
-            log_probs.append((self.library.log_probs(idx) if whole else self.library.target_log_probs(idx, read))[0])
+        for library in self.libraries:
+            log_probs.append((library.log_probs(idx) if whole else library.target_log_probs(idx, read))[0])
             priors.append(self.library_prior)
         if priors:  # the readers that the gate does not weigh, each at its prior weight
             beside = torch.tensor([math.log(prior) if prior > 0 else -math.inf for prior in priors])

@@ -12,7 +12,7 @@ point's scores.jsonl.
     python score.py runs/main/points/00004.000h --parts cache  # with only some of its parts
     python score.py runs/main/points/00004.000h --context 256  # reading at most 256 tokens before each answer token
     python score.py runs/main/points/00004.000h --online 0.1 --memories 5 10 20  # mixing that learns as it reads
-    python score.py runs/main/points/00004.000h --online 0.3 --library runs/library   # with a library beside them
+    python score.py runs/main/points/00004.000h --online 0.3 --library runs/web runs/code   # with libraries beside them
 """
 import argparse
 import json
@@ -66,31 +66,33 @@ def main():
     parser.add_argument("--memories", type=float, nargs="*", default=[],
                         help="mix in a document memory of each of these sharpnesses (parts.document_memory)")
     parser.add_argument("--memory-prior", type=float, default=0.1, help="a document memory's weight at a row's start")
-    parser.add_argument("--library", default=None, metavar="DIRECTORY",
-                        help="mix in this library's reading (library.py)")
-    parser.add_argument("--library-prior", type=float, default=0.1, help="the library's weight at a row's start")
-    parser.add_argument("--library-lowest", type=int, default=1, help="the lowest order of the library that is read")
-    parser.add_argument("--library-discount", type=float, default=0.75, help="the library's discount")
+    parser.add_argument("--library", nargs="+", default=[], metavar="DIRECTORY",
+                        help="mix in the reading of each of these libraries (library.py)")
+    parser.add_argument("--library-prior", type=float, default=0.05, help="a library's weight at a row's start")
+    parser.add_argument("--library-lowest", type=int, default=1, help="the lowest order of a library that is read")
+    parser.add_argument("--library-discount", type=float, default=0.75, help="the libraries' discount")
     args = parser.parse_args()
     saved, model, parts, gate, tokenizer = load_point(args.point, args.data,
                                                       [] if args.core_only else args.parts)
     names = [part.name for part in parts]
     reader = Mixture(model, parts, gate) if parts else model
-    library, read = None, {}
+    libraries, read = [], {}
     if args.library:
         from library import Library
-        library = Library.load(args.library, tokenizer.vocab, tokenizer.bos, lowest=args.library_lowest,
-                               discount=args.library_discount, threads=os.cpu_count() or 2)
-        read = dict(library=os.path.basename(os.path.normpath(args.library)), library_prior=args.library_prior,
-                    library_lowest=args.library_lowest, library_discount=args.library_discount)
-    if args.online or args.memories or library:
+        libraries = [Library.load(directory, tokenizer.vocab, tokenizer.bos, lowest=args.library_lowest,
+                                  discount=args.library_discount, threads=os.cpu_count() or 2)
+                     for directory in args.library]
+        read = dict(libraries=[os.path.basename(os.path.normpath(directory)) for directory in args.library],
+                    library_prior=args.library_prior, library_lowest=args.library_lowest,
+                    library_discount=args.library_discount)
+    if args.online or args.memories or libraries:
         reader = OnlineMixture(Mixture(model, parts, gate), args.online, args.memories, args.memory_prior,
-                               library=library, library_prior=args.library_prior)
+                               libraries=libraries, library_prior=args.library_prior)
     online = ((f"-online{args.online:g}" if args.online else "")
               + (f"-memories{'-'.join(f'{s:g}' for s in args.memories)}-prior{args.memory_prior:g}"
                  if args.memories else "")
-              + ("-{library}-prior{library_prior:g}-{library_lowest}-{library_discount:g}".format(**read)
-                 if library else ""))
+              + ("-{}-prior{library_prior:g}-{library_lowest}-{library_discount:g}".format(
+                  "-".join(read["libraries"]), **read) if libraries else ""))
     start = time.time()
     selection = args.selection or os.path.join(args.data, SELECTION)
     olmes_measure.check(selection)

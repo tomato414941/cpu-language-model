@@ -2,15 +2,15 @@
 and deletes the server.
 
     python jobs.py runs-remote/NAME -- --model hybrid --ngram-orders 2 3 --until 2 --cooldown 0.1
-    python jobs.py runs-remote/NAME --libraries 400 800 1600 --recording KEY SHA256 BYTES --server-type cx53
+    python jobs.py runs-remote/NAME --libraries 200 400 800 --recording KEY SHA256 BYTES --server-type cx53
 
 write spec.json and code.tar.gz in runs-remote/NAME. The code is the committed tree with what git does not keep:
 the native library, the tokenizer and the evaluation's selection. The server installs the locked environment with uv
 and downloads the training data at its pinned revisions (sources.py); its check is the test suite. The first run is
 learn.py with the given arguments, and its log, its settings and its points' scores (not their weights) come back to
-the store under runs/NAME in the bucket cpu-language-model. The second measures libraries (library.py) of so many
-million tokens each on a point's recording (mixing.py record) that the store already holds under KEY, and its scores
-come back, one file for each library.
+the store under runs/NAME in the bucket cpu-language-model. The second measures libraries (library.py) on a point's
+recording (mixing.py record) that the store already holds under KEY: for each size, one library of so many million
+tokens of each source, read each alone and all side by side, and the scores come back, one file for each size.
 
 `job-runner run DIRECTORY` carries a run, given the store's key (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and
 AWS_ENDPOINT_URL), the Hetzner Cloud token (HCLOUD_TOKEN, which job-runner's own .env can give) and the file holding
@@ -38,13 +38,19 @@ RESULTS = ("mkdir -p results/points && cp {out}/log.jsonl {out}/run.json results
            "&& (cd {out}/points && find . -name '*.jsonl' -exec cp --parents {{}} ../../../results/points/ \\;)")
 
 
-MIX = (("fineweb-edu", 2), ("cosmopedia-v2", 2), ("finemath-4plus", 1), ("infiwebmath-4plus", 1), ("common-pile", 2))
+LIBRARIES = ("fineweb-edu", "cosmopedia-v2", "finemath-4plus", "infiwebmath-4plus", "common-pile")
 RECORDING = f"point/mixing-{SELECTION}.pt"  # where a library run reads its point's recording
-# Index a library, read the recording with it, score the readings, and keep the scores alone.
-LIBRARY = ("mkdir -p results && .venv/bin/python -u library.py {library} --take {takes} "
-           "&& .venv/bin/python -u mixing.py library point --libraries {library} "
-           "&& .venv/bin/python -u mixing.py score point --libraries {library} > {scores} "
-           "&& cat {library}/library.json >> {scores} && rm -rf {library} point/library-*.pt")
+# Index a library of each source and read the recording with it; then score the readings, each library alone and
+# all of them side by side, and keep the scores alone.
+MEASURE = ("mkdir -p results && for source in {sources}; do library=runs/library-$source-{size}m; "
+           ".venv/bin/python -u library.py $library --take $source:{size}e6 "
+           "&& .venv/bin/python -u mixing.py library point --libraries $library "
+           "&& cat $library/library.json >> {scores} && rm -f $library/*.bin || exit 1; done "
+           "&& .venv/bin/python -u mixing.py score point --libraries {libraries} --readers 'library 1 0.75' "
+           ">> {scores} "
+           "&& .venv/bin/python -u mixing.py score point --libraries {libraries} --together "
+           "--readers 'library 1 0.75' 'model+library 2 0.75' --priors 0.05 >> {scores} "
+           "&& rm -f point/library-*.pt")
 
 
 def spec(name, steps, budget=2.0, machine=MACHINE, sources=SOURCES, files=()):
@@ -72,13 +78,13 @@ def learn_steps(name, learn_args):
 
 
 def library_steps(sizes):
-    """For each size in millions of tokens, measure a library of the training mix's shares on the recording."""
-    steps, shares = [], sum(share for _, share in MIX)
+    """For each size in millions of tokens, measure on the recording a library of that size of each source."""
+    steps = []
     for size in sizes:
-        takes = " ".join(f"{source}:{size * share * 1000000 // shares}" for source, share in MIX)
-        scores = f"results/library-{size}m.txt"
-        steps.append({"name": f"library-{size}m", "inputs": [RECORDING], "outputs": [scores], "command": [
-            "bash", "-c", LIBRARY.format(library=f"runs/library-{size}m", takes=takes, scores=scores)]})
+        scores = f"results/libraries-{size}m.txt"
+        libraries = " ".join(f"runs/library-{source}-{size}m" for source in LIBRARIES)
+        steps.append({"name": f"libraries-{size}m", "inputs": [RECORDING], "outputs": [scores], "command": [
+            "bash", "-c", MEASURE.format(sources=" ".join(LIBRARIES), size=size, scores=scores, libraries=libraries)]})
     return steps
 
 
@@ -110,7 +116,7 @@ def main():
                         help="the files to download of each source (default: "
                              + " ".join(f"{source}:{count}" for source, count in SOURCES) + ")")
     parser.add_argument("--libraries", type=int, nargs="+", metavar="MILLIONS",
-                        help="measure libraries of so many million tokens each, instead of running learn.py")
+                        help="measure libraries of so many million tokens of each source, instead of running learn.py")
     parser.add_argument("--recording", nargs=3, metavar=("KEY", "SHA256", "BYTES"),
                         help="the store's key of the point's recording that the libraries are measured on")
     argv = sys.argv[1:]  # learn.py's arguments follow a --, the rest is this script's
