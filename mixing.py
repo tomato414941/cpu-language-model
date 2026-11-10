@@ -110,7 +110,7 @@ def read_again(recording, read, encode, bos, selection, batch_tokens=4096, suite
 
 # how a library is read for a recording: (lowest order, discount, whether it corrects the model's probabilities)
 LIBRARY_SETTINGS = [(1, 0.75, False)] + [(lowest, discount, True)
-                                         for lowest in (2, 4) for discount in (0.6, 0.75, 0.9, 0.95)]
+                                         for lowest in (2, 4, 6) for discount in (0.75, 0.9, 0.95)]
 
 
 def library_readings(recording, library, encode, bos, selection, settings=LIBRARY_SETTINGS, threads=2,
