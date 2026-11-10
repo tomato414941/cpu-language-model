@@ -25,6 +25,7 @@ which asks little of it where a part already predicts the token.
     python learn.py --out runs/original --model original --cooldown 0.1 --hours 24
 """
 import argparse
+import copy
 import dataclasses
 import gc
 import json
@@ -308,7 +309,9 @@ def main():
         missing, unexpected = model.load_state_dict(current_names(saved["model"]), strict=False)
         if unexpected or any(not name.startswith("ngrams.") for name in missing):
             raise RuntimeError(f"the checkpoint does not fit the model: {missing} {unexpected}")
-        optimizer.load_state_dict(saved["optimizer"])
+        # copied: the optimizer would keep the mapped tensors, and with them the file, whose room on the disk a
+        # later checkpoint that replaces it could then not have
+        optimizer.load_state_dict(copy.deepcopy(saved["optimizer"]))
         for table, sums in zip(tables, saved.get("table_sums", [])):
             table.sums = sums.clone()
         gate.load_state_dict(saved.get("gate", {}), strict=False)  # parts new to the checkpoint start near zero
