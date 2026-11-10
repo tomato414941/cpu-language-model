@@ -252,6 +252,9 @@ def main():
     if args.action == "library":
         from library import Library
         tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
+        # only the model's readings are read again: leave the memory to the library
+        recording = dict(context=recording["context"], windows=recording["windows"],
+                         log_probs=recording["log_probs"][:, :1].clone())
         for directory in args.libraries:
             start = time.time()
             library = Library.load(directory, tokenizer.vocab, tokenizer.bos, orders=args.orders,
