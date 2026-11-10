@@ -1,14 +1,15 @@
-"""A library: a corpus kept whole and indexed, in which the model looks up the tokens it has just read.
+"""A corpus index: a corpus kept whole and indexed, in which the model looks up the tokens it has just read.
 
 The dense model reads a few hundred million tokens a day on a small CPU. Sorting a corpus's suffixes takes no learning
-and about a minute per hundred million tokens, so a library can hold far more text than the model has read, six bytes
-a token on disk. At every position it finds the earlier occurrences of the last tokens, as long a run of them as occurs
-at all, and predicts from what followed them (native/library.c): an n-gram model of unbounded order, as infini-gram's.
+and about a minute per hundred million tokens, so a corpus index can hold far more text than the model has read, six
+bytes a token on disk. At every position it finds the earlier occurrences of the last tokens, as long a run of them as
+occurs at all, and predicts from what followed them (native/corpus_index.c): an n-gram model of unbounded order, as
+infini-gram's.
 
-    python library.py runs/library --take fineweb-edu:50e6 finemath-4plus:25e6 common-pile:25e6
+    python corpus_index.py runs/corpus-index --take fineweb-edu:50e6 finemath-4plus:25e6 common-pile:25e6
 
 indexes the first tokens of each source, whole documents in file order, each after a BOS: text.bin (the corpus
-reversed, uint16), suffixes.bin (its suffix array, int32) and library.json (what was taken).
+reversed, uint16), suffixes.bin (its suffix array, int32) and corpus_index.json (what was taken).
 """
 import argparse
 import itertools
@@ -21,35 +22,35 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 
-from native import library_distributions, library_index, library_shares
+from native import corpus_index_distributions, corpus_index_shares, corpus_index_sort
 from stream import source
 from tokenizer import Tokenizer
 
 
-class Reader:
-    """The targets' readings of whatever gives their shares: `shares(x, y, settings)`, with `vocab`, `lowest` and
+class IndexPredictions:
+    """The targets' predictions of whatever gives their shares: `shares(x, y, settings)`, with `vocab`, `lowest` and
     `discount`. Its features: log(1 + the longest order whose context occurs) and log(1 + that context's occurrences).
-    With a `base` (the log-probabilities of another reader) a reading starts from that reader's distribution instead
-    of the uniform one, so that it is that reader corrected by the corpus."""
+    With a `base` (the log-probabilities of another predictor) a prediction starts from that predictor's distribution
+    instead of the uniform one, so that it is that predictor corrected by the corpus."""
 
-    name = "library"
+    name = "corpus-index"
     features = 2
 
-    def readings(self, x, y, settings, base=None):
+    def predictions(self, x, y, settings, base=None):
         """log p(y_t | the tokens up to t) under each of `settings`, (B, T, len(settings)), and the features,
         (B, T, 2). A setting is (lowest order, discount, whether to start from `base`), with `base` the targets'
-        log-probabilities under another reader, (B, T)."""
+        log-probabilities under another predictor, (B, T)."""
         counted, passed, features = self.shares(x, y, [(lowest, discount) for lowest, discount, _ in settings])
         return from_shares(counted, passed, self.vocab, [based for _, _, based in settings], base), features
 
     def target_log_probs(self, x, y, base=None):
-        log_probs, features = self.readings(x, y, [(self.lowest, self.discount, base is not None)], base)
+        log_probs, features = self.predictions(x, y, [(self.lowest, self.discount, base is not None)], base)
         return log_probs[..., 0], features
 
 
-class Library(Reader):
-    """A part that predicts from a library. It reads the orders from `lowest` up, each with the same `discount`, and
-    counts at most `samples` occurrences per order. A batch's rows are split among `threads` threads."""
+class CorpusIndex(IndexPredictions):
+    """A part that predicts from a corpus index. It reads the orders from `lowest` up, each with the same `discount`,
+    and counts at most `samples` occurrences per order. A batch's rows are split among `threads` threads."""
 
     def __init__(self, text, suffixes, vocab, bos, lowest=1, orders=16, samples=256, discount=0.75, threads=1):
         if not 0 < samples < 1 << 16:
@@ -61,42 +62,43 @@ class Library(Reader):
         for at in range(0, len(text), 1 << 24):  # in blocks: bincount widens its input to 64 bits
             block = np.bincount(text[at:at + (1 << 24)], minlength=vocab)
             if len(block) > vocab:
-                raise ValueError("the library holds tokens outside the vocabulary")
+                raise ValueError("the corpus index holds tokens outside the vocabulary")
             counts += block
         self.first = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
 
     @classmethod
     def of(cls, tokens, vocab, bos, **settings):
-        """The library of a corpus given as its tokens."""
+        """The corpus index of a corpus given as its tokens."""
         text = np.ascontiguousarray(np.asarray(tokens, dtype=np.uint16)[::-1])
-        return cls(text, index(text), vocab, bos, **settings)
+        return cls(text, suffix_array(text), vocab, bos, **settings)
 
     @classmethod
     def load(cls, directory, vocab, bos, **settings):
-        """A library kept by `build`, mapped from its files."""
+        """A corpus index kept by `build`, mapped from its files."""
         return cls(np.memmap(os.path.join(directory, "text.bin"), dtype=np.uint16, mode="r"),
                    np.memmap(os.path.join(directory, "suffixes.bin"), dtype=np.int32, mode="r"), vocab, bos, **settings)
 
-    def _rows(self, read, *tensors):
-        """read(*tensors), with the tensors' rows split among the threads (the native code holds no lock)."""
+    def _rows(self, compute, *tensors):
+        """compute(*tensors), with the tensors' rows split among the threads (the native code holds no lock)."""
         if self.threads < 2 or len(tensors[0]) < 2:
-            return read(*tensors)
+            return compute(*tensors)
         chunks = zip(*(itertools.repeat(None) if tensor is None else tensor.chunk(self.threads) for tensor in tensors))
         with ThreadPoolExecutor(self.threads) as pool:
-            results = list(pool.map(lambda chunk: read(*chunk), chunks))
+            results = list(pool.map(lambda chunk: compute(*chunk), chunks))
         return tuple(torch.cat(values) for values in zip(*results))
 
     def shares(self, x, y, settings):
-        """What the corpus's counts give each target themselves and what they leave to the reading's start, as
+        """What the corpus's counts give each target themselves and what they leave to the prediction's start, as
         logarithms (both (B, T, len(settings)), float64), and the features, (B, T, 2). A setting is (lowest order,
-        discount). The shares depend on the corpus alone, so they can be read ahead of, or away from, any model."""
-        return self._rows(lambda x, y: library_shares(
+        discount). The shares depend on the corpus alone, so they can be looked up ahead of, or away from, any
+        model."""
+        return self._rows(lambda x, y: corpus_index_shares(
             self.text, self.suffixes, self.first, self.vocab, x, y, self.bos, self.orders, self.samples,
             [lowest for lowest, _ in settings], [[discount] * (self.orders + 1) for _, discount in settings]), x, y)
 
     def log_probs(self, x, base=None):
         """log p(w | the tokens up to t) for every w, (B, T, V), and the features; `base` is (B, T, V)."""
-        return self._rows(lambda x, base: library_distributions(
+        return self._rows(lambda x, base: corpus_index_distributions(
             self.text, self.suffixes, self.first, self.vocab, x, self.bos, self.orders, self.samples, self.lowest,
             [self.discount] * (self.orders + 1), base), x, base)
 
@@ -110,10 +112,10 @@ def from_shares(counted, passed, vocab, based, base=None):
     return torch.logaddexp(counted, passed + start).float()
 
 
-def index(text):
+def suffix_array(text):
     """The suffix array (int32) of a text of 16-bit tokens."""
     suffixes = np.empty(len(text), dtype=np.int32)
-    library_index(text, suffixes)
+    corpus_index_sort(text, suffixes)
     return suffixes
 
 
@@ -146,13 +148,13 @@ def build(directory, data, takes):
     tokenizer.threads = os.cpu_count() or 2
     text, taken = collect(data, takes, tokenizer)
     read = time.time()
-    suffixes = index(text)
+    suffixes = suffix_array(text)
     os.makedirs(directory, exist_ok=True)
     text.tofile(os.path.join(directory, "text.bin"))
     suffixes.tofile(os.path.join(directory, "suffixes.bin"))
     record = dict(tokens=len(text), sources=taken, read_seconds=round(read - start, 1),
                   index_seconds=round(time.time() - read, 1))
-    with open(os.path.join(directory, "library.json"), "w") as file:
+    with open(os.path.join(directory, "corpus_index.json"), "w") as file:
         file.write(json.dumps(record, indent=2) + "\n")
     print(json.dumps(record), flush=True)
 

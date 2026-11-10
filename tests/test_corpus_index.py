@@ -6,7 +6,7 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 
-from library import Library, collect
+from corpus_index import CorpusIndex, collect
 
 BOS, VOCAB = 0, 6
 
@@ -46,10 +46,10 @@ def by_hand(tokens, row, t, target, lowest, orders, discount, p=1 / VOCAB):
     return p, longest, occurrences
 
 
-def test_a_library_gives_what_followed_a_context_in_its_corpus_the_most_probability():
-    library = Library.of([BOS, 1, 2, 3, 4, BOS, 5, 2, 3, 4, BOS, 1, 2, 3, 5], VOCAB, BOS)
+def test_a_corpus_index_gives_what_followed_a_context_in_its_corpus_the_most_probability():
+    corpus_index = CorpusIndex.of([BOS, 1, 2, 3, 4, BOS, 5, 2, 3, 4, BOS, 1, 2, 3, 5], VOCAB, BOS)
     x = torch.tensor([[BOS, 5, 2, 3], [BOS, 1, 2, 3]])
-    full, features = library.log_probs(x)
+    full, features = corpus_index.log_probs(x)
     assert full[0, 3].argmax() == 4                       # "5 2 3" was followed by 4
     assert full[1, 3, 4] > full[1, 3, 5] > full[1, 3, 1]  # "1 2 3" by 4 and by 5, "2 3" more often by 4, never by 1
     assert features[0, 3, 0] == pytest.approx(math.log1p(4))           # "BOS 5 2 3" occurs, once
@@ -59,9 +59,9 @@ def test_a_library_gives_what_followed_a_context_in_its_corpus_the_most_probabil
 @pytest.mark.parametrize("lowest", [1, 3])
 def test_its_probabilities_are_those_of_counting_the_corpus_by_hand(lowest):
     tokens = corpus()
-    library = Library.of(tokens, VOCAB, BOS, lowest=lowest, orders=8, samples=len(tokens), discount=0.7)
+    corpus_index = CorpusIndex.of(tokens, VOCAB, BOS, lowest=lowest, orders=8, samples=len(tokens), discount=0.7)
     x, y = rows()
-    log_probs, features = library.target_log_probs(x, y)
+    log_probs, features = corpus_index.target_log_probs(x, y)
     for line in range(x.shape[0]):
         for t in range(x.shape[1]):
             p, longest, occurrences = by_hand(tokens, x[line].tolist(), t, int(y[line, t]), lowest, 8, 0.7)
@@ -69,11 +69,11 @@ def test_its_probabilities_are_those_of_counting_the_corpus_by_hand(lowest):
             assert features[line, t].tolist() == pytest.approx([math.log1p(longest), math.log1p(occurrences)])
 
 
-def test_its_shares_give_a_targets_probability_from_wherever_the_reading_starts():
+def test_its_shares_give_a_targets_probability_from_wherever_the_prediction_starts():
     tokens = corpus()
-    library = Library.of(tokens, VOCAB, BOS, orders=8, samples=len(tokens))
+    corpus_index = CorpusIndex.of(tokens, VOCAB, BOS, orders=8, samples=len(tokens))
     x, y = rows()
-    counted, passed, _ = library.shares(x, y, [(1, 0.7), (3, 0.9)])
+    counted, passed, _ = corpus_index.shares(x, y, [(1, 0.7), (3, 0.9)])
     for column, (lowest, discount) in enumerate([(1, 0.7), (3, 0.9)]):
         for line in range(x.shape[0]):
             for t in range(x.shape[1]):
@@ -86,53 +86,54 @@ def test_its_shares_give_a_targets_probability_from_wherever_the_reading_starts(
 @pytest.mark.parametrize("samples", [3, 256])
 @pytest.mark.parametrize("based", [False, True])
 def test_its_distributions_sum_to_one_and_agree_with_the_targets_view(samples, based):
-    library = Library.of(corpus(), VOCAB, BOS, lowest=2, orders=8, samples=samples, discount=0.8)
+    corpus_index = CorpusIndex.of(corpus(), VOCAB, BOS, lowest=2, orders=8, samples=samples, discount=0.8)
     x, y = rows()
     base = torch.log_softmax(torch.randn(*x.shape, VOCAB, generator=torch.Generator().manual_seed(2)), -1)
-    full, features = library.log_probs(x, base if based else None)
+    full, features = corpus_index.log_probs(x, base if based else None)
     assert torch.allclose(full.exp().sum(-1), torch.ones(x.shape), atol=1e-5)
-    targets, target_features = library.target_log_probs(x, y, base.gather(-1, y[..., None])[..., 0] if based else None)
+    targets, target_features = corpus_index.target_log_probs(
+        x, y, base.gather(-1, y[..., None])[..., 0] if based else None)
     assert torch.allclose(full.gather(-1, y[..., None])[..., 0], targets, atol=1e-5)
     assert torch.equal(features, target_features)
 
 
-def test_it_reads_several_settings_at_once_as_it_reads_each_alone():
+def test_it_predicts_under_several_settings_at_once_as_under_each_alone():
     tokens = corpus()
     x, y = rows()
     base = torch.log_softmax(torch.randn(*x.shape, generator=torch.Generator().manual_seed(3)), -1)
     settings = [(1, 0.75, False), (2, 0.6, True), (4, 0.9, True)]
-    together, _ = Library.of(tokens, VOCAB, BOS, orders=8).readings(x, y, settings, base)
+    together, _ = CorpusIndex.of(tokens, VOCAB, BOS, orders=8).predictions(x, y, settings, base)
     for column, (lowest, discount, on_base) in enumerate(settings):
-        alone = Library.of(tokens, VOCAB, BOS, lowest=lowest, orders=8, discount=discount)
+        alone = CorpusIndex.of(tokens, VOCAB, BOS, lowest=lowest, orders=8, discount=discount)
         expected, _ = alone.target_log_probs(x, y, base if on_base else None)
         assert torch.allclose(together[..., column], expected, atol=1e-6)
 
 
-def test_it_reads_the_same_with_its_rows_split_among_threads():
+def test_it_predicts_the_same_with_its_rows_split_among_threads():
     tokens = corpus()
     x, y = rows(batch=5)
     base = torch.log_softmax(torch.randn(*x.shape, VOCAB, generator=torch.Generator().manual_seed(5)), -1)
-    one, more = (Library.of(tokens, VOCAB, BOS, lowest=2, orders=8, threads=threads) for threads in (1, 3))
+    one, more = (CorpusIndex.of(tokens, VOCAB, BOS, lowest=2, orders=8, threads=threads) for threads in (1, 3))
     for got, expected in zip(more.log_probs(x, base) + more.target_log_probs(x, y),
                              one.log_probs(x, base) + one.target_log_probs(x, y)):
         assert torch.equal(got, expected)
 
 
 def test_contexts_never_reach_back_past_a_document_start():
-    library = Library.of([BOS, 1, 2, 3, 4, 5], VOCAB, BOS)
-    _, features = library.log_probs(torch.tensor([[BOS, 1, 2, BOS, 3, 4]]))
+    corpus_index = CorpusIndex.of([BOS, 1, 2, 3, 4, 5], VOCAB, BOS)
+    _, features = corpus_index.log_probs(torch.tensor([[BOS, 1, 2, BOS, 3, 4]]))
     assert features[0, 2, 0] == pytest.approx(math.log1p(3))   # "BOS 1 2" is in the corpus
-    assert features[0, 5, 0] == pytest.approx(math.log1p(2))   # "3 4" is; "BOS 3 4" is not, and "2 BOS 3 4" is not read
+    assert features[0, 5, 0] == pytest.approx(math.log1p(2))   # "3 4" is; "BOS 3 4" is not; "2 BOS 3 4" is not tried
 
 
 def test_a_context_that_occurs_nowhere_leaves_the_base_as_it_is():
-    library = Library.of([BOS, 1, 2, 3], VOCAB, BOS)
+    corpus_index = CorpusIndex.of([BOS, 1, 2, 3], VOCAB, BOS)
     x = torch.tensor([[BOS, 4, 5]])
     base = torch.log_softmax(torch.randn(1, 3, VOCAB, generator=torch.Generator().manual_seed(4)), -1)
-    full, features = library.log_probs(x, base)
+    full, features = corpus_index.log_probs(x, base)
     assert torch.allclose(full[0, 1:], base[0, 1:], atol=1e-6)   # neither 4 nor 5 is in the corpus
     assert features[0, 1:].abs().sum() == 0
-    uniform, _ = library.log_probs(x)
+    uniform, _ = corpus_index.log_probs(x)
     assert torch.allclose(uniform[0, 1:].exp(), torch.full((2, VOCAB), 1 / VOCAB))
 
 

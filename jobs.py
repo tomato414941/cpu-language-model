@@ -2,15 +2,16 @@
 and deletes the server.
 
     python jobs.py runs-remote/NAME -- --model hybrid --ngram-orders 2 3 --until 2 --cooldown 0.1
-    python jobs.py runs-remote/NAME --libraries 200 400 800 --recording KEY SHA256 BYTES --server-type cx53
+    python jobs.py runs-remote/NAME --corpus-indexes 200 400 800 --recording KEY SHA256 BYTES --server-type cx53
 
 write spec.json and code.tar.gz in runs-remote/NAME. The code is the committed tree with what git does not keep:
-the native library, the tokenizer and the evaluation's selection. The server installs the locked environment with uv
+the native code, the tokenizer and the evaluation's selection. The server installs the locked environment with uv
 and downloads the training data at its pinned revisions (sources.py); its check is the test suite. The first run is
 learn.py with the given arguments, and its log, its settings and its points' scores (not their weights) come back to
-the store under runs/NAME in the bucket cpu-language-model. The second measures libraries (library.py) on a point's
-recording (mixing.py record) that the store already holds under KEY: for each size, one library of so many million
-tokens of each source, read each alone and all side by side, and the scores come back, one file for each size.
+the store under runs/NAME in the bucket cpu-language-model. The second measures corpus indexes (corpus_index.py) on
+a point's recording (mixing.py record) that the store already holds under KEY: for each size, one corpus index of so
+many million tokens of each source, scored each alone and all side by side, and the scores come back, one file for
+each size.
 
 `job-runner run DIRECTORY` carries a run, given the store's key (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and
 AWS_ENDPOINT_URL), the Hetzner Cloud token (HCLOUD_TOKEN, which job-runner takes from its own .env, the one its
@@ -39,19 +40,19 @@ RESULTS = ("mkdir -p results/points && cp {out}/log.jsonl {out}/run.json results
            "&& (cd {out}/points && find . -name '*.jsonl' -exec cp --parents {{}} ../../../results/points/ \\;)")
 
 
-LIBRARIES = ("fineweb-edu", "cosmopedia-v2", "finemath-4plus", "infiwebmath-4plus", "common-pile")
-RECORDING = f"point/mixing-{SELECTION}.pt"  # where a library run reads its point's recording
-# Index a library of each source and read the recording with it; then score the readings, each library alone and
-# all of them side by side, and keep the scores alone.
-MEASURE = ("mkdir -p results && for source in {sources}; do library=runs/library-$source-{size}m; "
-           ".venv/bin/python -u library.py $library --take $source:{size}e6 "
-           "&& .venv/bin/python -u mixing.py library point --libraries $library "
-           "&& cat $library/library.json >> {scores} && rm -f $library/*.bin || exit 1; done "
-           "&& .venv/bin/python -u mixing.py score point --libraries {libraries} --readers 'library 1 0.75' "
-           ">> {scores} "
-           "&& .venv/bin/python -u mixing.py score point --libraries {libraries} --together "
-           "--readers 'library 1 0.75' 'model+library 2 0.75' --priors 0.05 >> {scores} "
-           "&& rm -f point/library-*.pt")
+INDEX_SOURCES = ("fineweb-edu", "cosmopedia-v2", "finemath-4plus", "infiwebmath-4plus", "common-pile")
+RECORDING = f"point/mixing-{SELECTION}.pt"  # where a run that measures corpus indexes finds its point's recording
+# Build a corpus index of each source and predict the recording's positions with it; then score the predictions, each
+# corpus index alone and all of them side by side, and keep the scores alone.
+MEASURE = ("mkdir -p results && for source in {sources}; do corpus_index=runs/corpus-index-$source-{size}m; "
+           ".venv/bin/python -u corpus_index.py $corpus_index --take $source:{size}e6 "
+           "&& .venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index "
+           "&& cat $corpus_index/corpus_index.json >> {scores} && rm -f $corpus_index/*.bin || exit 1; done "
+           "&& .venv/bin/python -u mixing.py score point --corpus-indexes {corpus_indexes} "
+           "--predictors 'corpus index 1 0.75' >> {scores} "
+           "&& .venv/bin/python -u mixing.py score point --corpus-indexes {corpus_indexes} --together "
+           "--predictors 'corpus index 1 0.75' 'model+corpus index 2 0.75' --priors 0.05 >> {scores} "
+           "&& rm -f point/corpus-index-*.pt")
 
 
 def spec(name, steps, budget=2.0, machine=MACHINE, sources=SOURCES, files=()):
@@ -78,14 +79,15 @@ def learn_steps(name, learn_args):
             {"name": "results", "command": ["bash", "-c", RESULTS.format(out=out)], "outputs": ["results"]}]
 
 
-def library_steps(sizes):
-    """For each size in millions of tokens, measure on the recording a library of that size of each source."""
+def corpus_index_steps(sizes):
+    """For each size in millions of tokens, measure on the recording a corpus index of that size of each source."""
     steps = []
     for size in sizes:
-        scores = f"results/libraries-{size}m.txt"
-        libraries = " ".join(f"runs/library-{source}-{size}m" for source in LIBRARIES)
-        steps.append({"name": f"libraries-{size}m", "inputs": [RECORDING], "outputs": [scores], "command": [
-            "bash", "-c", MEASURE.format(sources=" ".join(LIBRARIES), size=size, scores=scores, libraries=libraries)]})
+        scores = f"results/corpus-indexes-{size}m.txt"
+        corpus_indexes = " ".join(f"runs/corpus-index-{source}-{size}m" for source in INDEX_SOURCES)
+        steps.append({"name": f"corpus-indexes-{size}m", "inputs": [RECORDING], "outputs": [scores], "command": [
+            "bash", "-c", MEASURE.format(sources=" ".join(INDEX_SOURCES), size=size, scores=scores,
+                                         corpus_indexes=corpus_indexes)]})
     return steps
 
 
@@ -116,21 +118,23 @@ def main():
     parser.add_argument("--sources", nargs="*", metavar="SOURCE:FILES", default=None,
                         help="the files to download of each source (default: "
                              + " ".join(f"{source}:{count}" for source, count in SOURCES) + ")")
-    parser.add_argument("--libraries", type=int, nargs="+", metavar="MILLIONS",
-                        help="measure libraries of so many million tokens of each source, instead of running learn.py")
+    parser.add_argument("--corpus-indexes", type=int, nargs="+", metavar="MILLIONS",
+                        help="measure corpus indexes of so many million tokens of each source, instead of running "
+                             "learn.py")
     parser.add_argument("--recording", nargs=3, metavar=("KEY", "SHA256", "BYTES"),
-                        help="the store's key of the point's recording that the libraries are measured on")
+                        help="the store's key of the point's recording that the corpus indexes are measured on")
     argv = sys.argv[1:]  # learn.py's arguments follow a --, the rest is this script's
     cut = argv.index("--") if "--" in argv else len(argv)
     args, learn_args = parser.parse_args(argv[:cut]), argv[cut + 1:]
     name = args.directory.name
     sources = SOURCES if args.sources is None else tuple(
         (source, int(count)) for source, count in (item.split(":") for item in args.sources))
-    if args.libraries:
+    if args.corpus_indexes:
         if not args.recording or learn_args:
-            parser.error("--libraries needs --recording, and takes no arguments of learn.py")
+            parser.error("--corpus-indexes needs --recording, and takes no arguments of learn.py")
         key, sha256, size = args.recording
-        steps, files = library_steps(args.libraries), [dict(path=RECORDING, key=key, sha256=sha256, bytes=int(size))]
+        steps = corpus_index_steps(args.corpus_indexes)
+        files = [dict(path=RECORDING, key=key, sha256=sha256, bytes=int(size))]
     else:
         steps, files = learn_steps(name, learn_args), []
     args.directory.mkdir(parents=True, exist_ok=True)

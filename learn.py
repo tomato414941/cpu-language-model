@@ -39,7 +39,7 @@ import time
 import olmes_measure
 import torch
 
-from gpt import GPT, GPTConfig
+from gpt import GPT, GPTConfig, current_names
 from olmes import RC_SUITES, SELECTION, SUITES
 from olmes import evaluate as evaluate_olmes
 from original import OriginalConfig, OriginalGPT
@@ -129,26 +129,26 @@ def held_out_bpb(model, tokenizer, data, tokens=2 * 524288, batch=4):
     return nats / (math.log(2) * size)
 
 
-def score(reader, tokenizer, data, selection, scores, context=EVAL_LENGTH):
+def score(predictor, tokenizer, data, selection, scores, context=EVAL_LENGTH):
     """A model's bits per byte on the BPB suites of an OLMES selection (its tasks' scores kept in the file `scores`, so
     that an interrupted scoring resumes) and on FineWeb-Edu's held-out shard. With a shorter `context`, the model reads
     at most that many tokens before each answer token, and the held-out shard (read in rows of EVAL_LENGTH) is left
     out."""
-    reader.eval()
+    predictor.eval()
     with torch.no_grad():
-        result = evaluate_olmes(reader, tokenizer.encode, tokenizer.bos, context, selection, SUITES, scores)
+        result = evaluate_olmes(predictor, tokenizer.encode, tokenizer.bos, context, selection, SUITES, scores)
         if context == EVAL_LENGTH:
-            result["val_bpb"] = held_out_bpb(reader, tokenizer, data)
-    reader.train()
+            result["val_bpb"] = held_out_bpb(predictor, tokenizer, data)
+    predictor.train()
     return result
 
 
-def score_rc(reader, tokenizer, selection, scores, context=EVAL_LENGTH):
+def score_rc(predictor, tokenizer, selection, scores, context=EVAL_LENGTH):
     """A model's accuracy on qa_rc's questions in an OLMES selection (OLMES's multiple-choice measures)."""
-    reader.eval()
+    predictor.eval()
     with torch.no_grad():
-        result = evaluate_olmes(reader, tokenizer.encode, tokenizer.bos, context, selection, RC_SUITES, scores)
-    reader.train()
+        result = evaluate_olmes(predictor, tokenizer.encode, tokenizer.bos, context, selection, RC_SUITES, scores)
+    predictor.train()
     return result
 
 
@@ -172,6 +172,7 @@ def load_scored(point):
         tables = {name: value for name, value in checkpoint["model"].items() if name.startswith("ngrams.")}
         saved["model"] = {**tables, **saved["model"]}
         saved["part_states"] = checkpoint.get("part_states", {})
+    saved["model"] = current_names(saved["model"])
     return saved
 
 
@@ -255,10 +256,10 @@ def main():
     parser.add_argument("--gate-lr", type=float, default=1e-3)
     parser.add_argument("--mixture-loss", type=float, default=0.0,
                         help="the share of the model's loss that is the mixture's with its parts (0: its own alone)")
-    parser.add_argument("--eval-core", action="store_true", help="also score the model without its parts")
+    parser.add_argument("--eval-model-alone", action="store_true", help="also score the model without its parts")
     parser.add_argument("--eval-each", action="store_true", help="also score the model with each part alone")
     parser.add_argument("--eval-rc", action="store_true", help="also score accuracy on qa_rc (and the model without "
-                        "its parts with --eval-core)")
+                        "its parts with --eval-model-alone)")
     parser.add_argument("--points-only", action="store_true",
                         help="keep each point's weights unscored, for score.py to score elsewhere")
     parser.add_argument("--log-steps", type=int, default=200)
@@ -297,7 +298,7 @@ def main():
 
     def load(path):
         saved = torch.load(path, weights_only=False, mmap=True)  # mapped, so a large table is not held twice
-        missing, unexpected = model.load_state_dict(saved["model"], strict=False)
+        missing, unexpected = model.load_state_dict(current_names(saved["model"]), strict=False)
         if unexpected or any(not name.startswith("ngrams.") for name in missing):
             raise RuntimeError(f"the checkpoint does not fit the model: {missing} {unexpected}")
         optimizer.load_state_dict(saved["optimizer"])
@@ -411,26 +412,28 @@ def main():
                 for parameter, value in zip(dense, average):
                     parameter.copy_(value)
         cooled = time.time() - start
-        reader = Mixture(model, parts, gate) if parts else model
+        predictor = Mixture(model, parts, gate) if parts else model
         save_scored(point, model, parts, gate, shared=live is not None, kind=args.model, hours=hours,
                     cooldown=args.cooldown)
         result = {}
         if not args.points_only:
-            # one file of task scores per reader, holding its BPB tasks and its accuracy tasks alike
-            result = score(reader, tokenizer, args.data, selection, os.path.join(point, named + ".jsonl"))
-            if parts and args.eval_core:  # the same weights without the parts: what the parts add
-                core = score(model, tokenizer, args.data, selection, os.path.join(point, named + "-core.jsonl"))
-                result.update({"core_" + name: value for name, value in core.items()})
+            # one file of task scores per predictor, holding its BPB tasks and its accuracy tasks alike
+            result = score(predictor, tokenizer, args.data, selection, os.path.join(point, named + ".jsonl"))
+            if parts and args.eval_model_alone:  # the same weights without the parts: what the parts add
+                model_alone = score(model, tokenizer, args.data, selection,
+                                    os.path.join(point, named + "-model-alone.jsonl"))
+                result.update({"model_alone_" + name: value for name, value in model_alone.items()})
             if len(parts) > 1 and args.eval_each:  # what each part adds on its own
                 for part in parts:
                     alone = score(Mixture(model, [part], gate), tokenizer, args.data, selection,
                                   os.path.join(point, f"{named}-{part.name}.jsonl"))
                     result.update({f"{part.name}_{name}": value for name, value in alone.items()})
             if args.eval_rc:
-                result.update(score_rc(reader, tokenizer, selection, os.path.join(point, named + ".jsonl")))
-                if parts and args.eval_core:
-                    core = score_rc(model, tokenizer, selection, os.path.join(point, named + "-core.jsonl"))
-                    result.update({"core_" + name: value for name, value in core.items()})
+                result.update(score_rc(predictor, tokenizer, selection, os.path.join(point, named + ".jsonl")))
+                if parts and args.eval_model_alone:
+                    model_alone = score_rc(model, tokenizer, selection,
+                                           os.path.join(point, named + "-model-alone.jsonl"))
+                    result.update({"model_alone_" + name: value for name, value in model_alone.items()})
         record = dict(event="point" if args.points_only else "eval", step=state["step"], hours=round(hours, 3),
                       tokens=state["step"] * batch * length * accumulation, model=args.model, parts=args.parts,
                       cooldown=args.cooldown, cooldown_seconds=round(cooled, 1), selection=named,

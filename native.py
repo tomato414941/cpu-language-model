@@ -5,10 +5,10 @@ import os
 
 import torch
 
-_library = ctypes.CDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)), "native", "libcpulm.so"))
-_library.match_predict.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int,
+_native = ctypes.CDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)), "native", "libcpulm.so"))
+_native.match_predict.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int,
                                    ctypes.c_void_p, ctypes.c_void_p]
-_library.match_predict.restype = None
+_native.match_predict.restype = None
 
 
 def match_predict(x, bos, minlen):
@@ -18,15 +18,15 @@ def match_predict(x, bos, minlen):
     B, T = x.shape
     predicted = torch.empty((B, T), dtype=torch.int64)
     length = torch.empty((B, T), dtype=torch.int32)
-    _library.match_predict(x.data_ptr(), B, T, bos, minlen, predicted.data_ptr(), length.data_ptr())
+    _native.match_predict(x.data_ptr(), B, T, bos, minlen, predicted.data_ptr(), length.data_ptr())
     return predicted, length
 
 BUCKET_BYTES = 32  # native/ngram.c's Bucket
 _pointer, _int, _int64 = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64
-_library.ngram_update.argtypes = [_pointer, _int64, _int, _pointer, _pointer, _pointer, _int, _int, _int64]
-_library.ngram_targets.argtypes = [_pointer, _int64, _int, _pointer, _int, _pointer, _pointer, _int, _int, _int64,
+_native.ngram_update.argtypes = [_pointer, _int64, _int, _pointer, _pointer, _pointer, _int, _int, _int64]
+_native.ngram_targets.argtypes = [_pointer, _int64, _int, _pointer, _int, _pointer, _pointer, _int, _int, _int64,
                                    _pointer, _pointer]
-_library.ngram_distributions.argtypes = [_pointer, _int64, _int, _pointer, _int, _pointer, _int, _int, _int64,
+_native.ngram_distributions.argtypes = [_pointer, _int64, _int, _pointer, _int, _pointer, _int, _int, _int64,
                                          _pointer, _pointer]
 
 
@@ -37,7 +37,7 @@ def _tokens(x):
 def ngram_update(tables, buckets, orders, unigram, x, y, bos):
     """Count every target after the contexts that end before it (targets below zero are skipped)."""
     x, y = _tokens(x), _tokens(y)
-    _library.ngram_update(tables.data_ptr(), buckets, orders, unigram.data_ptr(), x.data_ptr(), y.data_ptr(),
+    _native.ngram_update(tables.data_ptr(), buckets, orders, unigram.data_ptr(), x.data_ptr(), y.data_ptr(),
                           x.shape[0], x.shape[1], bos)
 
 
@@ -46,7 +46,7 @@ def ngram_targets(tables, buckets, orders, unigram, vocab, x, y, bos):
     x, y = _tokens(x), _tokens(y)
     logp = torch.empty(x.shape, dtype=torch.float32)
     features = torch.empty(*x.shape, orders, dtype=torch.float32)
-    _library.ngram_targets(tables.data_ptr(), buckets, orders, unigram.data_ptr(), vocab, x.data_ptr(),
+    _native.ngram_targets(tables.data_ptr(), buckets, orders, unigram.data_ptr(), vocab, x.data_ptr(),
                            y.data_ptr(), x.shape[0], x.shape[1], bos, logp.data_ptr(), features.data_ptr())
     return logp, features
 
@@ -56,29 +56,29 @@ def ngram_distributions(tables, buckets, orders, unigram, vocab, x, bos):
     x = _tokens(x)
     out = torch.empty(*x.shape, vocab, dtype=torch.float32)
     features = torch.empty(*x.shape, orders, dtype=torch.float32)
-    _library.ngram_distributions(tables.data_ptr(), buckets, orders, unigram.data_ptr(), vocab, x.data_ptr(),
+    _native.ngram_distributions(tables.data_ptr(), buckets, orders, unigram.data_ptr(), vocab, x.data_ptr(),
                                  x.shape[0], x.shape[1], bos, out.data_ptr(), features.data_ptr())
     return out, features
 
-_library.library_index.argtypes = [_pointer, _pointer, ctypes.c_int32]
-_library.library_index.restype = ctypes.c_int32
-_library.library_shares.argtypes = [_pointer, _pointer, _int64, _pointer, _int, _pointer, _pointer, _int, _int, _int64,
-                                    _int, _int, _int, _pointer, _pointer, _pointer, _pointer, _pointer]
-_library.library_distributions.argtypes = [_pointer, _pointer, _int64, _pointer, _int, _pointer, _int, _int, _int64,
-                                           _int, _int, _int, _pointer, _pointer, _pointer, _pointer]
+_native.corpus_index_sort.argtypes = [_pointer, _pointer, ctypes.c_int32]
+_native.corpus_index_sort.restype = ctypes.c_int32
+_native.corpus_index_shares.argtypes = [_pointer, _pointer, _int64, _pointer, _int, _pointer, _pointer, _int, _int,
+                                        _int64, _int, _int, _int, _pointer, _pointer, _pointer, _pointer, _pointer]
+_native.corpus_index_distributions.argtypes = [_pointer, _pointer, _int64, _pointer, _int, _pointer, _int, _int,
+                                               _int64, _int, _int, _int, _pointer, _pointer, _pointer, _pointer]
 
 
-def library_index(text, suffixes):
-    """Fill `suffixes` (int32) with the suffix array of `text` (uint16), both numpy arrays; see native/library.c."""
-    error = _library.library_index(text.ctypes.data, suffixes.ctypes.data, len(text))
+def corpus_index_sort(text, suffixes):
+    """Fill `suffixes` (int32) with the suffix array of `text` (uint16), both numpy arrays (native/corpus_index.c)."""
+    error = _native.corpus_index_sort(text.ctypes.data, suffixes.ctypes.data, len(text))
     if error:
         raise RuntimeError(f"libsais failed with {error}")
 
 
-def library_shares(text, suffixes, first, vocab, x, y, bos, orders, samples, lowest, discounts):
-    """What the corpus's counts give each target themselves and what they leave to the reading's start, as logarithms
-    under each setting (both (B, T, settings), float64), and the features (B, T, 2): a target's probability is
-    counted + passed * p0, with p0 its probability under whatever the reading starts from. `text`, `suffixes` and
+def corpus_index_shares(text, suffixes, first, vocab, x, y, bos, orders, samples, lowest, discounts):
+    """What the corpus's counts give each target themselves and what they leave to the prediction's start, as
+    logarithms under each setting (both (B, T, settings), float64), and the features (B, T, 2): a target's probability
+    is counted + passed * p0, with p0 its probability under whatever the prediction starts from. `text`, `suffixes` and
     `first` are numpy arrays; a setting is its lowest order and its discounts by order (orders + 1 of them, the first
     unused)."""
     x, y = _tokens(x), _tokens(y)
@@ -87,21 +87,21 @@ def library_shares(text, suffixes, first, vocab, x, y, bos, orders, samples, low
     counted = torch.empty(*x.shape, len(lowest), dtype=torch.float64)
     passed = torch.empty(*x.shape, len(lowest), dtype=torch.float64)
     features = torch.empty(*x.shape, 2, dtype=torch.float32)
-    _library.library_shares(text.ctypes.data, suffixes.ctypes.data, len(text), first.ctypes.data, vocab,
+    _native.corpus_index_shares(text.ctypes.data, suffixes.ctypes.data, len(text), first.ctypes.data, vocab,
                             x.data_ptr(), y.data_ptr(), x.shape[0], x.shape[1], bos, orders, samples, len(lowest),
                             lowest.data_ptr(), discounts.data_ptr(), counted.data_ptr(), passed.data_ptr(),
                             features.data_ptr())
     return counted, passed, features
 
 
-def library_distributions(text, suffixes, first, vocab, x, bos, orders, samples, lowest, discounts, base=None):
+def corpus_index_distributions(text, suffixes, first, vocab, x, bos, orders, samples, lowest, discounts, base=None):
     """Every token's log-probability (B, T, vocab) and the features (B, T, 2), from `base` (B, T, vocab) if given."""
     x = _tokens(x)
     discounts = torch.as_tensor(discounts, dtype=torch.float32).contiguous().view(orders + 1)
     base = None if base is None else base.detach().contiguous().to(torch.float32)
     out = torch.empty(*x.shape, vocab, dtype=torch.float32)
     features = torch.empty(*x.shape, 2, dtype=torch.float32)
-    _library.library_distributions(text.ctypes.data, suffixes.ctypes.data, len(text), first.ctypes.data, vocab,
+    _native.corpus_index_distributions(text.ctypes.data, suffixes.ctypes.data, len(text), first.ctypes.data, vocab,
                                    x.data_ptr(), x.shape[0], x.shape[1], bos, orders, samples, lowest,
                                    discounts.data_ptr(), None if base is None else base.data_ptr(), out.data_ptr(),
                                    features.data_ptr())

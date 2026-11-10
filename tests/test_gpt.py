@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from gpt import GPT, GPTConfig
+from gpt import GPT, GPTConfig, current_names
 
 HYBRID = dict(n_layer=4, attention_dim=24, mixers="CACA", mlp="swiglu")
 
@@ -15,8 +15,8 @@ def tiny(**changes):
         for block in model.transformer.h:
             block.attn.c_proj.weight.normal_(0, 0.1)
             block.mlp.c_proj.weight.normal_(0, 0.1)
-            if hasattr(block.attn, "memory_weights"):
-                block.attn.memory_weights.normal_(0, 0.5)
+            if hasattr(block.attn, "average_weights"):
+                block.attn.average_weights.normal_(0, 0.5)
                 block.attn.temporal.normal_(0, 0.5)
     return model
 
@@ -69,3 +69,13 @@ def test_the_hybrid_learns_with_its_optimizer():
         optimizer.step()
         model.zero_grad(set_to_none=True)
     assert model(x[:, :-1], x[:, 1:]).item() < first - 0.5
+
+
+def test_weights_saved_under_a_parameters_earlier_name_load_under_its_name_now():
+    model = tiny(**HYBRID)
+    saved = {name.replace("average_weights", "memory_weights"): value for name, value in model.state_dict().items()}
+    assert any(name.endswith("memory_weights") for name in saved)
+    loaded = GPT(model.config)
+    loaded.load_state_dict(current_names(saved))
+    x = torch.randint(0, 64, (2, 40))
+    assert torch.equal(loaded(x), model(x))

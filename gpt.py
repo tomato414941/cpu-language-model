@@ -138,9 +138,15 @@ class MLP(nn.Module):
         return self.c_proj(F.relu(self.c_fc(x), inplace=True).square())
 
 
+def current_names(weights):
+    """A model's saved weights ({name: tensor}) under the names its parameters have now: what was saved before a
+    parameter was renamed still loads."""
+    return {name.replace(".memory_weights", ".average_weights"): value for name, value in weights.items()}
+
+
 class CausalGatedConv(nn.Module):
     """A token mixer without attention: each channel of the values is mixed with its last eight values, spaced by a
-    dilation that grows with depth, and with eight exponentially decaying memories of all its earlier values, as one
+    dilation that grows with depth, and with eight exponentially decaying averages of all its earlier values, as one
     causal kernel applied by FFT; a sigmoid gate of the input scales the result."""
 
     def __init__(self, config, layer_idx):
@@ -151,7 +157,7 @@ class CausalGatedConv(nn.Module):
         self.c_v = nn.Linear(config.n_embd, hidden, bias=False)
         self.c_proj = nn.Linear(hidden, config.n_embd, bias=False)
         self.temporal = nn.Parameter(torch.empty(8, hidden))  # the weights of the lags 7, 6, ..., 0 dilations back
-        self.memory_weights = nn.Parameter(torch.empty(8, hidden))
+        self.average_weights = nn.Parameter(torch.empty(8, hidden))
         self.decay_logits = nn.Parameter(torch.empty(8, hidden))
 
     def forward(self, x, ve, cos_sin=None, window=None):
@@ -164,7 +170,7 @@ class CausalGatedConv(nn.Module):
         decay = 0.9999 * self.decay_logits.sigmoid()
         positions = torch.arange(T, device=x.device, dtype=x.dtype)
         kernel = ((1 - decay).unsqueeze(-1) * decay.unsqueeze(-1).pow(positions)
-                  * self.memory_weights.unsqueeze(-1)).sum(0)
+                  * self.average_weights.unsqueeze(-1)).sum(0)
         lags = torch.arange(self.temporal.size(0) - 1, -1, -1, device=x.device) * self.dilation
         active = lags < T
         kernel = kernel.index_add(-1, lags[active], self.temporal[active].T)
@@ -271,10 +277,10 @@ class GPT(nn.Module):
             weights = [mixer.c_q.weight, mixer.c_v.weight, block.mlp.c_fc.weight]
             if isinstance(mixer, CausalSelfAttention):
                 weights.insert(1, mixer.c_k.weight)
-            else:  # the current value alone at first, with memories from none to about 400 tokens long
+            else:  # the current value alone at first, with averages over none to about 400 tokens
                 mixer.temporal.zero_()
                 mixer.temporal[-1].fill_(1.0)
-                mixer.memory_weights.zero_()
+                mixer.average_weights.zero_()
                 mixer.decay_logits.copy_(torch.tensor([-12.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0])[:, None])
             for weight in weights:
                 torch.nn.init.uniform_(weight, -s, s)

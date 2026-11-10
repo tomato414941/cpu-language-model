@@ -26,7 +26,7 @@ def test_the_gate_learns_from_the_mixture_and_the_model_from_its_own_loss_or_for
 
     def fresh():  # the same model, parts and gate every time (the match part counts what it reads)
         mixture = small_mixture()
-        return mixture.core.train(), mixture.gate, mixture.parts
+        return mixture.model.train(), mixture.gate, mixture.parts
 
     def learned(mixture_loss):
         model, gate, parts = fresh()

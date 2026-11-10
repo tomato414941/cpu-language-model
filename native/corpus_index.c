@@ -1,6 +1,6 @@
-// A library: a corpus kept whole and indexed, so that the tokens that end at a position can be looked up in it and what
-// followed them counted: an n-gram model whose order is as long as the match, as infini-gram's. The corpus is kept
-// reversed, with the suffix array of the reversed text (libsais). The suffixes that start with a context read
+// A corpus index: a corpus kept whole and indexed, so that the tokens that end at a position can be looked up in it
+// and what followed them counted: an n-gram model whose order is as long as the match, as infini-gram's. The corpus
+// is kept reversed, with the suffix array of the reversed text (libsais). The suffixes that start with a context read
 // backwards, its last token first, are one interval of the array, and a context one token longer has its interval
 // inside it. The token that followed the occurrence at the reversed text's position p is the one at p - 1.
 // The prediction starts from a base distribution (uniform, or one that is given) and interpolates up through the
@@ -16,7 +16,7 @@
 #include "libsais16.h"
 
 // The suffix array of text[0..n): 0, or libsais's error.
-int library_index(const uint16_t *text, int32_t *suffixes, int32_t n) {
+int corpus_index_sort(const uint16_t *text, int32_t *suffixes, int32_t n) {
     return libsais16(text, suffixes, n, 0, NULL);
 }
 
@@ -43,14 +43,14 @@ static void narrow(const uint16_t *text, const int32_t *suffixes, int64_t n, int
     *hi = l;
 }
 
-// The targets' shares under each of `settings` ways of reading the counts (counted, passed: B*T*settings), or every
+// The targets' shares under each of `settings` ways of using the counts (counted, passed: B*T*settings), or every
 // token's log-probability under the first setting (out: B*T*vocab). A setting uses the orders from lowest[s] up, with
 // the discounts discounts[s*(orders+1) + k] for order k. A target's probability is counted + passed * p0, with p0 its
-// probability under whatever the reading starts from: counted is what the corpus's counts give the target themselves
-// and passed what they leave to the start, both as logarithms, so that the counts are read without knowing the start.
-// The distributions start from `base` (log-probabilities, B*T*vocab) or from the uniform distribution. first[w] is the
-// rank of the first suffix that starts with token w (vocab + 1 entries). features: B*T*2, log(1 + the longest order
-// whose context occurs) and log(1 + its occurrences).
+// probability under whatever the prediction starts from: counted is what the corpus's counts give the target
+// themselves and passed what they leave to the start, both as logarithms, so that the counts are looked up without
+// knowing the start. The distributions start from `base` (log-probabilities, B*T*vocab) or from the uniform
+// distribution. first[w] is the rank of the first suffix that starts with token w (vocab + 1 entries). features:
+// B*T*2, log(1 + the longest order whose context occurs) and log(1 + its occurrences).
 static void predict(const uint16_t *text, const int32_t *suffixes, int64_t n, const int64_t *first, int vocab,
                     const int64_t *x, const int64_t *y, int B, int T, int64_t bos, int orders, int samples,
                     int settings, const int32_t *lowest, const float *discounts, const float *base, double *counted,
@@ -130,17 +130,17 @@ static void predict(const uint16_t *text, const int32_t *suffixes, int64_t n, co
     free(rest);
 }
 
-void library_shares(const uint16_t *text, const int32_t *suffixes, int64_t n, const int64_t *first, int vocab,
-                    const int64_t *x, const int64_t *y, int B, int T, int64_t bos, int orders, int samples,
-                    int settings, const int32_t *lowest, const float *discounts, double *counted, double *passed,
-                    float *features) {
+void corpus_index_shares(const uint16_t *text, const int32_t *suffixes, int64_t n, const int64_t *first, int vocab,
+                         const int64_t *x, const int64_t *y, int B, int T, int64_t bos, int orders, int samples,
+                         int settings, const int32_t *lowest, const float *discounts, double *counted,
+                         double *passed, float *features) {
     predict(text, suffixes, n, first, vocab, x, y, B, T, bos, orders, samples, settings, lowest, discounts, NULL,
             counted, passed, NULL, features);
 }
 
-void library_distributions(const uint16_t *text, const int32_t *suffixes, int64_t n, const int64_t *first, int vocab,
-                           const int64_t *x, int B, int T, int64_t bos, int orders, int samples, int lowest,
-                           const float *discounts, const float *base, float *out, float *features) {
+void corpus_index_distributions(const uint16_t *text, const int32_t *suffixes, int64_t n, const int64_t *first,
+                                int vocab, const int64_t *x, int B, int T, int64_t bos, int orders, int samples,
+                                int lowest, const float *discounts, const float *base, float *out, float *features) {
     int32_t low = lowest;
     predict(text, suffixes, n, first, vocab, x, NULL, B, T, bos, orders, samples, 1, &low, discounts, base, NULL,
             NULL, out, features);
