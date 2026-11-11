@@ -166,6 +166,22 @@ def save_scored(point, model, parts, gate, shared, **settings):
                     gate=gate.state_dict(), part_states=states, shared=shared), os.path.join(point, "scored.pt"))
 
 
+def with_more_rows(weights, model):
+    """Saved weights ({name: tensor}) with each n-gram table that the model has more rows of repeated to the model's
+    size, and how many times each was repeated ({name: times}). A table's row is an n-gram's hash modulo the rows,
+    so in a table of a whole multiple of the rows every n-gram finds what its old row had learned, and the model
+    predicts as before; the n-grams that shared a row can then come apart."""
+    weights, times = dict(weights), {}
+    for name, weight in model.named_parameters():
+        if name.startswith("ngrams.") and name in weights and len(weight) != len(weights[name]):
+            times[name], rest = divmod(len(weight), len(weights[name]))
+            if rest or not times[name]:
+                raise RuntimeError(f"{name}: {len(weight)} rows are not a multiple of the checkpoint's "
+                                   f"{len(weights[name])}")
+            weights[name] = weights[name].repeat(times[name], 1)
+    return weights, times
+
+
 def keep(checkpoint, path):
     """Keep a checkpoint as it stands under another name. A later checkpoint replaces the file and never writes in
     it, so a link keeps it without a second copy on the disk; where the file system has no links, it is copied."""
@@ -330,7 +346,8 @@ def main():
 
     def load(path):
         saved = torch.load(path, weights_only=False, mmap=True)  # mapped, so a large table is not held twice
-        missing, unexpected = model.load_state_dict(current_names(saved["model"]), strict=False)
+        weights, repeated = with_more_rows(current_names(saved["model"]), model)
+        missing, unexpected = model.load_state_dict(weights, strict=False)
         # tables new to the checkpoint start at zero; state tables bring their directions and keys with them
         if unexpected or any(not name.startswith((*TABLES, "state_tables.")) for name in missing):
             raise RuntimeError(f"the checkpoint does not fit the model: {missing} {unexpected}")
@@ -342,7 +359,9 @@ def main():
             sums = {f"ngrams.{index}.weight": value for index, value in enumerate(sums)}
         for name, table in tables.items():
             if name in sums:  # a table new to the checkpoint starts with none
-                table.sums = sums[name].clone()
+                # the rows of a table repeated share what its old rows had gathered, as they will share the updates
+                times = repeated.get(name, 1)
+                table.sums = (sums[name] / times).repeat(times)
         gate.load_state_dict(saved.get("gate", {}), strict=False)  # parts new to the checkpoint start near zero
         for part in parts:
             if part.name in saved.get("part_states", {}):

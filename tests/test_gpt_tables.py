@@ -1,7 +1,8 @@
+import pytest
 import torch
 
 from gpt import GPT, GPTConfig, ngram_rows
-from learn import RowAdagrad
+from learn import RowAdagrad, with_more_rows
 
 CONFIG = dict(sequence_len=64, vocab_size=64, n_layer=2, n_embd=32, short_window=8, train_length=16, head_group=16)
 
@@ -101,3 +102,26 @@ def test_a_match_table_starts_silent_and_learns_to_show_the_model_what_a_repeat_
         model.zero_grad(set_to_none=True)
     assert model.match_rows.weight.abs().sum() > 0
     assert model(x[:, :-1], x[:, 1:]).item() < first   # the table alone has learned: no other weight moved
+
+
+def test_a_model_given_more_rows_of_its_tables_predicts_as_before_and_its_ngrams_can_then_come_apart():
+    torch.manual_seed(0)
+    small = GPT(GPTConfig(**CONFIG, ngram_orders=(2, 3), ngram_rows=128))
+    small.init_weights()
+    with torch.no_grad():
+        for table in small.ngrams:  # as if trained
+            table.weight.normal_(0, 0.5)
+    large = GPT(GPTConfig(**CONFIG, ngram_orders=(2, 3), ngram_rows=512))
+    large.init_weights()
+    weights, times = with_more_rows(small.state_dict(), large)
+    assert times == {"ngrams.0.weight": 4, "ngrams.1.weight": 4}
+    large.load_state_dict(weights)
+    x = torch.randint(0, 64, (4, 40))
+    assert torch.allclose(large(x), small(x), atol=1e-6)
+    rows_small, rows_large = ngram_rows(x, 2, 128, 64), ngram_rows(x, 2, 512, 64)
+    assert torch.equal(rows_large % 128, rows_small)   # each bigram's new row is one of its old row's four
+    assert len(set(rows_large.view(-1).tolist())) > len(set(rows_small.view(-1).tolist()))
+    odd = GPT(GPTConfig(**CONFIG, ngram_orders=(2, 3), ngram_rows=200))
+    with pytest.raises(RuntimeError, match="not a multiple"):
+        with_more_rows(small.state_dict(), odd)
+    assert with_more_rows(small.state_dict(), small)[1] == {}
