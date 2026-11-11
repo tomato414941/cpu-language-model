@@ -7,7 +7,7 @@ import torch
 from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
 from mixing import (components, corpus_index_predictions, evidence_mixer, gate_mixer, online_mixer, predict_again,
-                    record, score_recording, ungated)
+                    record, score_recording, side_by_side, ungated)
 from olmes import evaluate
 from parts import PARTS, Gate, Mixture, OnlineMixture, continuous_cache
 from test_olmes import make_selection
@@ -184,3 +184,17 @@ def test_a_corpus_index_corrects_the_recorded_model_only_where_its_corpus_holds_
     informed = corpus_index_predictions(recording, answered_corpus_index(), encode, 0, selection, suites=SUITES)
     for column in corrected:  # a corpus that holds the questions with their answers
         assert informed["log_probs"][:, column].sum() > model.sum() + 1
+
+
+
+def test_models_side_by_side_are_predictors_of_their_own_beside_the_first_ones_parts(tmp_path):
+    selection = make_selection(tmp_path)
+    recording = record(small_mixture(), encode, 0, selection, context=16, batch_tokens=40, suites=SUITES)
+    worse = dict(recording, log_probs=recording["log_probs"] - 1.0)   # a model that gives every target less
+    beside = side_by_side({"one": recording, "other": worse})
+    assert beside["names"] == ["one model", "other model", "cache", "match"]
+    assert torch.equal(beside["log_probs"][:, 1], worse["log_probs"][:, 0])
+    alone, = score_recording(side_by_side({"one": recording}), selection, online_mixer(0.3), suites=SUITES,
+                             prior=[0.8, 0.1, 0.1])
+    both, = score_recording(beside, selection, online_mixer(0.3), suites=SUITES, prior=[0.4, 0.4, 0.1, 0.1])
+    assert alone["bpb"] < both["bpb"] < alone["bpb"] + 1.0   # the worse model costs something, less than its own gap

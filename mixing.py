@@ -17,6 +17,7 @@ parts and the corpus indexes) without the model.
     python mixing.py score runs/main/points/00004.000h --corpus-indexes runs/web
     python mixing.py score runs/main/points/00004.000h --corpus-indexes runs/web runs/code --together   # side by side
     python mixing.py score runs/main/points/00004.000h --beside FILE ...   # other saved predictions, mixed in
+    python mixing.py models base=FILE prose=FILE code=FILE   # several models' recordings: one model against many
 
 Other predictors keep their predictions of a recording's positions in the same form (part_predictions), and
 `score --beside` mixes those files' predictions in, each at a prior weight.
@@ -159,6 +160,19 @@ def ungated(recording, predictors):
                 log_weights=recording["log_weights"][:, :0])
 
 
+def side_by_side(recordings):
+    """Several models' recordings of the same positions ({label: recording}) as one without a gate: each model as a
+    predictor of its own, named after its label, with the first recording's other predictors (its parts and
+    continuous caches) beside them."""
+    first, *others = recordings.values()
+    for other in others:
+        if any(not torch.equal(first["windows"][alias], other["windows"][alias]) for alias in first["windows"]):
+            raise ValueError("the recordings hold other windows")
+    models = [recording["log_probs"][:, :1] for recording in recordings.values()]
+    return dict(first, names=[f"{label} model" for label in recordings] + first["names"][1:],
+                log_probs=torch.cat(models + [first["log_probs"][:, 1:]], 1), log_weights=first["log_weights"][:, :0])
+
+
 def _logsumexp(values):
     top = values.max(-1, keepdims=True)
     top = np.where(np.isfinite(top), top, 0.0)
@@ -255,8 +269,8 @@ def score_recording(recording, selection, mixer, suites=SUITES, keeps=(None,), p
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("action", choices=["record", "corpus-index", "score"])
-    parser.add_argument("point")
+    parser.add_argument("action", choices=["record", "corpus-index", "score", "models"])
+    parser.add_argument("point", nargs="+", help="the point; for models, the recordings to compare, as LABEL=FILE")
     parser.add_argument("--selection", default=None, help=f"default: data/{SELECTION}")
     parser.add_argument("--data", default="data")
     parser.add_argument("--sharpness", type=float, nargs="*", default=[5.0, 10.0, 20.0],
@@ -272,6 +286,9 @@ def main():
     parser.add_argument("--beside", nargs="*", default=[], metavar="FILE",
                         help="score these saved predictions of the recording's positions beside its predictors, "
                              "each at each of the prior weights (--predictors keeps only some)")
+    parser.add_argument("--models-prior", type=float, default=0.7,
+                        help="for models: the weight that the models share at a row's start, the rest being the "
+                             "other predictors'")
     parser.add_argument("--together", action="store_true",
                         help="score the corpus indexes' predictions side by side, each corpus index a predictor of "
                              "its own")
@@ -281,6 +298,25 @@ def main():
     args = parser.parse_args()
     selection = args.selection or os.path.join(args.data, SELECTION)
     named = os.path.basename(os.path.normpath(selection))
+
+    def show(name, recording, mixer, prior):
+        whole, even, odd = score_recording(recording, selection, mixer, prior=prior,
+                                           keeps=(None, lambda i: i % 2 == 0, lambda i: i % 2 == 1))
+        print(f"{name:44s} " + "  ".join(f"{field} {whole[field]:.4f} ({even[field]:.4f}/{odd[field]:.4f})"
+                                         for field in whole), flush=True)
+
+    if args.action == "models":  # each set of models with the same other predictors, mixed from the same weights
+        recordings = {label: torch.load(file, weights_only=False)
+                      for label, file in (entry.split("=", 1) for entry in args.point)}
+        labels = list(recordings)
+        sets = [[label] for label in labels] + ([labels[1:], labels] if len(labels) > 2 else [labels])
+        for chosen in dict.fromkeys(map(tuple, sets)):
+            beside = side_by_side({label: recordings[label] for label in chosen})
+            others = len(beside["names"]) - len(chosen)
+            priors = [args.models_prior / len(chosen)] * len(chosen) + [(1 - args.models_prior) / others] * others
+            show(" + ".join(chosen), beside, online_mixer(0.3), priors)
+        return
+    args.point, = args.point
     path = os.path.join(args.point, f"mixing-{named}.pt")
     # a corpus index's name with its orders and samples, when not the default ones
     label = lambda entry: (name_of(entry) + ("" if args.orders == 16 else f"-orders{args.orders}")
@@ -313,12 +349,6 @@ def main():
                        predictions_path(entry))
             print(f"predicted {predictions_path(entry)} in {time.time() - start:.0f} s", flush=True)
         return
-
-    def show(name, recording, mixer, prior):
-        whole, even, odd = score_recording(recording, selection, mixer, prior=prior,
-                                           keeps=(None, lambda i: i % 2 == 0, lambda i: i % 2 == 1))
-        print(f"{name:44s} " + "  ".join(f"{field} {whole[field]:.4f} ({even[field]:.4f}/{odd[field]:.4f})"
-                                         for field in whole), flush=True)
 
     print("predictors:", ", ".join(recording["names"]), flush=True)
     caches = len(recording["names"]) - recording["log_weights"].shape[1]
