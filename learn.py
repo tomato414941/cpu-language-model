@@ -298,6 +298,9 @@ def main():
     parser.add_argument("--learn", choices=["all", "tables", "layers"], default="all",
                         help="which of the model's weights learn: all of them, the tables alone (the n-gram, match "
                              "and state tables), or all but the tables; the gate learns in every case")
+    parser.add_argument("--only", nargs="+", default=None, metavar="PREFIX",
+                        help="of the weights that are not tables, only those whose names start with one of these "
+                             "learn (as transformer.h.3. or lm_head.); the others keep their values")
     parser.add_argument("--parts", nargs="*", default=[], choices=sorted(PARTS))
     parser.add_argument("--corpus-indexes", nargs="*", default=[], metavar="DIRECTORY",
                         help="corpus indexes that predict beside the model as parts, each named after its directory "
@@ -382,6 +385,12 @@ def main():
         added = load(checkpoint)
         print(f"resumed at step {state['step']} after {state['seconds'] / 3600:.2f} h"
               + (f", with new tables {added}" if added else ""), flush=True)
+    # the weights that --only leaves out, with the values that they keep
+    held = [(parameter, parameter.detach().clone()) for name, parameter in model.named_parameters()
+            if args.only and not name.startswith(TABLES) and not name.startswith(tuple(args.only))]
+    if args.only:
+        learning = sum(parameter.numel() for parameter in dense) - sum(value.numel() for _, value in held)
+        print(f"only {' '.join(args.only)} learn among the layers: {learning:,} weights", flush=True)
     with open(os.path.join(args.out, "run.json"), "a") as file:
         commit = open("COMMIT").read().strip() if os.path.exists("COMMIT") else None
         cpu = next((line.split(":", 1)[1].strip() for line in open("/proc/cpuinfo") if line.startswith("model name")),
@@ -446,6 +455,9 @@ def main():
             weights += log_weights.detach().exp().mean((0, 1)) / accumulation
         if args.learn != "tables":
             optimizer.step()
+            with torch.no_grad():
+                for parameter, value in held:
+                    parameter.copy_(value)
         if args.learn != "layers":
             for table in tables.values():
                 table.step()
