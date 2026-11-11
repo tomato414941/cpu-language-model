@@ -108,7 +108,7 @@ def test_variants_at_once_run_as_one_step_each_on_two_processors_of_its_own_and_
         machine):
     directory, environment = machine
     variants = [("base", ["--until", "26"]), ("wide", ["--until", "26", "--mix", "fineweb-edu:1"])]
-    together, compare = variant_steps(variants, started=True, at_once=True, compare=True)
+    together, compare = variant_steps(variants, started=True, at_once=True, compare=[[]])
     assert (together["name"], together["inputs"], together["outputs"]) == \
         ("variants", [START], ["results/base", "results/wide"])
     recordings = [f"results/base/mixing-{SELECTION}.pt", f"results/wide/mixing-{SELECTION}.pt"]
@@ -125,7 +125,23 @@ def test_variants_at_once_run_as_one_step_each_on_two_processors_of_its_own_and_
     subprocess.run(compare["command"], cwd=directory, env=environment, check=True)
     assert (directory / "calls.txt").read_text().splitlines()[-1] == \
         f"-u mixing.py models base={recordings[0]} wide={recordings[1]}"
-    assert (directory / "results" / "models.txt").read_text() == "compared\n"
+    assert (directory / "results" / "models.txt").read_text() == "compared\n---\n"
+
+
+def test_several_comparisons_each_score_the_variants_that_they_name(machine):
+    directory, environment = machine
+    variants = [(name, ["--until", "26"]) for name in ("base", "prose", "code", "web")]
+    *_, compare = variant_steps(variants, compare=[["base", "prose", "code"], ["base", "web", "code"]])
+    assert compare["inputs"] == sorted(f"results/{name}/mixing-{SELECTION}.pt" for name in ("base", "prose", "code",
+                                                                                             "web"))
+    (directory / "results").mkdir()
+    subprocess.run(compare["command"], cwd=directory, env=environment, check=True)
+    calls = [call.split()[3:] for call in (directory / "calls.txt").read_text().splitlines()]
+    assert [[entry.split("=")[0] for entry in call] for call in calls] == [["base", "prose", "code"],
+                                                                         ["base", "web", "code"]]
+    assert (directory / "results" / "models.txt").read_text() == "compared\n---\ncompared\n---\n"
+    with pytest.raises(ValueError, match="no variant is named wide"):
+        variant_steps(variants, compare=[["base", "wide"]])
 
 
 def test_a_step_of_variants_at_once_fails_when_one_of_them_fails(machine):
