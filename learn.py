@@ -411,7 +411,9 @@ def main():
     start_streams()
 
     def checkpoint_now():
-        state["consumed"] = {name: stream.consumed for name, stream in loop["streams"].items()}
+        # a source that the run does not read now keeps its place, for when a later mix reads it again
+        state["consumed"] = {**state["consumed"],
+                             **{name: stream.consumed for name, stream in loop["streams"].items()}}
         save(checkpoint)
         return time.time()
 
