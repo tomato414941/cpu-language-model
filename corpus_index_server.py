@@ -32,7 +32,7 @@ import threading
 import numpy as np
 import torch
 
-from corpus_index import CorpusIndex, IndexPredictions
+from corpus_index import CorpusIndex, IndexPredictions, processors
 from tokenizer import Tokenizer
 
 HEADER_LIMIT, ARRAYS_LIMIT = 1 << 20, 1 << 28   # the most bytes of a message's JSON and of its arrays
@@ -154,15 +154,15 @@ def name_of(entry):
     return served.group(1) if served else os.path.basename(os.path.normpath(entry))
 
 
-def open_corpus_index(entry, vocab, bos, threads=1, **settings):
+def open_corpus_index(entry, vocab, bos, threads=None, **settings):
     """The corpus index that `entry` stands for, named as name_of names it: the one kept in a directory
-    (CorpusIndex.load, its rows split among `threads`), or for NAME@HOST:PORT the one that the server there keeps
-    under NAME."""
+    (CorpusIndex.load, its rows split among `threads`: by default, the processors this process may run on), or for
+    NAME@HOST:PORT the one that the server there keeps under NAME."""
     served = SERVED.fullmatch(entry)
     if served:
         corpus_index = RemoteCorpusIndex((served.group(2), int(served.group(3))), served.group(1), vocab, **settings)
     else:
-        corpus_index = CorpusIndex.load(entry, vocab, bos, threads=threads, **settings)
+        corpus_index = CorpusIndex.load(entry, vocab, bos, threads=threads or processors(), **settings)
     corpus_index.name = name_of(entry)
     return corpus_index
 
@@ -174,7 +174,7 @@ def main():
     parser.add_argument("--data", default="data")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7411)
-    parser.add_argument("--threads", type=int, default=os.cpu_count() or 2,
+    parser.add_argument("--threads", type=int, default=processors(),
                         help="the threads a request's rows are split among")
     args = parser.parse_args()
     tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))

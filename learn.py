@@ -283,8 +283,7 @@ def main():
     optimizer = model.setup_optimizer(**recipe["learning"])
     tables = [RowAdagrad(table.weight, args.ngram_lr) for table in model.ngrams]
     parts = [PARTS[name](tokenizer.vocab, tokenizer.bos) for name in args.parts]
-    parts += [open_corpus_index(entry, tokenizer.vocab, tokenizer.bos, threads=os.cpu_count() or 2)
-              for entry in args.corpus_indexes]
+    parts += [open_corpus_index(entry, tokenizer.vocab, tokenizer.bos) for entry in args.corpus_indexes]
     gate = Gate(model.config.n_embd, parts)
     gate_optimizer = torch.optim.AdamW(gate.parameters(), lr=args.gate_lr, weight_decay=0.0) if parts else None
     dense = model.dense_parameters()

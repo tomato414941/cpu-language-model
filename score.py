@@ -88,9 +88,8 @@ def main():
     parser.add_argument("--corpus-index-discount", type=float, default=0.75, help="the corpus indexes' discount")
     args = parser.parse_args()
     tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
-    opened = [open_corpus_index(entry, tokenizer.vocab, tokenizer.bos, threads=os.cpu_count() or 2,
-                                lowest=args.corpus_index_lowest, discount=args.corpus_index_discount)
-              for entry in args.corpus_indexes]
+    opened = [open_corpus_index(entry, tokenizer.vocab, tokenizer.bos, lowest=args.corpus_index_lowest,
+                                discount=args.corpus_index_discount) for entry in args.corpus_indexes]
     saved, model, parts, gate, tokenizer = load_point(args.point, args.data,
                                                       [] if args.model_alone else args.parts, opened)
     names = [part.name for part in parts]

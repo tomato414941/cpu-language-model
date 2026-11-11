@@ -18,7 +18,7 @@ import os
 import numpy as np
 import torch
 
-from corpus_index import collect
+from corpus_index import collect, processors
 from tokenizer import Tokenizer
 
 
@@ -109,7 +109,7 @@ def main():
     args = parser.parse_args()
     tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
     if args.action == "build":
-        tokenizer.threads = os.cpu_count() or 2
+        tokenizer.threads = processors()
         takes = {name: int(float(tokens)) for name, tokens in (take.split(":") for take in args.take)}
         ranges = [tuple(int(end) for end in text.split(":")) for text in args.ranges]
         text, taken = collect(args.data, takes, tokenizer)

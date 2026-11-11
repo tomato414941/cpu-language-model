@@ -147,10 +147,15 @@ def collect(data, takes, tokenizer, batch=1024, skips=None):
     return np.ascontiguousarray(text[end:]), taken
 
 
+def processors():
+    """How many processors this process may run on: all of the machine's, or those it is kept to (taskset)."""
+    return len(os.sched_getaffinity(0))
+
+
 def build(directory, data, takes, skips=None):
     start = time.time()
     tokenizer = Tokenizer.load(os.path.join(data, "tokenizer"))
-    tokenizer.threads = os.cpu_count() or 2
+    tokenizer.threads = processors()
     text, taken = collect(data, takes, tokenizer, skips=skips)
     read = time.time()
     suffixes = suffix_array(text)

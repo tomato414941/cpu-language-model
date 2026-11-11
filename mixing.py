@@ -326,8 +326,8 @@ def main():
         from parts import Mixture
         from score import load_point
         tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
-        opened = [open_corpus_index(entry, tokenizer.vocab, tokenizer.bos, threads=os.cpu_count() or 2)
-                  for entry in args.corpus_indexes]   # those that the point learned beside, its parts again
+        # the corpus indexes that the point learned beside, its parts again
+        opened = [open_corpus_index(entry, tokenizer.vocab, tokenizer.bos) for entry in args.corpus_indexes]
         _, model, parts, gate, tokenizer = load_point(args.point, args.data, corpus_indexes=opened)
         model.eval()
         olmes_measure.check(selection)
@@ -343,8 +343,8 @@ def main():
                          log_probs=recording["log_probs"][:, :1].clone())
         for entry in args.corpus_indexes:
             start = time.time()
-            corpus_index = open_corpus_index(entry, tokenizer.vocab, tokenizer.bos, threads=os.cpu_count() or 2,
-                                             orders=args.orders, samples=args.samples)
+            corpus_index = open_corpus_index(entry, tokenizer.vocab, tokenizer.bos, orders=args.orders,
+                                             samples=args.samples)
             torch.save(corpus_index_predictions(recording, corpus_index, tokenizer.encode, tokenizer.bos, selection),
                        predictions_path(entry))
             print(f"predicted {predictions_path(entry)} in {time.time() - start:.0f} s", flush=True)
