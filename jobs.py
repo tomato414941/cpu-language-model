@@ -70,11 +70,11 @@ START = "start/checkpoint.pt"  # where a run of variants finds the checkpoint th
 VARIANT = ("mkdir -p {out} results/{name}{start} "
            "&& .venv/bin/python -u learn.py --out {out} {learn} "
            "&& point=$(ls -d {out}/points/*h | sort | tail -n 1) "
-           "&& .venv/bin/python -u score.py $point{indexes} >> results/{name}/scores.jsonl "
-           "&& .venv/bin/python -u score.py $point --model-alone >> results/{name}/scores.jsonl "
-           "&& .venv/bin/python -u score.py $point --online 0.3 --continuous-caches 5 10 20{indexes} "
+           "&& .venv/bin/python -u score.py $point{data}{indexes} >> results/{name}/scores.jsonl "
+           "&& .venv/bin/python -u score.py $point{data} --model-alone >> results/{name}/scores.jsonl "
+           "&& .venv/bin/python -u score.py $point{data} --online 0.3 --continuous-caches 5 10 20{indexes} "
            ">> results/{name}/scores.jsonl "
-           "&& .venv/bin/python -u mixing.py record $point{indexes} "
+           "&& .venv/bin/python -u mixing.py record $point{data}{indexes} "
            "&& cp $point/mixing-*.pt {out}/log.jsonl {out}/run.json results/{name}/ && rm -rf {out}")
 
 
@@ -128,7 +128,8 @@ COMPARE = (".venv/bin/python -u mixing.py models {recordings} --mixers >> result
 def variant_steps(variants, started=False, at_once=False, compare=()):
     """One step for each variant, a (name, learn.py's arguments): learn, from the stored checkpoint if `started`,
     and measure the last point. The corpus indexes that a variant learns beside are its parts again when it is
-    measured. With `at_once` the variants are one step that runs them at the same time, each on PROCESSORS
+    measured, with the data directory that it learned from if it names one (--data: its tokenizer). With `at_once`
+    the variants are one step that runs them at the same time, each on PROCESSORS
     processors of its own; one that fails does not stop the others, and is marked in its results. `compare` lists
     comparisons, each the names of the variants whose recordings a last step scores side by side (none: all the
     variants)."""
@@ -140,7 +141,9 @@ def variant_steps(variants, started=False, at_once=False, compare=()):
                 if value.startswith("--"):
                     break
                 indexes.append(value)
-        command = VARIANT.format(out=f"runs/{name}", name=name, learn=shlex.join(learn_args),
+        # the variant's own data directory, which holds its tokenizer, is its measuring's too
+        data = f" --data {shlex.quote(learn_args[learn_args.index('--data') + 1])}" if "--data" in learn_args else ""
+        command = VARIANT.format(out=f"runs/{name}", name=name, learn=shlex.join(learn_args), data=data,
                                  start=f" && cp {START} runs/{name}/checkpoint.pt" if started else "",
                                  indexes="".join(f" {part}" for part in (["--corpus-indexes", *indexes] if indexes
                                                                          else [])))
@@ -206,6 +209,10 @@ def main():
                              "point; several variants run in turn on the one machine")
     parser.add_argument("--start", nargs=3, metavar=("KEY", "SHA256", "BYTES"),
                         help="the store's key of the checkpoint that the variants learn on from")
+    parser.add_argument("--file", nargs=4, action="append", default=[], metavar=("PATH", "KEY", "SHA256", "BYTES"),
+                        help="a file of the store that the variants read, put at PATH before they run")
+    parser.add_argument("--setup", action="append", default=[], metavar="COMMAND",
+                        help="a shell command to run on the machine after the usual setup")
     parser.add_argument("--at-once", action="store_true",
                         help="run the variants at the same time, each on two processors of its own")
     parser.add_argument("--compare", nargs="*", action="append", metavar="NAME",
@@ -230,11 +237,16 @@ def main():
                               args.at_once, args.compare or ())
         files = [dict(path=START, key=args.start[0], sha256=args.start[1], bytes=int(args.start[2]))] \
             if args.start else []
+        files += [dict(path=path, key=key, sha256=sha256, bytes=int(size)) for path, key, sha256, size in args.file]
+        for step in steps:  # every step that learns reads the files
+            if step["name"] != "compare":
+                step["inputs"] = [*step["inputs"], *(path for path, *_ in args.file)]
     else:
         steps, files = learn_steps(name, learn_args), []
     args.directory.mkdir(parents=True, exist_ok=True)
     commit = write_code(args.directory / "code.tar.gz")
     value = spec(name, steps, args.budget, dict(MACHINE, server_type=args.server_type), sources, files)
+    value["setup"] += [["bash", "-c", command] for command in args.setup]
     (args.directory / "spec.json").write_text(json.dumps(value, indent=2) + "\n")
     print(json.dumps({"spec": str(args.directory / "spec.json"), "commit": commit,
                       "steps": [step["name"] for step in steps]}))

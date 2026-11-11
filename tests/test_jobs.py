@@ -152,3 +152,14 @@ def test_a_variant_that_fails_among_those_at_once_is_marked_and_the_others_resul
     assert not (directory / "results" / "base" / "failed").exists()
     assert (directory / "results" / "broken" / "failed").read_text() == "1\n"
     assert (directory / "results" / "broken" / "output.txt").exists()
+
+
+def test_a_variant_that_names_its_data_directory_is_measured_with_it(machine):
+    directory, environment = machine
+    step, = variant_steps([("large", ["--data", "data-32k", "--until", "2"])])
+    subprocess.run(step["command"], cwd=directory, env=environment, check=False)
+    calls = (directory / "calls.txt").read_text().splitlines()
+    assert calls[0] == "-u learn.py --out runs/large --data data-32k --until 2"
+    plain, = variant_steps([("small", ["--until", "2"])])
+    assert "--data" not in plain["command"][2]
+    assert step["command"][2].count("--data data-32k") == 5   # learning, three scorings and the recording

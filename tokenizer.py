@@ -3,6 +3,10 @@ billion characters, each document cut at 10,000), and used through tiktoken. The
 cpu-language-model-autoresearch's prepare.py, so that both lines read text the same way.
 
     python tokenizer.py      # trains data/tokenizer/tokenizer.pkl unless it is there
+    python tokenizer.py --vocab 32768 --out data-32k/tokenizer   # another size, kept elsewhere
+
+A run reads the tokenizer of its data directory (DATA/tokenizer), so a tokenizer of another size goes with a data
+directory of its own, whose sources may be links to the first one's.
 """
 import argparse
 import os
@@ -38,10 +42,10 @@ def training_texts(directory, max_chars=1_000_000_000, doc_cap=10_000):
                     return
 
 
-def train(directory="data/fineweb-edu", out="data/tokenizer"):
+def train(directory="data/fineweb-edu", out="data/tokenizer", vocab=VOCAB):
     start = time.time()
     bpe = rustbpe.Tokenizer()
-    bpe.train_from_iterator(training_texts(directory), VOCAB - len(SPECIAL), pattern=SPLIT_PATTERN)
+    bpe.train_from_iterator(training_texts(directory), vocab - len(SPECIAL), pattern=SPLIT_PATTERN)
     ranks = {bytes(token): rank for token, rank in bpe.get_mergeable_ranks()}
     encoding = tiktoken.Encoding(name="rustbpe", pat_str=bpe.get_pattern(), mergeable_ranks=ranks,
                                  special_tokens={name: len(ranks) + i for i, name in enumerate(SPECIAL)})
@@ -80,8 +84,11 @@ class Tokenizer:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data", default="data")
+    parser.add_argument("--vocab", type=int, default=VOCAB, help="how many tokens, the four reserved ones among them")
+    parser.add_argument("--out", default=None, help="where to keep it (default: DATA/tokenizer)")
     args = parser.parse_args()
-    if os.path.exists(os.path.join(args.data, "tokenizer", "tokenizer.pkl")):
+    out = args.out or os.path.join(args.data, "tokenizer")
+    if os.path.exists(os.path.join(out, "tokenizer.pkl")):
         print("the tokenizer is already trained")
     else:
-        train(os.path.join(args.data, "fineweb-edu"), os.path.join(args.data, "tokenizer"))
+        train(os.path.join(args.data, "fineweb-edu"), out, args.vocab)

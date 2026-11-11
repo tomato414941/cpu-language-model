@@ -11,3 +11,19 @@ def test_selection_takes_the_first_training_files_in_order_and_always_the_held_o
 def test_a_source_without_a_held_out_file_selects_only_training_files():
     files = [dict(path=f"finemath-4plus/train-{index:05d}-of-00064.parquet") for index in range(3)]
     assert select("finemath-4plus", files, 1) == files[:1]
+
+
+def test_a_tokenizer_trains_to_the_size_asked_and_reads_text_back(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from tokenizer import Tokenizer, train
+    shards = tmp_path / "fineweb-edu"
+    shards.mkdir()
+    texts = ["the sum of two numbers is equal to the product of the others " * 4, "let x be a prime and y a ring " * 6]
+    pq.write_table(pa.table({"text": texts * 20}), shards / "shard_00000.parquet")
+    train(str(shards), str(tmp_path / "tokenizer"), vocab=300)
+    tokenizer = Tokenizer.load(str(tmp_path / "tokenizer"))
+    assert tokenizer.vocab == 300
+    ids, = tokenizer.encode(["the sum of two primes"])
+    assert tokenizer.decode(ids) == "the sum of two primes" and max(ids) < 300 - 4   # the last four are reserved
