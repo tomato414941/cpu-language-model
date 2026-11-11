@@ -70,3 +70,34 @@ def test_a_table_update_changes_only_the_rows_the_batch_used_and_lowers_the_loss
     changed = set((table.detach() != 0).any(1).nonzero().view(-1).tolist())
     assert changed and changed <= used
     assert model(x, y).item() < before
+
+
+def test_a_match_tables_row_names_what_followed_the_earlier_repeat_and_how_long_the_repeat_is():
+    from gpt import MATCH_LENGTHS, match_rows
+    tokens = torch.tensor([[0, 5, 7, 9, 11, 5, 7, 9, 13, 5, 7, 9]])
+    rows, found = match_rows(tokens, bos=0, minlen=2, vocab=64)
+    assert not found[0, :6].any()   # nothing repeats yet, or a repeat of one token is too short
+    assert found[0, 6] and rows[0, 6] == 9 * MATCH_LENGTHS + 1   # "5 7" was followed by 9: a repeat of two tokens
+    assert rows[0, 7] == 11 * MATCH_LENGTHS + 2   # "5 7 9" was followed by 11: three tokens, the row of up to four
+    assert rows[0, 11] in (11 * MATCH_LENGTHS + 2, 13 * MATCH_LENGTHS + 2)   # either earlier place may be found
+
+
+def test_a_match_table_starts_silent_and_learns_to_show_the_model_what_a_repeat_was_followed_by():
+    torch.manual_seed(0)
+    plain = GPT(GPTConfig(**CONFIG, ngram_orders=(2,), ngram_rows=128, ngram_width=16))
+    plain.init_weights()
+    model = GPT(GPTConfig(**CONFIG, ngram_orders=(2,), ngram_rows=128, ngram_width=16, match_table=2, match_bos=0))
+    model.init_weights()
+    missing, unexpected = model.load_state_dict(plain.state_dict(), strict=False)
+    assert missing == ["match_rows.weight"] and not unexpected
+    period = torch.randint(1, 64, (1, 11))
+    x = torch.cat([torch.zeros(1, 1, dtype=torch.long), period.repeat(1, 5)], 1)[:, :50]   # a document that repeats
+    assert torch.allclose(model(x), plain(x), atol=1e-6)
+    table = RowAdagrad(model.match_rows.weight, 0.1)
+    first = model(x[:, :-1], x[:, 1:]).item()
+    for _ in range(30):
+        model(x[:, :-1], x[:, 1:]).backward()
+        table.step()
+        model.zero_grad(set_to_none=True)
+    assert model.match_rows.weight.abs().sum() > 0
+    assert model(x[:, :-1], x[:, 1:]).item() < first   # the table alone has learned: no other weight moved

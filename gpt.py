@@ -37,6 +37,8 @@ class GPTConfig:
     ngram_orders: tuple = ()   # orders of the hashed n-gram tables added to the input (2: the token before and the token)
     ngram_rows: int = 0        # rows of each n-gram table
     ngram_width: int = 0       # width of each n-gram table (0: n_embd); narrower tables are projected up to n_embd
+    match_table: int = 0       # a table of what an earlier repeat was followed by: the repeat's least length (0: none)
+    match_bos: int = 0         # the token that starts a document, which a repeat does not cross
     state_heads: int = 0       # tables read by the final hidden state (state_tables.py): how many (0: none)
     state_keys: int = 256      # the keys of each of a state table's two groups: its rows are their pairs
     state_dims: int = 16       # the directions of a group
@@ -91,6 +93,21 @@ def ngram_rows(idx, order, rows, pad):
     return h % rows
 
 
+MATCH_LENGTHS = 8  # a match table's rows for each token: one for each range of lengths of the repeat
+
+
+def match_rows(idx, bos, minlen, vocab):
+    """The match table's row at each position, and whether there is one. Where the tokens that end at a position
+    repeat an earlier place of the document (native/match.c: the longest repeat, of at least `minlen` tokens), the
+    row is that of the token that followed there, among its MATCH_LENGTHS rows the one of the repeat's length: 1, 2,
+    up to 4, up to 8, and so on, the last for all above 64."""
+    from native import match_predict
+    predicted, length = match_predict(idx, bos, minlen)
+    longer = length.clamp(min=1, max=1 << (MATCH_LENGTHS - 1)).float().log2().ceil().long()
+    found = predicted >= 0
+    return torch.where(found, predicted * MATCH_LENGTHS + longer, torch.zeros_like(predicted)), found
+
+
 def has_ve(layer_idx, n_layer):
     """Whether a layer has value embeddings (alternating, the last always included)."""
     return layer_idx % 2 == (n_layer - 1) % 2
@@ -143,7 +160,8 @@ class MLP(nn.Module):
         return self.c_proj(F.relu(self.c_fc(x), inplace=True).square())
 
 
-TABLES = ("ngrams.", "state_tables.rows.")  # the weights with sparse gradients, which learn by RowAdagrad
+# the weights with sparse gradients, which learn by RowAdagrad
+TABLES = ("ngrams.", "match_rows.", "state_tables.rows.")
 
 
 def current_names(weights):
@@ -261,8 +279,12 @@ class GPT(nn.Module):
         table_width = config.ngram_width or config.n_embd
         self.ngrams = nn.ModuleList([nn.Embedding(config.ngram_rows, table_width, sparse=True)
                                      for _ in config.ngram_orders] if config.ngram_rows else [])
+        # A table of what an earlier repeat of the tokens just read was followed by (the match model's token), added
+        # to the input beside the n-gram tables' rows: the model is shown what the document itself suggests next.
+        self.match_rows = (nn.Embedding(config.vocab_size * MATCH_LENGTHS, table_width, sparse=True)
+                           if config.match_table else None)
         self.ngram_proj = (nn.Linear(table_width, config.n_embd, bias=False)
-                           if len(self.ngrams) and table_width != config.n_embd else None)
+                           if (len(self.ngrams) or config.match_table) and table_width != config.n_embd else None)
         self.state_tables = (StateTables(config.n_embd, config.state_heads, config.state_keys, config.state_dims)
                              if config.state_heads else None)
         self.resid_lambdas = nn.Parameter(torch.ones(config.n_layer))
@@ -298,6 +320,8 @@ class GPT(nn.Module):
             torch.nn.init.zeros_(block.mlp.c_proj.weight)
         for table in self.ngrams:
             torch.nn.init.zeros_(table.weight)
+        if self.match_rows is not None:
+            torch.nn.init.zeros_(self.match_rows.weight)
         if self.state_tables is not None:
             torch.nn.init.zeros_(self.state_tables.rows.weight)
         if self.ngram_proj is not None:  # not zero, so that the tables, starting at zero, get gradients through it
@@ -318,6 +342,7 @@ class GPT(nn.Module):
         """Estimated FLOPs per token (forward and backward), counting the head's two active parts."""
         excluded = (self.transformer.wte.weight.numel() + sum(ve.weight.numel() for ve in self.value_embeds.values())
                     + sum(table.weight.numel() for table in self.ngrams)
+                    + (self.match_rows.weight.numel() if self.match_rows is not None else 0)
                     + (self.state_tables.rows.weight.numel() if self.state_tables is not None else 0)
                     + self.resid_lambdas.numel() + self.x0_lambdas.numel()
                     + sum(p.numel() for p in self.lm_head.parameters()) - self.lm_head.active_weight_count())
@@ -367,6 +392,9 @@ class GPT(nn.Module):
         x = norm(self.transformer.wte(idx))
         added = [table(ngram_rows(idx, order, self.config.ngram_rows, self.config.vocab_size))
                  for order, table in zip(self.config.ngram_orders, self.ngrams)]
+        if self.match_rows is not None:
+            rows, found = match_rows(idx, self.config.match_bos, self.config.match_table, self.config.vocab_size)
+            added.append(self.match_rows(rows) * found[..., None])
         if self.ngram_proj is not None:
             added = [self.ngram_proj(sum(added))]
         for rows in added:

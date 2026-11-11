@@ -206,7 +206,7 @@ def next_point(eval_at, every, after):
             return point
 
 
-def build(name, vocab, args):
+def build(name, vocab, args, bos=0):
     recipe = RECIPES[name]
     if name != "original":
         heads = max(1, args.width // 128)  # heads of 128 dimensions, one head below that
@@ -219,6 +219,7 @@ def build(name, vocab, args):
                              ngram_orders=tuple(args.ngram_orders),
                              ngram_rows=args.ngram_rows if args.ngram_orders else 0,
                              ngram_width=args.ngram_width if args.ngram_orders else 0,
+                             match_table=args.match_table, match_bos=bos,
                              state_heads=args.state_heads, state_keys=args.state_keys, state_dims=args.state_dims,
                              **architecture))
     # the original's own size knob: width = 64 * depth rounded up to heads of 128 (depth 8: width 512, 4 heads)
@@ -267,6 +268,9 @@ def main():
     parser.add_argument("--ngram-width", type=int, default=0,
                         help="width of the n-gram tables (0: the model's width); narrower ones are projected up")
     parser.add_argument("--ngram-lr", type=float, default=0.01)
+    parser.add_argument("--match-table", type=int, default=0, metavar="LENGTH",
+                        help="show the model what an earlier repeat of at least so many tokens was followed by, "
+                             "through a table added to its input")
     parser.add_argument("--state-heads", type=int, default=0,
                         help="tables read by the final hidden state (state_tables.py): how many")
     parser.add_argument("--state-keys", type=int, default=256,
@@ -297,12 +301,12 @@ def main():
     torch.manual_seed(42)
 
     tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
-    model = build(args.model, tokenizer.vocab, args)
+    model = build(args.model, tokenizer.vocab, args, tokenizer.bos)
     model.init_weights()
     optimizer = model.setup_optimizer(**recipe["learning"])
-    tables = [RowAdagrad(table.weight, args.ngram_lr) for table in model.ngrams]
-    if getattr(model, "state_tables", None) is not None:
-        tables.append(RowAdagrad(model.state_tables.rows.weight, args.state_lr))
+    # the tables' own optimizers, by the tables' names
+    tables = {name: RowAdagrad(weight, args.state_lr if name.startswith("state_tables.") else args.ngram_lr)
+              for name, weight in model.named_parameters() if name.startswith(TABLES)}
     parts = [PARTS[name](tokenizer.vocab, tokenizer.bos) for name in args.parts]
     parts += [open_corpus_index(entry, tokenizer.vocab, tokenizer.bos) for entry in args.corpus_indexes]
     gate = Gate(model.config.n_embd, parts)
@@ -319,7 +323,7 @@ def main():
 
     def save(path):
         torch.save(dict(model=model.state_dict(), optimizer=optimizer.state_dict(), average=average, state=state,
-                        table_sums=[table.sums for table in tables], gate=gate.state_dict(),
+                        table_sums={name: table.sums for name, table in tables.items()}, gate=gate.state_dict(),
                         part_states={part.name: part.state_dict() for part in parts if hasattr(part, "state_dict")}),
                    path + ".part")
         os.replace(path + ".part", path)
@@ -333,8 +337,12 @@ def main():
         # copied: the optimizer would keep the mapped tensors, and with them the file, whose room on the disk a
         # later checkpoint that replaces it could then not have
         optimizer.load_state_dict(copy.deepcopy(saved["optimizer"]))
-        for table, sums in zip(tables, saved.get("table_sums", [])):
-            table.sums = sums.clone()
+        sums = saved.get("table_sums", {})
+        if isinstance(sums, list):  # checkpoints from before tables other than the n-gram ones: theirs, in order
+            sums = {f"ngrams.{index}.weight": value for index, value in enumerate(sums)}
+        for name, table in tables.items():
+            if name in sums:  # a table new to the checkpoint starts with none
+                table.sums = sums[name].clone()
         gate.load_state_dict(saved.get("gate", {}), strict=False)  # parts new to the checkpoint start near zero
         for part in parts:
             if part.name in saved.get("part_states", {}):
@@ -358,7 +366,7 @@ def main():
                                    commit=commit, host=platform.node(), cpu=cpu, torch=torch.__version__,
                                    step=state["step"], hours=state["seconds"] / 3600)) + "\n")
     print(f"{args.model}: {sum(p.numel() for p in dense):,} dense parameters, "
-          f"{sum(table.weight.numel() for table in tables):,} in tables; "
+          f"{sum(table.weight.numel() for table in tables.values()):,} in tables; "
           f"{model.estimate_flops(args.length or recipe['length']):.3e} FLOPs per token", flush=True)
 
     sources = parse_mix(args.mix)
@@ -391,7 +399,7 @@ def main():
             if group["kind"] == "muon":
                 group["momentum"] = recipe["momentum"](state["step"])
                 group["weight_decay"] = recipe["learning"]["weight_decay"] * scale
-        for table in tables:
+        for table in tables.values():
             table.lr = table.peak * scale
         if gate_optimizer:
             for group in gate_optimizer.param_groups:
@@ -411,7 +419,7 @@ def main():
             mixed_total += (mixed / accumulation).item()
             weights += log_weights.detach().exp().mean((0, 1)) / accumulation
         optimizer.step()
-        for table in tables:
+        for table in tables.values():
             table.step()
         if gate_optimizer:
             gate_optimizer.step()
@@ -518,7 +526,7 @@ def main():
                           loss=round(sum(losses) / len(losses), 4), tokens_per_second=round(tokens_since / seconds_since),
                           rss_mb=resident_mb())
             if tables:
-                record["table_rows_used"] = [int((table.sums > 0).sum()) for table in tables]
+                record["table_rows_used"] = [int((table.sums > 0).sum()) for table in tables.values()]
             if parts:
                 record["mixed_loss"] = round(sum(mixed_losses) / len(mixed_losses), 4)
                 record["weights"] = dict(zip(["model"] + gate.names,
