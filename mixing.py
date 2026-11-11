@@ -16,6 +16,10 @@ parts and the corpus indexes) without the model.
     python mixing.py corpus-index runs/main/points/00004.000h --corpus-indexes runs/web   # POINT/corpus-index-web-*.pt
     python mixing.py score runs/main/points/00004.000h --corpus-indexes runs/web
     python mixing.py score runs/main/points/00004.000h --corpus-indexes runs/web runs/code --together   # side by side
+    python mixing.py score runs/main/points/00004.000h --beside FILE ...   # other saved predictions, mixed in
+
+Other predictors keep their predictions of a recording's positions in the same form (part_predictions), and
+`score --beside` mixes those files' predictions in, each at a prior weight.
 """
 import argparse
 import os
@@ -124,6 +128,27 @@ def corpus_index_predictions(recording, corpus_index, encode, bos, selection, se
     values = predict_again(recording, predict, encode, bos, selection, batch_tokens=1 << 16, suites=suites)
     names = [f"{'model+' if based else ''}corpus index {lowest} {discount:g}" for lowest, discount, based in settings]
     return dict(names=names, log_probs=values[:, :len(settings)].clone(), features=values[:, len(settings):].clone())
+
+
+def recording_of(point, data="data", selection=None):
+    """A point's recording (the action record), with its selection's directory and its name."""
+    selection = selection or os.path.join(data, SELECTION)
+    named = os.path.basename(os.path.normpath(selection))
+    return torch.load(os.path.join(point, f"mixing-{named}.pt"), weights_only=False), selection, named
+
+
+def part_predictions(recording, parts, encode, bos, selection, suites=SUITES):
+    """The predictions of `parts` (anything with a name, features and target_log_probs) at a recording's positions,
+    and their features there: names, (N, parts) and (N, all their features)."""
+
+    def predict(inputs, targets, model):
+        outputs = [part.target_log_probs(inputs, targets) for part in parts]
+        return torch.cat([torch.stack([log_probs for log_probs, _ in outputs], -1)]
+                         + [features for _, features in outputs], -1)
+
+    values = predict_again(recording, predict, encode, bos, selection, batch_tokens=1 << 16, suites=suites)
+    return dict(names=[part.name for part in parts], log_probs=values[:, :len(parts)].clone(),
+                features=values[:, len(parts):].clone())
 
 
 def ungated(recording, predictors):
@@ -244,6 +269,9 @@ def main():
                              "weights")
     parser.add_argument("--predictors", nargs="*", default=None,
                         help="score only these of a corpus index's predictions")
+    parser.add_argument("--beside", nargs="*", default=[], metavar="FILE",
+                        help="score these saved predictions of the recording's positions beside its predictors, "
+                             "each at each of the prior weights (--predictors keeps only some)")
     parser.add_argument("--together", action="store_true",
                         help="score the corpus indexes' predictions side by side, each corpus index a predictor of "
                              "its own")
@@ -294,6 +322,23 @@ def main():
 
     print("predictors:", ", ".join(recording["names"]), flush=True)
     caches = len(recording["names"]) - recording["log_weights"].shape[1]
+    if args.beside:  # saved predictions beside the recording's predictors, each alone and all of them
+        show("gate", recording, gate_mixer, 0.0)
+        show("online 0.3, continuous caches 0.1", recording, online_mixer(0.3), 0.1)
+        kept = [torch.load(path, weights_only=False) for path in args.beside]
+        names = [name for predictions in kept for name in predictions["names"]]
+        columns = torch.cat([predictions["log_probs"] for predictions in kept], 1)
+        chosen = [column for column, name in enumerate(names) if args.predictors is None or name in args.predictors]
+        with_columns = lambda picked: dict(recording, names=recording["names"] + [names[column] for column in picked],
+                                           log_probs=torch.cat([recording["log_probs"], columns[:, picked]], 1))
+        for prior in args.priors:
+            for column in chosen:
+                show(f"{names[column]} at {prior:g}", with_columns([column]), online_mixer(0.3),
+                     [0.1] * caches + [prior])
+            if len(chosen) > 1:
+                show(f"all {len(chosen)} at {prior:g} each", with_columns(chosen), online_mixer(0.3),
+                     [0.1] * caches + [prior] * len(chosen))
+        return
     if args.corpus_indexes:  # beside the predictors of the mixing that score.py does: online 0.3, caches at 0.1
         show("gate", recording, gate_mixer, 0.0)
         show("online 0.3, continuous caches 0.1", recording, online_mixer(0.3), 0.1)
