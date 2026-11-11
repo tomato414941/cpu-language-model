@@ -7,7 +7,7 @@ import torch
 from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
 from mixing import (components, corpus_index_predictions, evidence_mixer, gate_mixer, model_sets, online_mixer,
-                    predict_again, record, score_recording, side_by_side, ungated, ways)
+                    predict_again, record, score_recording, side_by_side, temperature_predictions, ungated, ways)
 from olmes import evaluate
 from parts import PARTS, Gate, Mixture, OnlineMixture, continuous_cache
 from test_olmes import make_selection
@@ -273,4 +273,21 @@ def test_models_are_scored_each_alone_the_later_ones_together_and_all_and_under_
     assert "prose + code, evidence 1 keep 1" in more and "base + prose + code, online 0.1" in more
     for name, beside, mixer, priors in model_sets({"base": recording, "prose": worse}, mixers=True):
         got, = score_recording(beside, selection, mixer, suites=SUITES, prior=priors)
+        assert math.isfinite(got["bpb"])
+
+
+def test_the_model_at_temperature_one_predicts_as_recorded_and_flatter_gives_its_surest_tokens_less(tmp_path):
+    selection = make_selection(tmp_path)
+    mixture = small_mixture()
+    recording = record(mixture, encode, 0, selection, context=16, batch_tokens=40, suites=SUITES)
+    saved = temperature_predictions(recording, mixture.model, [1.0, 2.0, 0.5], encode, 0, selection, batch_tokens=40,
+                                    suites=SUITES)
+    assert saved["names"] == ["model at temperature 1", "model at temperature 2", "model at temperature 0.5"]
+    model = recording["log_probs"][:, 0]
+    assert torch.allclose(saved["log_probs"][:, 0], model, atol=1e-5)
+    surest = model > model.quantile(0.9)   # the targets that the model gave most
+    assert (saved["log_probs"][surest, 1] < model[surest]).all()
+    assert (saved["log_probs"][surest, 2] > model[surest]).all()
+    for name, beside, mixer, prior in ways(recording, [0.05], [saved]):
+        got, = score_recording(beside, selection, mixer, suites=SUITES, prior=prior)
         assert math.isfinite(got["bpb"])

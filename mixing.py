@@ -19,6 +19,7 @@ parts and the corpus indexes) without the model.
     python mixing.py score runs/main/points/00004.000h --beside FILE ...   # other saved predictions, mixed in
     python mixing.py score POINT --corpus-indexes runs/web runs/code --together --beside FILE   # and beside those
     python mixing.py models base=FILE prose=FILE code=FILE   # several models' recordings: one model against many
+    python mixing.py temperatures POINT   # the model flattened and sharpened: POINT/beside-temperatures-SELECTION.pt
 
 Other predictors keep their predictions of a recording's positions in the same form (part_predictions), and
 `score --beside` mixes those files' predictions in, each at a prior weight: beside the recording's predictors, or with
@@ -131,6 +132,21 @@ def corpus_index_predictions(recording, corpus_index, encode, bos, selection, se
     values = predict_again(recording, predict, encode, bos, selection, batch_tokens=1 << 16, suites=suites)
     names = [f"{'model+' if based else ''}corpus index {lowest} {discount:g}" for lowest, discount, based in settings]
     return dict(names=names, log_probs=values[:, :len(settings)].clone(), features=values[:, len(settings):].clone())
+
+
+def temperature_predictions(recording, model, temperatures, encode, bos, selection, **kwargs):
+    """The model's predictions at a recording's positions with its distribution flattened or sharpened: at each
+    temperature, every token's log-probability divided by it, and the distribution made to sum to one again (above
+    one flattens, below one sharpens). Names and (N, temperatures)."""
+
+    @torch.no_grad()
+    def predict(inputs, targets, recorded):
+        whole = model(inputs)
+        return torch.stack([torch.log_softmax(whole / temperature, -1).gather(-1, targets[..., None])[..., 0]
+                            for temperature in temperatures], -1)
+
+    values = predict_again(recording, predict, encode, bos, selection, **kwargs)
+    return dict(names=[f"model at temperature {temperature:g}" for temperature in temperatures], log_probs=values)
 
 
 def recording_of(point, data="data", selection=None):
@@ -374,8 +390,10 @@ def model_sets(recordings, prior=0.7, mixers=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("action", choices=["record", "corpus-index", "score", "models"])
+    parser.add_argument("action", choices=["record", "corpus-index", "temperatures", "score", "models"])
     parser.add_argument("point", nargs="+", help="the point; for models, the recordings to compare, as LABEL=FILE")
+    parser.add_argument("--temperatures", type=float, nargs="+", default=[0.8, 0.9, 1.1, 1.25],
+                        help="for temperatures: predict with the model's distribution at each of these")
     parser.add_argument("--selection", default=None, help=f"default: data/{SELECTION}")
     parser.add_argument("--data", default="data")
     parser.add_argument("--sharpness", type=float, nargs="*", default=[5.0, 10.0, 20.0],
@@ -440,6 +458,14 @@ def main():
         print(f"recorded {path}", flush=True)
         return
     recording = torch.load(path, weights_only=False)
+    if args.action == "temperatures":
+        from score import load_point
+        _, model, _, _, tokenizer = load_point(args.point, args.data, names=[])
+        saved = os.path.join(args.point, f"beside-temperatures-{named}.pt")
+        torch.save(temperature_predictions(recording, model, args.temperatures, tokenizer.encode, tokenizer.bos,
+                                           selection), saved)
+        print(f"predicted {saved}", flush=True)
+        return
     if args.action == "corpus-index":
         tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
         # only the model's predictions are needed again: leave the memory to the corpus index
