@@ -35,10 +35,12 @@ LEVELS = (8, 12, 16, 20, 24)
 def fit(states, bits, seed=0):
     """The code of states like `states` ((N, D)): their mean and a projection ((D, bits)), the `bits` directions in
     which the states vary most, scaled so that they vary alike along each, and turned at random among themselves."""
-    states = states.double()
-    mean = states.mean(0)
-    centered = states - mean
-    variances, directions = torch.linalg.eigh(centered.T @ centered / len(states))
+    mean = states.mean(0, dtype=torch.float64)
+    spread = torch.zeros(states.shape[1], states.shape[1], dtype=torch.float64)
+    for some in states.split(1 << 16):   # a part of the states at a time, for the memory
+        centered = some.double() - mean
+        spread += centered.T @ centered
+    variances, directions = torch.linalg.eigh(spread / len(states))
     most = torch.argsort(variances, descending=True)[:bits]
     scaled = directions[:, most] / variances[most].clamp(min=1e-12).sqrt()
     turn, _ = torch.linalg.qr(torch.randn(bits, bits, dtype=torch.float64,

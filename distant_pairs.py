@@ -23,30 +23,34 @@ from tokenizer import Tokenizer
 
 
 def count(tokens, bos, vocab, ranges, block=1 << 24):
-    """For each (low, high) of `ranges`, counts[a, b]: how often b stands d places after a in the same document,
-    low <= d <= high. `tokens` is a corpus in order, each document after a BOS."""
-    counts = [np.zeros(vocab * vocab, dtype=np.int64) for _ in ranges]
+    """For each (low, high) of `ranges`, counts[a, b] (uint32): how often b stands d places after a in the same
+    document, low <= d <= high. `tokens` is a corpus in order, each document after a BOS."""
+    counts = [torch.zeros(vocab * vocab, dtype=torch.int32) for _ in ranges]
     reach = max(high for _, high in ranges)
     for at in range(0, len(tokens), block):
-        piece = tokens[max(0, at - reach):at + block].astype(np.int64)   # with the tokens that reach into the block
-        document = np.cumsum(piece == bos)
+        # the block with the tokens that reach into it
+        piece = torch.from_numpy(tokens[max(0, at - reach):at + block].astype(np.int64))
+        document = torch.cumsum(piece == bos, 0)
         first = at - max(0, at - reach)   # where the block's own tokens start in the piece
         for index, (low, high) in enumerate(ranges):
             for distance in range(low, high + 1):
-                later = np.arange(max(first, distance), len(piece))
-                same = document[later] == document[later - distance]
-                pairs = piece[later - distance][same] * vocab + piece[later][same]
-                counts[index] += np.bincount(pairs, minlength=vocab * vocab)
-    return [table.reshape(vocab, vocab) for table in counts]
+                start = max(first, distance)
+                same = document[start:] == document[start - distance:len(piece) - distance]
+                pairs = (piece[start - distance:len(piece) - distance] * vocab + piece[start:])[same]
+                counts[index].index_add_(0, pairs, torch.ones(len(pairs), dtype=torch.int32))
+    return [table.view(vocab, vocab).numpy().view(np.uint32) for table in counts]
 
 
-def probabilities(counts, smoothing=100.0):
+def probabilities(counts, smoothing=100.0, rows=1024):
     """Each earlier token's distribution over later ones (rows that sum to one, float32): its counts, with
     `smoothing` counts spread as all the counts are spread over the later tokens."""
-    counts = counts.astype(np.float64)
-    overall = counts.sum(0) + 1.0
+    overall = counts.sum(0, dtype=np.float64) + 1.0
     overall /= overall.sum()
-    return ((counts + smoothing * overall) / (counts.sum(1, keepdims=True) + smoothing)).astype(np.float32)
+    table = np.empty(counts.shape, dtype=np.float32)
+    for at in range(0, len(counts), rows):   # a few rows at a time, for the memory
+        some = counts[at:at + rows].astype(np.float64)
+        table[at:at + rows] = (some + smoothing * overall) / (some.sum(1, keepdims=True) + smoothing)
+    return table
 
 
 class DistantPairs:
