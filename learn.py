@@ -166,6 +166,17 @@ def save_scored(point, model, parts, gate, shared, **settings):
                     gate=gate.state_dict(), part_states=states, shared=shared), os.path.join(point, "scored.pt"))
 
 
+def keep(checkpoint, path):
+    """Keep a checkpoint as it stands under another name. A later checkpoint replaces the file and never writes in
+    it, so a link keeps it without a second copy on the disk; where the file system has no links, it is copied."""
+    if os.path.exists(path):
+        os.remove(path)
+    try:
+        os.link(checkpoint, path)
+    except OSError:
+        shutil.copyfile(checkpoint, path)
+
+
 def load_scored(point):
     """The weights that a point scored (save_scored), with what it shares read from its checkpoint."""
     saved = torch.load(os.path.join(point, "scored.pt"), weights_only=False, mmap=True)
@@ -419,7 +430,7 @@ def main():
         hours = state["seconds"] / 3600
         point = os.path.join(args.out, "points", f"{hours:09.3f}h")
         os.makedirs(point, exist_ok=True)
-        shutil.copyfile(checkpoint, os.path.join(point, "checkpoint.pt"))
+        keep(checkpoint, os.path.join(point, "checkpoint.pt"))
         start = time.time()
         if args.cooldown:
             target, spent = state["seconds"] * args.cooldown, 0.0

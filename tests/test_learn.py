@@ -6,7 +6,7 @@ import torch.nn.functional as F
 
 from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
-from learn import batch_losses, load_scored, next_point, parse_mix, save_scored
+from learn import batch_losses, keep, load_scored, next_point, parse_mix, save_scored
 from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, mix, part_outputs
 from score import point_parts
@@ -143,3 +143,16 @@ def test_the_original_models_depth_sets_its_width_as_the_original_does():
     assert (sizes[8].config.n_embd, sizes[8].config.n_head) == (512, 4)
     assert sum(p.numel() for p in sizes[2].parameters()) == 3_538_980
     assert sum(p.numel() for p in sizes[8].parameters()) == 50_332_176
+
+
+def test_a_kept_checkpoint_stays_as_it_was_when_a_later_one_replaces_the_file_and_takes_no_second_copys_room(tmp_path):
+    checkpoint, kept = tmp_path / "checkpoint.pt", tmp_path / "point" / "checkpoint.pt"
+    kept.parent.mkdir()
+    checkpoint.write_text("as measured")
+    keep(str(checkpoint), str(kept))
+    assert kept.stat().st_ino == checkpoint.stat().st_ino   # one file under two names
+    (tmp_path / "checkpoint.pt.part").write_text("later")   # as the run saves on: a new file takes the name
+    (tmp_path / "checkpoint.pt.part").replace(checkpoint)
+    assert kept.read_text() == "as measured" and checkpoint.read_text() == "later"
+    keep(str(checkpoint), str(kept))   # the point measured again
+    assert kept.read_text() == "later"
