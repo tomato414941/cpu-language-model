@@ -39,6 +39,9 @@ class StateTables(nn.Module):
 
     def __init__(self, width, heads, keys, dims, follow=0.01):
         super().__init__()
+        if 2 * heads * dims > width:
+            raise ValueError(f"{heads} state tables of two groups of {dims} directions need states of at least "
+                             f"{2 * heads * dims} dimensions, not {width}")
         self.heads, self.keys, self.dims, self.follow = heads, keys, dims, follow
         self.register_buffer("mean", torch.zeros(width))
         self.register_buffer("directions", torch.zeros(width, 2 * heads * dims))

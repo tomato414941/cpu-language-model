@@ -103,3 +103,9 @@ def test_a_point_with_state_tables_gives_back_the_rows_of_its_checkpoint_and_the
     again.eval()
     model.eval()
     assert again.state_tables.fitted and torch.equal(again(x), model(x))
+
+
+def test_state_tables_refuse_more_directions_than_the_states_have_dimensions():
+    import pytest
+    with pytest.raises(ValueError, match="at least 64 dimensions"):
+        StateTables(width=32, heads=2, keys=8, dims=16)
