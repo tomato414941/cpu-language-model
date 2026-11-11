@@ -346,9 +346,8 @@ class GPT(nn.Module):
             group["initial_lr"] = group["lr"]
         return optimizer
 
-    def forward(self, idx, targets=None, reduction="mean", hidden=False):
-        """Log-probabilities of every next token (no targets) or the loss of the targets; with hidden, also the final
-        normalized hidden states, which the gate of parts.py reads."""
+    def states(self, idx):
+        """The final normalized hidden states, (B, T, n_embd), from which the head predicts."""
         B, T = idx.size()
         cos_sin = self.cos[:, :T], self.sin[:, :T]
         x = norm(self.transformer.wte(idx))
@@ -363,7 +362,12 @@ class GPT(nn.Module):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
             ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
             x = block(x, ve, cos_sin, self.windows[i])
-        x = norm(x)
+        return norm(x)
+
+    def forward(self, idx, targets=None, reduction="mean", hidden=False):
+        """Log-probabilities of every next token (no targets) or the loss of the targets; with hidden, also the final
+        normalized hidden states, which the gate of parts.py reads."""
+        x = self.states(idx)
         out = self.lm_head(x, targets, reduction)
         return (out, x) if hidden else out
 
