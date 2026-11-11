@@ -4,6 +4,7 @@ and deletes the server.
     python jobs.py runs-remote/NAME -- --model hybrid --ngram-orders 2 3 --until 2 --cooldown 0.1
     python jobs.py runs-remote/NAME --corpus-indexes 200 400 800 --recording KEY SHA256 BYTES --server-type cx53
     python jobs.py runs-remote/NAME --start KEY SHA256 BYTES --variant base "--until 26 ..." --variant wide "..."
+    python jobs.py runs-remote/NAME --server-type cpx42 --at-once --compare --variant base "..." --variant wide "..."
 
 write spec.json and code.tar.gz in runs-remote/NAME. The code is the committed tree with what git does not keep:
 the native code, the tokenizer and the evaluation's selection. The server installs the locked environment with uv
@@ -15,7 +16,9 @@ many million tokens of each source, scored each alone and all side by side, and 
 each size. The third compares ways of learning on one machine: each variant learns with its own arguments of
 learn.py, from the checkpoint that the store holds under KEY if --start names one, and its last point is measured:
 its scores with its parts, with the model alone and with the mixing that goes on learning, and its recording
-(mixing.py record) come back with its log and settings.
+(mixing.py record) come back with its log and settings. With --at-once the variants run at the same time, each on two
+processors of its own, as on the line's machine, so the rented machine needs two for each; with --compare the
+variants' recordings are then scored side by side, the first against the others (mixing.py models).
 
 `job-runner run DIRECTORY` carries a run, given the store's key (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and
 AWS_ENDPOINT_URL), the Hetzner Cloud token (HCLOUD_TOKEN, which job-runner takes from its own .env, the one its
@@ -109,10 +112,19 @@ def corpus_index_steps(sizes):
     return steps
 
 
-def variant_steps(variants, started=False):
+PROCESSORS = 2  # those that a variant runs on when several run at once: as many as the line's machine has
+# Several variants at the same time, each kept to processors of its own, its output beside its results; the step
+# fails if one of them does.
+AT_ONCE = "taskset -c {processors} bash -c {command} > results/{name}/output.txt 2>&1 & pids=\"$pids $!\"; "
+# The variants' recordings side by side: each model alone, the others together, and all of them.
+COMPARE = ".venv/bin/python -u mixing.py models {recordings} > results/models.txt"
+
+
+def variant_steps(variants, started=False, at_once=False, compare=False):
     """One step for each variant, a (name, learn.py's arguments): learn, from the stored checkpoint if `started`,
     and measure the last point. The corpus indexes that a variant learns beside are its parts again when it is
-    measured."""
+    measured. With `at_once` the variants are one step that runs them at the same time, each on PROCESSORS
+    processors of its own; with `compare` a last step scores their recordings side by side."""
     steps = []
     for name, learn_args in variants:
         indexes = []
@@ -127,6 +139,21 @@ def variant_steps(variants, started=False):
                                                                          else [])))
         steps.append({"name": name, "inputs": [START] if started else [], "outputs": [f"results/{name}"],
                       "command": ["bash", "-c", command]})
+    if at_once:
+        outputs = [output for step in steps for output in step["outputs"]]
+        each = "".join(AT_ONCE.format(
+            name=step["name"], command=shlex.quote(step["command"][2]),
+            processors=",".join(str(index * PROCESSORS + own) for own in range(PROCESSORS)))
+            for index, step in enumerate(steps))
+        command = (f"mkdir -p {' '.join(outputs)}; pids=\"\"; {each}"
+                   "failed=0; for pid in $pids; do wait $pid || failed=1; done; exit $failed")
+        steps = [{"name": "variants", "inputs": [START] if started else [], "outputs": outputs,
+                  "command": ["bash", "-c", command]}]
+    if compare:
+        recordings = {name: f"results/{name}/mixing-{SELECTION}.pt" for name, _ in variants}
+        labelled = " ".join(f"{name}={path}" for name, path in recordings.items())
+        steps.append({"name": "compare", "inputs": list(recordings.values()), "outputs": ["results/models.txt"],
+                      "command": ["bash", "-c", COMPARE.format(recordings=labelled)]})
     return steps
 
 
@@ -167,6 +194,10 @@ def main():
                              "point; several variants run in turn on the one machine")
     parser.add_argument("--start", nargs=3, metavar=("KEY", "SHA256", "BYTES"),
                         help="the store's key of the checkpoint that the variants learn on from")
+    parser.add_argument("--at-once", action="store_true",
+                        help="run the variants at the same time, each on two processors of its own")
+    parser.add_argument("--compare", action="store_true",
+                        help="score the variants' recordings side by side, the first against the others")
     argv = sys.argv[1:]  # learn.py's arguments follow a --, the rest is this script's
     cut = argv.index("--") if "--" in argv else len(argv)
     args, learn_args = parser.parse_args(argv[:cut]), argv[cut + 1:]
@@ -182,7 +213,8 @@ def main():
     elif args.variant:
         if learn_args:
             parser.error("--variant takes learn.py's arguments itself")
-        steps = variant_steps([(variant, shlex.split(text)) for variant, text in args.variant], bool(args.start))
+        steps = variant_steps([(variant, shlex.split(text)) for variant, text in args.variant], bool(args.start),
+                              args.at_once, args.compare)
         files = [dict(path=START, key=args.start[0], sha256=args.start[1], bytes=int(args.start[2]))] \
             if args.start else []
     else:

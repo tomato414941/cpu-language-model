@@ -1,6 +1,10 @@
+import os
 import subprocess
 
+import pytest
+
 from jobs import RECORDING, START, corpus_index_steps, learn_steps, spec, variant_steps
+from olmes import SELECTION
 
 
 def test_a_run_rents_the_lines_machine_type_and_runs_learn_with_its_arguments_into_runs_of_its_name():
@@ -75,3 +79,57 @@ def test_a_variant_learns_on_from_the_stored_checkpoint_and_its_last_point_is_me
     assert not (tmp_path / "runs" / "wide").exists()
     fresh, = variant_steps([("small", ["--until", "2"])])
     assert fresh["inputs"] == [] and "checkpoint.pt" not in fresh["command"][2]
+
+
+@pytest.fixture
+def machine(tmp_path):
+    """A directory to run steps in, with a python that only records how it was called and leaves what the next call
+    looks for (learn.py fails when its arguments hold --fail), and a taskset that records the processors and runs the
+    command. Returns the directory and the environment to run a step with."""
+    (tmp_path / ".venv" / "bin").mkdir(parents=True)
+    (tmp_path / "start").mkdir()
+    (tmp_path / START).write_text("checkpoint")
+    python = tmp_path / ".venv" / "bin" / "python"
+    python.write_text('#!/bin/sh\necho "$@" >> calls.txt\n'
+                      'case "$2" in learn.py) case "$*" in *--fail*) exit 1;; esac; '
+                      'test -f "$4/checkpoint.pt" && mkdir -p "$4/points/00026.000h" '
+                      '&& : > "$4/log.jsonl" && : > "$4/run.json";; '
+                      f'mixing.py) case "$3" in record) : > "$4/mixing-{SELECTION}.pt";; *) echo compared;; esac;; '
+                      'score.py) echo "{}";; esac\n')
+    taskset = tmp_path / "bin" / "taskset"
+    taskset.parent.mkdir()
+    taskset.write_text('#!/bin/sh\necho "$2" >> processors.txt\nshift 2\nexec "$@"\n')
+    for file in (python, taskset):
+        file.chmod(0o755)
+    return tmp_path, dict(os.environ, PATH=f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+
+
+def test_variants_at_once_run_as_one_step_each_on_two_processors_of_its_own_and_their_recordings_are_compared(
+        machine):
+    directory, environment = machine
+    variants = [("base", ["--until", "26"]), ("wide", ["--until", "26", "--mix", "fineweb-edu:1"])]
+    together, compare = variant_steps(variants, started=True, at_once=True, compare=True)
+    assert (together["name"], together["inputs"], together["outputs"]) == \
+        ("variants", [START], ["results/base", "results/wide"])
+    recordings = [f"results/base/mixing-{SELECTION}.pt", f"results/wide/mixing-{SELECTION}.pt"]
+    assert (compare["name"], compare["inputs"], compare["outputs"]) == ("compare", recordings, ["results/models.txt"])
+    spec("pair", [together, compare], files=[dict(path=START, key="inputs/checkpoint.pt", sha256="0" * 64, bytes=1)])
+    subprocess.run(together["command"], cwd=directory, env=environment, check=True)
+    assert sorted((directory / "processors.txt").read_text().split()) == ["0,1", "2,3"]
+    calls = (directory / "calls.txt").read_text().splitlines()
+    assert "-u learn.py --out runs/base --until 26" in calls
+    assert "-u learn.py --out runs/wide --until 26 --mix fineweb-edu:1" in calls
+    for name in ("base", "wide"):
+        kept = sorted(file.name for file in (directory / "results" / name).iterdir())
+        assert kept == ["log.jsonl", f"mixing-{SELECTION}.pt", "output.txt", "run.json", "scores.jsonl"]
+    subprocess.run(compare["command"], cwd=directory, env=environment, check=True)
+    assert (directory / "calls.txt").read_text().splitlines()[-1] == \
+        f"-u mixing.py models base={recordings[0]} wide={recordings[1]}"
+    assert (directory / "results" / "models.txt").read_text() == "compared\n"
+
+
+def test_a_step_of_variants_at_once_fails_when_one_of_them_fails(machine):
+    directory, environment = machine
+    together, = variant_steps([("base", ["--until", "26"]), ("broken", ["--fail"])], started=True, at_once=True)
+    assert subprocess.run(together["command"], cwd=directory, env=environment).returncode != 0
+    assert (directory / "results" / "base" / "scores.jsonl").exists()
