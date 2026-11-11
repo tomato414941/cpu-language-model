@@ -295,6 +295,9 @@ def main():
                         help="the keys of each of a state table's two groups; it has their square in rows")
     parser.add_argument("--state-dims", type=int, default=16, help="the directions of a state table's group")
     parser.add_argument("--state-lr", type=float, default=0.01)
+    parser.add_argument("--learn", choices=["all", "tables", "layers"], default="all",
+                        help="which of the model's weights learn: all of them, the tables alone (the n-gram, match "
+                             "and state tables), or all but the tables; the gate learns in every case")
     parser.add_argument("--parts", nargs="*", default=[], choices=sorted(PARTS))
     parser.add_argument("--corpus-indexes", nargs="*", default=[], metavar="DIRECTORY",
                         help="corpus indexes that predict beside the model as parts, each named after its directory "
@@ -439,9 +442,11 @@ def main():
             total += (own / accumulation).item()
             mixed_total += (mixed / accumulation).item()
             weights += log_weights.detach().exp().mean((0, 1)) / accumulation
-        optimizer.step()
-        for table in tables.values():
-            table.step()
+        if args.learn != "tables":
+            optimizer.step()
+        if args.learn != "layers":
+            for table in tables.values():
+                table.step()
         if gate_optimizer:
             gate_optimizer.step()
             gate.zero_grad(set_to_none=True)
