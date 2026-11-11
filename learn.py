@@ -41,7 +41,7 @@ import olmes_measure
 import torch
 
 from corpus_index_server import open_corpus_index
-from gpt import GPT, GPTConfig, current_names
+from gpt import GPT, GPTConfig, TABLES, current_names
 from olmes import RC_SUITES, SELECTION, SUITES
 from olmes import evaluate as evaluate_olmes
 from original import OriginalConfig, OriginalGPT
@@ -75,7 +75,7 @@ class RowAdagrad:
     that the batch used, so it costs the same whatever the table's size, and the state is one number per row."""
 
     def __init__(self, weight, lr, eps=1e-8):
-        self.weight, self.lr, self.eps = weight, lr, eps
+        self.weight, self.lr, self.peak, self.eps = weight, lr, lr, eps   # peak: the rate that a schedule scales
         self.sums = torch.zeros(weight.shape[0])
 
     @torch.no_grad()
@@ -156,11 +156,11 @@ def score_rc(predictor, tokenizer, selection, scores, context=EVAL_LENGTH):
 
 def save_scored(point, model, parts, gate, shared, **settings):
     """Keep the weights that a point scores in its scored.pt. With `shared` (averaged weights), only the dense weights
-    differ from the point's checkpoint, so the n-gram tables and the parts' states are left to the checkpoint."""
+    differ from the point's checkpoint, so the tables and the parts' states are left to the checkpoint."""
     weights = model.state_dict()
     states = {part.name: part.state_dict() for part in parts if hasattr(part, "state_dict")}
     if shared:
-        weights = {name: value for name, value in weights.items() if not name.startswith("ngrams.")}
+        weights = {name: value for name, value in weights.items() if not name.startswith(TABLES)}
         states = {}
     torch.save(dict(settings, config=dataclasses.asdict(model.config), model=weights, parts=[p.name for p in parts],
                     gate=gate.state_dict(), part_states=states, shared=shared), os.path.join(point, "scored.pt"))
@@ -171,7 +171,7 @@ def load_scored(point):
     saved = torch.load(os.path.join(point, "scored.pt"), weights_only=False, mmap=True)
     if saved.get("shared"):
         checkpoint = torch.load(os.path.join(point, "checkpoint.pt"), weights_only=False, mmap=True)
-        tables = {name: value for name, value in checkpoint["model"].items() if name.startswith("ngrams.")}
+        tables = {name: value for name, value in checkpoint["model"].items() if name.startswith(TABLES)}
         saved["model"] = {**tables, **saved["model"]}
         saved["part_states"] = checkpoint.get("part_states", {})
     saved["model"] = current_names(saved["model"])
@@ -207,7 +207,9 @@ def build(name, vocab, args):
                              n_layer=args.layers, n_embd=args.width, n_head=heads, n_kv_head=heads,
                              ngram_orders=tuple(args.ngram_orders),
                              ngram_rows=args.ngram_rows if args.ngram_orders else 0,
-                             ngram_width=args.ngram_width if args.ngram_orders else 0, **architecture))
+                             ngram_width=args.ngram_width if args.ngram_orders else 0,
+                             state_heads=args.state_heads, state_keys=args.state_keys, state_dims=args.state_dims,
+                             **architecture))
     # the original's own size knob: width = 64 * depth rounded up to heads of 128 (depth 8: width 512, 4 heads)
     width = -(-64 * args.depth // 128) * 128
     return OriginalGPT(OriginalConfig(sequence_len=EVAL_LENGTH, vocab_size=vocab, n_layer=args.depth,
@@ -254,6 +256,12 @@ def main():
     parser.add_argument("--ngram-width", type=int, default=0,
                         help="width of the n-gram tables (0: the model's width); narrower ones are projected up")
     parser.add_argument("--ngram-lr", type=float, default=0.01)
+    parser.add_argument("--state-heads", type=int, default=0,
+                        help="tables read by the final hidden state (state_tables.py): how many")
+    parser.add_argument("--state-keys", type=int, default=256,
+                        help="the keys of each of a state table's two groups; it has their square in rows")
+    parser.add_argument("--state-dims", type=int, default=16, help="the directions of a state table's group")
+    parser.add_argument("--state-lr", type=float, default=0.01)
     parser.add_argument("--parts", nargs="*", default=[], choices=sorted(PARTS))
     parser.add_argument("--corpus-indexes", nargs="*", default=[], metavar="DIRECTORY",
                         help="corpus indexes that predict beside the model as parts, each named after its directory "
@@ -282,6 +290,8 @@ def main():
     model.init_weights()
     optimizer = model.setup_optimizer(**recipe["learning"])
     tables = [RowAdagrad(table.weight, args.ngram_lr) for table in model.ngrams]
+    if getattr(model, "state_tables", None) is not None:
+        tables.append(RowAdagrad(model.state_tables.rows.weight, args.state_lr))
     parts = [PARTS[name](tokenizer.vocab, tokenizer.bos) for name in args.parts]
     parts += [open_corpus_index(entry, tokenizer.vocab, tokenizer.bos) for entry in args.corpus_indexes]
     gate = Gate(model.config.n_embd, parts)
@@ -306,7 +316,8 @@ def main():
     def load(path):
         saved = torch.load(path, weights_only=False, mmap=True)  # mapped, so a large table is not held twice
         missing, unexpected = model.load_state_dict(current_names(saved["model"]), strict=False)
-        if unexpected or any(not name.startswith("ngrams.") for name in missing):
+        # tables new to the checkpoint start at zero; state tables bring their directions and keys with them
+        if unexpected or any(not name.startswith((*TABLES, "state_tables.")) for name in missing):
             raise RuntimeError(f"the checkpoint does not fit the model: {missing} {unexpected}")
         # copied: the optimizer would keep the mapped tensors, and with them the file, whose room on the disk a
         # later checkpoint that replaces it could then not have
@@ -336,7 +347,7 @@ def main():
                                    commit=commit, host=platform.node(), cpu=cpu, torch=torch.__version__,
                                    step=state["step"], hours=state["seconds"] / 3600)) + "\n")
     print(f"{args.model}: {sum(p.numel() for p in dense):,} dense parameters, "
-          f"{sum(table.weight.numel() for table in model.ngrams):,} in n-gram tables; "
+          f"{sum(table.weight.numel() for table in tables):,} in tables; "
           f"{model.estimate_flops(args.length or recipe['length']):.3e} FLOPs per token", flush=True)
 
     sources = parse_mix(args.mix)
@@ -370,7 +381,7 @@ def main():
                 group["momentum"] = recipe["momentum"](state["step"])
                 group["weight_decay"] = recipe["learning"]["weight_decay"] * scale
         for table in tables:
-            table.lr = args.ngram_lr * scale
+            table.lr = table.peak * scale
         if gate_optimizer:
             for group in gate_optimizer.param_groups:
                 group["lr"] = args.gate_lr * scale
@@ -421,6 +432,7 @@ def main():
                 for parameter, value in zip(dense, average):
                     parameter.copy_(value)
         cooled = time.time() - start
+        model.eval()  # scoring teaches the model nothing: its state tables' keys stay where they are
         predictor = Mixture(model, parts, gate) if parts else model
         save_scored(point, model, parts, gate, shared=live is not None, kind=args.model, hours=hours,
                     cooldown=args.cooldown)
@@ -455,6 +467,7 @@ def main():
             with torch.no_grad():
                 for parameter, value in zip(dense, live):
                     parameter.copy_(value)
+        model.train()
         state["last_eval"] = state["seconds"]
         with open(os.path.join(point, "scores.jsonl"), "a") as file:
             file.write(json.dumps(record) + "\n")

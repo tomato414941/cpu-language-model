@@ -14,6 +14,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.optim.adamw import adamw
 
+from state_tables import StateTables
+
 
 @dataclass
 class GPTConfig:
@@ -35,6 +37,9 @@ class GPTConfig:
     ngram_orders: tuple = ()   # orders of the hashed n-gram tables added to the input (2: the token before and the token)
     ngram_rows: int = 0        # rows of each n-gram table
     ngram_width: int = 0       # width of each n-gram table (0: n_embd); narrower tables are projected up to n_embd
+    state_heads: int = 0       # tables read by the final hidden state (state_tables.py): how many (0: none)
+    state_keys: int = 256      # the keys of each of a state table's two groups: its rows are their pairs
+    state_dims: int = 16       # the directions of a group
 
 
 def norm(x):
@@ -136,6 +141,9 @@ class MLP(nn.Module):
             gate, value = self.c_fc(x).chunk(2, dim=-1)
             return self.c_proj(F.silu(gate) * value)
         return self.c_proj(F.relu(self.c_fc(x), inplace=True).square())
+
+
+TABLES = ("ngrams.", "state_tables.rows.")  # the weights with sparse gradients, which learn by RowAdagrad
 
 
 def current_names(weights):
@@ -255,6 +263,8 @@ class GPT(nn.Module):
                                      for _ in config.ngram_orders] if config.ngram_rows else [])
         self.ngram_proj = (nn.Linear(table_width, config.n_embd, bias=False)
                            if len(self.ngrams) and table_width != config.n_embd else None)
+        self.state_tables = (StateTables(config.n_embd, config.state_heads, config.state_keys, config.state_dims)
+                             if config.state_heads else None)
         self.resid_lambdas = nn.Parameter(torch.ones(config.n_layer))
         self.x0_lambdas = nn.Parameter(torch.zeros(config.n_layer))
         self.head_dim = (config.attention_dim or config.n_embd) // config.n_head
@@ -288,6 +298,8 @@ class GPT(nn.Module):
             torch.nn.init.zeros_(block.mlp.c_proj.weight)
         for table in self.ngrams:
             torch.nn.init.zeros_(table.weight)
+        if self.state_tables is not None:
+            torch.nn.init.zeros_(self.state_tables.rows.weight)
         if self.ngram_proj is not None:  # not zero, so that the tables, starting at zero, get gradients through it
             bound = 3 ** 0.5 * self.ngram_proj.in_features ** -0.5
             torch.nn.init.uniform_(self.ngram_proj.weight, -bound, bound)
@@ -306,6 +318,7 @@ class GPT(nn.Module):
         """Estimated FLOPs per token (forward and backward), counting the head's two active parts."""
         excluded = (self.transformer.wte.weight.numel() + sum(ve.weight.numel() for ve in self.value_embeds.values())
                     + sum(table.weight.numel() for table in self.ngrams)
+                    + (self.state_tables.rows.weight.numel() if self.state_tables is not None else 0)
                     + self.resid_lambdas.numel() + self.x0_lambdas.numel()
                     + sum(p.numel() for p in self.lm_head.parameters()) - self.lm_head.active_weight_count())
         attn = sum(12 * self.config.n_head * self.head_dim * min(window, sequence_len)
@@ -314,8 +327,8 @@ class GPT(nn.Module):
         return 6 * (sum(p.numel() for p in self.parameters()) - excluded) + attn
 
     def dense_parameters(self):
-        """Every parameter but the n-gram tables, which have their own sparse optimizer."""
-        return [p for name, p in self.named_parameters() if not name.startswith("ngrams.")]
+        """Every parameter but the tables, which have their own sparse optimizer."""
+        return [p for name, p in self.named_parameters() if not name.startswith(TABLES)]
 
     def setup_optimizer(self, unembedding_lr, embedding_lr, matrix_lr, weight_decay, adam_betas, scalar_lr,
                         router_lr_scale=1.0):
@@ -347,7 +360,8 @@ class GPT(nn.Module):
         return optimizer
 
     def states(self, idx):
-        """The final normalized hidden states, (B, T, n_embd), from which the head predicts."""
+        """The final normalized hidden states, (B, T, n_embd), from which the head predicts: with state tables, what
+        they add is in them."""
         B, T = idx.size()
         cos_sin = self.cos[:, :T], self.sin[:, :T]
         x = norm(self.transformer.wte(idx))
@@ -362,7 +376,8 @@ class GPT(nn.Module):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
             ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
             x = block(x, ve, cos_sin, self.windows[i])
-        return norm(x)
+        x = norm(x)
+        return x if self.state_tables is None else x + self.state_tables(x)
 
     def forward(self, idx, targets=None, reduction="mean", hidden=False):
         """Log-probabilities of every next token (no targets) or the loss of the targets; with hidden, also the final
