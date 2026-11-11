@@ -115,9 +115,10 @@ def corpus_index_steps(sizes):
 
 
 PROCESSORS = 2  # those that a variant runs on when several run at once: as many as the line's machine has
-# Several variants at the same time, each kept to processors of its own, its output beside its results; the step
-# fails if one of them does.
-AT_ONCE = "taskset -c {processors} bash -c {command} > results/{name}/output.txt 2>&1 & pids=\"$pids $!\"; "
+# Several variants at the same time, each kept to processors of its own, its output beside its results. A variant
+# that fails leaves the file `failed` in its results, and the others' results come back all the same.
+AT_ONCE = ("(taskset -c {processors} bash -c {command} > results/{name}/output.txt 2>&1 "
+           "|| echo $? > results/{name}/failed) & ")
 # Some variants' recordings side by side: each model alone, the others together, and all of them, the sets of
 # several models under several mixers.
 COMPARE = (".venv/bin/python -u mixing.py models {recordings} --mixers >> results/models.txt "
@@ -128,8 +129,9 @@ def variant_steps(variants, started=False, at_once=False, compare=()):
     """One step for each variant, a (name, learn.py's arguments): learn, from the stored checkpoint if `started`,
     and measure the last point. The corpus indexes that a variant learns beside are its parts again when it is
     measured. With `at_once` the variants are one step that runs them at the same time, each on PROCESSORS
-    processors of its own. `compare` lists comparisons, each the names of the variants whose recordings a last step
-    scores side by side (none: all the variants)."""
+    processors of its own; one that fails does not stop the others, and is marked in its results. `compare` lists
+    comparisons, each the names of the variants whose recordings a last step scores side by side (none: all the
+    variants)."""
     steps = []
     for name, learn_args in variants:
         indexes = []
@@ -150,8 +152,7 @@ def variant_steps(variants, started=False, at_once=False, compare=()):
             name=step["name"], command=shlex.quote(step["command"][2]),
             processors=",".join(str(index * PROCESSORS + own) for own in range(PROCESSORS)))
             for index, step in enumerate(steps))
-        command = (f"mkdir -p {' '.join(outputs)}; pids=\"\"; {each}"
-                   "failed=0; for pid in $pids; do wait $pid || failed=1; done; exit $failed")
+        command = f"mkdir -p {' '.join(outputs)}; {each}wait"
         steps = [{"name": "variants", "inputs": [START] if started else [], "outputs": outputs,
                   "command": ["bash", "-c", command]}]
     if compare:

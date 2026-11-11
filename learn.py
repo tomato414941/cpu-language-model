@@ -80,6 +80,8 @@ class RowAdagrad:
 
     @torch.no_grad()
     def step(self):
+        if self.weight.grad is None:  # the batch read none of the table's rows
+            return
         grad = self.weight.grad.coalesce()
         rows, values = grad.indices()[0], grad.values()
         self.sums.index_add_(0, rows, values.square().mean(1))

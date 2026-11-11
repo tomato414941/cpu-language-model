@@ -144,8 +144,11 @@ def test_several_comparisons_each_score_the_variants_that_they_name(machine):
         variant_steps(variants, compare=[["base", "wide"]])
 
 
-def test_a_step_of_variants_at_once_fails_when_one_of_them_fails(machine):
+def test_a_variant_that_fails_among_those_at_once_is_marked_and_the_others_results_come_back(machine):
     directory, environment = machine
     together, = variant_steps([("base", ["--until", "26"]), ("broken", ["--fail"])], started=True, at_once=True)
-    assert subprocess.run(together["command"], cwd=directory, env=environment).returncode != 0
+    subprocess.run(together["command"], cwd=directory, env=environment, check=True)
     assert (directory / "results" / "base" / "scores.jsonl").exists()
+    assert not (directory / "results" / "base" / "failed").exists()
+    assert (directory / "results" / "broken" / "failed").read_text() == "1\n"
+    assert (directory / "results" / "broken" / "output.txt").exists()

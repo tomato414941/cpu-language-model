@@ -112,3 +112,15 @@ def test_state_tables_refuse_more_directions_than_the_states_have_dimensions():
     import pytest
     with pytest.raises(ValueError, match="at least 64 dimensions"):
         StateTables(width=32, heads=2, keys=8, dims=16)
+
+
+def test_a_run_goes_on_while_its_state_tables_still_gather_states_and_teaches_them_once_they_are_fitted():
+    model = trained(state_heads=2, state_keys=8, state_dims=4, state_gather=300)
+    optimizer = RowAdagrad(model.state_tables.rows.weight, 0.1)
+    x, y = torch.randint(0, 64, (4, 32)), torch.randint(0, 64, (4, 32))
+    for batch in range(4):   # 128 states a batch: fitted at the third
+        model(x, y).backward()
+        optimizer.step()   # nothing to do while the tables add nothing
+        model.zero_grad(set_to_none=True)
+        assert bool(model.state_tables.fitted) == (batch >= 2)
+    assert (model.state_tables.rows.weight != 0).any()
