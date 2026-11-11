@@ -41,7 +41,8 @@ def point_parts(names, vocab, bos, corpus_indexes=()):
 def load_point(point, data="data", names=None, corpus_indexes=()):
     """A measured point's scored weights as (saved, model, parts, gate, tokenizer), with the parts `names` (all of the
     point's by default; [] for the model alone), their states and the gate's weights. The point's parts that are
-    corpus indexes are taken from `corpus_indexes` (point_parts)."""
+    corpus indexes are taken from `corpus_indexes` (point_parts). The model is set to predict, not to learn: what it
+    reads moves nothing in it."""
     saved = load_scored(point)
     config = dict(saved["config"])
     if saved["kind"] != "original":
@@ -50,6 +51,7 @@ def load_point(point, data="data", names=None, corpus_indexes=()):
     else:
         model = OriginalGPT(OriginalConfig(**config))
     model.load_state_dict(saved["model"])
+    model.eval()
     tokenizer = Tokenizer.load(os.path.join(data, "tokenizer"))
     names = saved["parts"] if names is None else [name for name in saved["parts"] if name in names]
     parts = point_parts(names, tokenizer.vocab, tokenizer.bos, corpus_indexes)

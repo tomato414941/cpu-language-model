@@ -1,7 +1,8 @@
 import torch
 
 from gpt import GPT, GPTConfig
-from learn import RowAdagrad
+from learn import RowAdagrad, load_scored, save_scored
+from parts import Gate
 from state_tables import StateTables, fit
 
 CONFIG = dict(sequence_len=64, vocab_size=64, n_layer=2, n_embd=32, short_window=8, train_length=16, head_group=16)
@@ -83,3 +84,22 @@ def test_tables_not_yet_fitted_add_nothing_and_a_batch_too_small_to_fit_them_lea
     assert torch.equal(tables(few), torch.zeros(1, 5, 16)) and not tables.fitted
     tables.eval()
     assert torch.equal(tables(torch.randn(1, 400, 16)), torch.zeros(1, 400, 16)) and not tables.fitted
+
+
+def test_a_point_with_state_tables_gives_back_the_rows_of_its_checkpoint_and_the_keys_that_it_scored_with(tmp_path):
+    model = trained(**TABLES)
+    x, y = torch.randint(0, 64, (4, 32)), torch.randint(0, 64, (4, 32))
+    optimizer = RowAdagrad(model.state_tables.rows.weight, 0.1)
+    model(x, y).backward()   # fits the tables and teaches some rows
+    optimizer.step()
+    model.zero_grad(set_to_none=True)
+    torch.save(dict(model=model.state_dict(), part_states={}), tmp_path / "checkpoint.pt")
+    save_scored(tmp_path, model, [], Gate(32, []), shared=True, kind="hybrid", hours=1.0, cooldown=0.0)
+    kept = torch.load(tmp_path / "scored.pt", weights_only=False)
+    assert "state_tables.rows.weight" not in kept["model"] and "state_tables.centres" in kept["model"]
+    saved = load_scored(tmp_path)
+    again = GPT(GPTConfig(**saved["config"]))
+    again.load_state_dict(saved["model"])
+    again.eval()
+    model.eval()
+    assert again.state_tables.fitted and torch.equal(again(x), model(x))
