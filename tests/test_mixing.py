@@ -6,8 +6,8 @@ import torch
 
 from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
-from mixing import (components, corpus_index_predictions, evidence_mixer, gate_mixer, online_mixer, predict_again,
-                    record, score_recording, side_by_side, ungated, ways)
+from mixing import (components, corpus_index_predictions, evidence_mixer, gate_mixer, model_sets, online_mixer,
+                    predict_again, record, score_recording, side_by_side, ungated, ways)
 from olmes import evaluate
 from parts import PARTS, Gate, Mixture, OnlineMixture, continuous_cache
 from test_olmes import make_selection
@@ -256,3 +256,21 @@ def test_a_recording_alone_is_scored_with_the_model_alone_the_gate_and_mixers_th
     assert names[:3] == ["model alone", "gate", "online 0.01"] and "online 0.3, continuous caches 0.1" in names
     plain = record(small_mixture(), encode, 0, selection, context=16, batch_tokens=40, suites=SUITES)
     assert not any("continuous caches" in name for name, *_ in ways(plain))
+
+
+def test_models_are_scored_each_alone_the_later_ones_together_and_all_and_under_other_mixers_if_asked(tmp_path):
+    selection = make_selection(tmp_path)
+    recording = record(small_mixture(), encode, 0, selection, context=16, batch_tokens=40, suites=SUITES)
+    worse = dict(recording, log_probs=recording["log_probs"] - 1.0)
+    recordings = {"base": recording, "prose": worse, "code": worse}
+    listed = {name: (beside, mixer, priors) for name, beside, mixer, priors in model_sets(recordings)}
+    assert list(listed) == ["base", "prose", "code", "prose + code", "base + prose + code"]
+    beside, mixer, priors = listed["base + prose + code"]
+    assert beside["names"] == ["base model", "prose model", "code model", "cache", "match"]
+    assert priors == pytest.approx([0.7 / 3] * 3 + [0.15] * 2)
+    more = [name for name, *_ in model_sets(recordings, mixers=True)]
+    assert "base" in more and "base, online 1" not in more   # a model alone has nothing to mix among models
+    assert "prose + code, evidence 1 keep 1" in more and "base + prose + code, online 0.1" in more
+    for name, beside, mixer, priors in model_sets({"base": recording, "prose": worse}, mixers=True):
+        got, = score_recording(beside, selection, mixer, suites=SUITES, prior=priors)
+        assert math.isfinite(got["bpb"])

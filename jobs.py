@@ -118,8 +118,10 @@ PROCESSORS = 2  # those that a variant runs on when several run at once: as many
 # Several variants at the same time, each kept to processors of its own, its output beside its results; the step
 # fails if one of them does.
 AT_ONCE = "taskset -c {processors} bash -c {command} > results/{name}/output.txt 2>&1 & pids=\"$pids $!\"; "
-# Some variants' recordings side by side: each model alone, the others together, and all of them.
-COMPARE = ".venv/bin/python -u mixing.py models {recordings} >> results/models.txt && echo --- >> results/models.txt"
+# Some variants' recordings side by side: each model alone, the others together, and all of them, the sets of
+# several models under several mixers.
+COMPARE = (".venv/bin/python -u mixing.py models {recordings} --mixers >> results/models.txt "
+           "&& echo --- >> results/models.txt")
 
 
 def variant_steps(variants, started=False, at_once=False, compare=()):

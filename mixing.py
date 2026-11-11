@@ -351,6 +351,27 @@ def ways(recording, priors=(0.1,), saved=(), indexed=(), together=False, predict
                    [1 / len(only)] * len(only))
 
 
+def model_sets(recordings, prior=0.7, mixers=False):
+    """The sets of models that `models` scores, each as (its name, the models' recordings side by side, the mixer, the
+    prior weights): each model alone, the models after the first together, and all of them. The models share
+    `prior` at a row's start and the first one's other predictors share the rest; the mixer goes on learning at
+    rate 0.3. With `mixers`, each set of several models is also scored under other mixers: ones that learn slower
+    and faster, and ones that weigh each predictor by how well it has predicted the row so far."""
+    labels = list(recordings)
+    sets = [[label] for label in labels] + ([labels[1:], labels] if len(labels) > 2 else [labels])
+    others = {"online 0.1": online_mixer(0.1), "online 1": online_mixer(1.0),
+              "evidence 0.3 keep 0.99": evidence_mixer(0.3, 0.99), "evidence 1 keep 0.99": evidence_mixer(1.0, 0.99),
+              "evidence 1 keep 1": evidence_mixer(1.0, 1.0)}
+    for chosen in dict.fromkeys(map(tuple, sets)):
+        beside = side_by_side({label: recordings[label] for label in chosen})
+        rest = len(beside["names"]) - len(chosen)
+        priors = [prior / len(chosen)] * len(chosen) + [(1 - prior) / rest] * rest
+        yield " + ".join(chosen), beside, online_mixer(0.3), priors
+        if mixers and len(chosen) > 1:
+            for name, mixer in others.items():
+                yield f"{' + '.join(chosen)}, {name}", beside, mixer, priors
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("action", choices=["record", "corpus-index", "score", "models"])
@@ -375,6 +396,8 @@ def main():
     parser.add_argument("--models-prior", type=float, default=0.7,
                         help="for models: the weight that the models share at a row's start, the rest being the "
                              "other predictors'")
+    parser.add_argument("--mixers", action="store_true",
+                        help="for models: score each set of several models under other mixers as well")
     parser.add_argument("--together", action="store_true",
                         help="score the corpus indexes' predictions side by side, each corpus index a predictor of "
                              "its own")
@@ -394,13 +417,8 @@ def main():
     if args.action == "models":  # each set of models with the same other predictors, mixed from the same weights
         recordings = {label: torch.load(file, weights_only=False)
                       for label, file in (entry.split("=", 1) for entry in args.point)}
-        labels = list(recordings)
-        sets = [[label] for label in labels] + ([labels[1:], labels] if len(labels) > 2 else [labels])
-        for chosen in dict.fromkeys(map(tuple, sets)):
-            beside = side_by_side({label: recordings[label] for label in chosen})
-            others = len(beside["names"]) - len(chosen)
-            priors = [args.models_prior / len(chosen)] * len(chosen) + [(1 - args.models_prior) / others] * others
-            show(" + ".join(chosen), beside, online_mixer(0.3), priors)
+        for name, beside, mixer, priors in model_sets(recordings, args.models_prior, args.mixers):
+            show(name, beside, mixer, priors)
         return
     args.point, = args.point
     path = os.path.join(args.point, f"mixing-{named}.pt")
