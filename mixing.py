@@ -17,10 +17,12 @@ parts and the corpus indexes) without the model.
     python mixing.py score runs/main/points/00004.000h --corpus-indexes runs/web
     python mixing.py score runs/main/points/00004.000h --corpus-indexes runs/web runs/code --together   # side by side
     python mixing.py score runs/main/points/00004.000h --beside FILE ...   # other saved predictions, mixed in
+    python mixing.py score POINT --corpus-indexes runs/web runs/code --together --beside FILE   # and beside those
     python mixing.py models base=FILE prose=FILE code=FILE   # several models' recordings: one model against many
 
 Other predictors keep their predictions of a recording's positions in the same form (part_predictions), and
-`score --beside` mixes those files' predictions in, each at a prior weight.
+`score --beside` mixes those files' predictions in, each at a prior weight: beside the recording's predictors, or with
+--corpus-indexes and --together, beside the corpus indexes as well.
 """
 import argparse
 import os
@@ -267,6 +269,88 @@ def score_recording(recording, selection, mixer, suites=SUITES, keeps=(None,), p
             for kept in scores]
 
 
+def ways(recording, priors=(0.1,), saved=(), indexed=(), together=False, predictors=None):
+    """The ways of mixing that `score` scores, each as (its name, the recording with its predictors, the mixer, the
+    prior weights of the predictors that the gate does not weigh).
+
+    Of a recording alone: the model alone, the gate, and mixers that go on learning, with the continuous caches at a
+    few prior weights. With `saved` predictions of the recording's positions (each a dict of names and log_probs) or
+    `indexed` ones (each a corpus index's (label, predictions)): beside the mixing that score.py does (online 0.3, the
+    continuous caches at 0.1), at each of `priors`: each saved prediction and all of them; each corpus index's
+    predictions alone and beside; or with `together`, the corpus indexes side by side, each a predictor of its own,
+    then each saved prediction beside them and all of those, and the predictors that only count or look up (the parts
+    and the corpus indexes) without the model. `predictors` names the predictions to keep; of a kind (the corpus
+    indexes', the saved ones) of which it names none, all are kept."""
+    gated = recording["log_weights"].shape[1]
+    caches = len(recording["names"]) - gated
+    last = lambda log_probs, log_weights, valid: log_probs[..., -1]
+    named = lambda names: [name for name in names if name in (predictors or ())] or list(names)
+
+    def beside(recording, names, columns):
+        return dict(recording, names=recording["names"] + list(names),
+                    log_probs=torch.cat([recording["log_probs"], *columns], 1))
+
+    if not saved and not indexed:
+        yield "model alone", recording, lambda log_probs, log_weights, valid: log_probs[..., 0], 0.0
+        yield "gate", recording, gate_mixer, 0.0
+        for rate in (0.01, 0.03, 0.1, 0.3, 1.0):
+            yield f"online {rate}", recording, online_mixer(rate), 0.0
+        for rate in (0.1, 0.3, 1.0):
+            for keep in (0.9, 0.99, 1.0):
+                yield f"evidence {rate} keep {keep}", recording, evidence_mixer(rate, keep), 0.0
+        if caches:  # continuous caches, at a few prior weights
+            for prior in (0.01, 0.03, 0.1):
+                yield f"gate, continuous caches {prior}", recording, gate_mixer, prior
+                for rate in (0.1, 0.3):
+                    yield f"online {rate}, continuous caches {prior}", recording, online_mixer(rate), prior
+        return
+    yield "gate", recording, gate_mixer, 0.0
+    yield "online 0.3, continuous caches 0.1", recording, online_mixer(0.3), 0.1
+    every = [(name, predictions["log_probs"][:, column:column + 1])
+             for predictions in saved for column, name in enumerate(predictions["names"])]
+    chosen = [(name, column) for name, column in every if name in named([name for name, _ in every])]
+    if not indexed:
+        for prior in priors:
+            for name, column in chosen:
+                yield f"{name} at {prior:g}", beside(recording, [name], [column]), online_mixer(0.3), \
+                    [0.1] * caches + [prior]
+            if len(chosen) > 1:
+                yield (f"all {len(chosen)} at {prior:g} each", beside(recording, *zip(*chosen)), online_mixer(0.3),
+                       [0.1] * caches + [prior] * len(chosen))
+        return
+    if not together:
+        for label, predictions in indexed:
+            for column, predictor in enumerate(predictions["names"]):
+                if predictor not in named(predictions["names"]):
+                    continue
+                one = beside(recording, [predictor], [predictions["log_probs"][:, column:column + 1]])
+                yield f"{label}: {predictor} alone", one, last, 0.0
+                for prior in priors:
+                    yield f"{label}: {predictor} at {prior:g}", one, online_mixer(0.3), [0.1] * caches + [prior]
+        return
+    for predictor in named(indexed[0][1]["names"]):
+        columns = [predictions["log_probs"][:, predictions["names"].index(predictor)][:, None]
+                   for _, predictions in indexed]
+        side = beside(recording, [f"{label} {predictor}" for label, _ in indexed], columns)
+        for prior in priors:
+            weights = [0.1] * caches + [prior] * len(columns)
+            yield f"together: {predictor} at {prior:g} each", side, online_mixer(0.3), weights
+            for name, column in chosen:
+                yield (f"together and {name} at {prior:g}", beside(side, [name], [column]), online_mixer(0.3),
+                       weights + [prior])
+            if len(chosen) > 1 and sum(weights) + prior * len(chosen) < 1:
+                yield (f"together and all {len(chosen)} at {prior:g} each", beside(side, *zip(*chosen)),
+                       online_mixer(0.3), weights + [prior] * len(chosen))
+        if predictor.startswith("model+"):
+            continue
+        # without the model: the predictors that only count or look up, starting at equal weights
+        parts, corpus_indexes = recording["names"][1:gated], side["names"][len(recording["names"]):]
+        for name, only in (("the parts and the corpus indexes", parts + corpus_indexes),
+                           ("the corpus indexes", corpus_indexes)):
+            yield (f"without the model, {name}: {predictor}", ungated(side, only), online_mixer(0.3),
+                   [1 / len(only)] * len(only))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("action", choices=["record", "corpus-index", "score", "models"])
@@ -282,10 +366,12 @@ def main():
                         help="score a corpus index's predictions beside the other predictors at each of these prior "
                              "weights")
     parser.add_argument("--predictors", nargs="*", default=None,
-                        help="score only these of a corpus index's predictions")
+                        help="score only these of the corpus indexes' predictions and of the saved ones; of a kind "
+                             "of which it names none, all are scored")
     parser.add_argument("--beside", nargs="*", default=[], metavar="FILE",
                         help="score these saved predictions of the recording's positions beside its predictors, "
-                             "each at each of the prior weights (--predictors keeps only some)")
+                             "each at each of the prior weights; with --corpus-indexes and --together, beside the "
+                             "corpus indexes too")
     parser.add_argument("--models-prior", type=float, default=0.7,
                         help="for models: the weight that the models share at a row's start, the rest being the "
                              "other predictors'")
@@ -351,73 +437,10 @@ def main():
         return
 
     print("predictors:", ", ".join(recording["names"]), flush=True)
-    caches = len(recording["names"]) - recording["log_weights"].shape[1]
-    if args.beside:  # saved predictions beside the recording's predictors, each alone and all of them
-        show("gate", recording, gate_mixer, 0.0)
-        show("online 0.3, continuous caches 0.1", recording, online_mixer(0.3), 0.1)
-        kept = [torch.load(path, weights_only=False) for path in args.beside]
-        names = [name for predictions in kept for name in predictions["names"]]
-        columns = torch.cat([predictions["log_probs"] for predictions in kept], 1)
-        chosen = [column for column, name in enumerate(names) if args.predictors is None or name in args.predictors]
-        with_columns = lambda picked: dict(recording, names=recording["names"] + [names[column] for column in picked],
-                                           log_probs=torch.cat([recording["log_probs"], columns[:, picked]], 1))
-        for prior in args.priors:
-            for column in chosen:
-                show(f"{names[column]} at {prior:g}", with_columns([column]), online_mixer(0.3),
-                     [0.1] * caches + [prior])
-            if len(chosen) > 1:
-                show(f"all {len(chosen)} at {prior:g} each", with_columns(chosen), online_mixer(0.3),
-                     [0.1] * caches + [prior] * len(chosen))
-        return
-    if args.corpus_indexes:  # beside the predictors of the mixing that score.py does: online 0.3, caches at 0.1
-        show("gate", recording, gate_mixer, 0.0)
-        show("online 0.3, continuous caches 0.1", recording, online_mixer(0.3), 0.1)
-        if args.together:
-            every = [torch.load(predictions_path(directory), weights_only=False) for directory in args.corpus_indexes]
-            for predictor in args.predictors or every[0]["names"]:
-                columns = [predictions["log_probs"][:, predictions["names"].index(predictor)][:, None]
-                           for predictions in every]
-                beside = dict(recording, log_probs=torch.cat([recording["log_probs"], *columns], 1),
-                              names=recording["names"] + [f"{label(d)} {predictor}" for d in args.corpus_indexes])
-                for prior in args.priors:
-                    show(f"together: {predictor} at {prior:g} each", beside, online_mixer(0.3),
-                         [0.1] * caches + [prior] * len(columns))
-                if predictor.startswith("model+"):
-                    continue
-                # without the model: the predictors that only count or look up, starting at equal weights
-                parts = recording["names"][1:recording["log_weights"].shape[1]]
-                corpus_indexes = beside["names"][len(recording["names"]):]
-                for name, kept in (("the parts and the corpus indexes", parts + corpus_indexes),
-                                   ("the corpus indexes", corpus_indexes)):
-                    show(f"without the model, {name}: {predictor}", ungated(beside, kept), online_mixer(0.3),
-                         [1 / len(kept)] * len(kept))
-            return
-        for directory in args.corpus_indexes:
-            predictions = torch.load(predictions_path(directory), weights_only=False)
-            for column, predictor in enumerate(predictions["names"]):
-                if args.predictors is not None and predictor not in args.predictors:
-                    continue
-                values = predictions["log_probs"][:, column:column + 1]
-                beside = dict(recording, names=recording["names"] + [predictor],
-                              log_probs=torch.cat([recording["log_probs"], values], 1))
-                show(f"{label(directory)}: {predictor} alone", beside,
-                     lambda log_probs, log_weights, valid: log_probs[..., -1], 0.0)
-                for prior in args.priors:
-                    show(f"{label(directory)}: {predictor} at {prior:g}", beside, online_mixer(0.3),
-                         [0.1] * caches + [prior])
-        return
-    model_alone = lambda log_probs, log_weights, valid: log_probs[..., 0]
-    mixers = {"model alone": (model_alone, 0.0), "gate": (gate_mixer, 0.0),
-              **{f"online {rate}": (online_mixer(rate), 0.0) for rate in (0.01, 0.03, 0.1, 0.3, 1.0)},
-              **{f"evidence {rate} keep {keep}": (evidence_mixer(rate, keep), 0.0)
-                 for rate in (0.1, 0.3, 1.0) for keep in (0.9, 0.99, 1.0)}}
-    if caches:  # continuous caches, at a few prior weights
-        for prior in (0.01, 0.03, 0.1):
-            mixers[f"gate, continuous caches {prior}"] = (gate_mixer, prior)
-            for rate in (0.1, 0.3):
-                mixers[f"online {rate}, continuous caches {prior}"] = (online_mixer(rate), prior)
-    for name, (mixer, prior) in mixers.items():
-        show(name, recording, mixer, prior)
+    saved = [torch.load(file, weights_only=False) for file in args.beside]
+    indexed = [(label(entry), torch.load(predictions_path(entry), weights_only=False)) for entry in args.corpus_indexes]
+    for name, beside, mixer, prior in ways(recording, args.priors, saved, indexed, args.together, args.predictors):
+        show(name, beside, mixer, prior)
 
 
 if __name__ == "__main__":

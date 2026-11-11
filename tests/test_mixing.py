@@ -7,7 +7,7 @@ import torch
 from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
 from mixing import (components, corpus_index_predictions, evidence_mixer, gate_mixer, online_mixer, predict_again,
-                    record, score_recording, side_by_side, ungated)
+                    record, score_recording, side_by_side, ungated, ways)
 from olmes import evaluate
 from parts import PARTS, Gate, Mixture, OnlineMixture, continuous_cache
 from test_olmes import make_selection
@@ -186,7 +186,6 @@ def test_a_corpus_index_corrects_the_recorded_model_only_where_its_corpus_holds_
         assert informed["log_probs"][:, column].sum() > model.sum() + 1
 
 
-
 def test_models_side_by_side_are_predictors_of_their_own_beside_the_first_ones_parts(tmp_path):
     selection = make_selection(tmp_path)
     recording = record(small_mixture(), encode, 0, selection, context=16, batch_tokens=40, suites=SUITES)
@@ -198,3 +197,62 @@ def test_models_side_by_side_are_predictors_of_their_own_beside_the_first_ones_p
                              prior=[0.8, 0.1, 0.1])
     both, = score_recording(beside, selection, online_mixer(0.3), suites=SUITES, prior=[0.4, 0.4, 0.1, 0.1])
     assert alone["bpb"] < both["bpb"] < alone["bpb"] + 1.0   # the worse model costs something, less than its own gap
+
+
+def predictions(recording, names, shift):
+    """Predictions of a recording's positions under each name: the model's, less `shift`."""
+    model = recording["log_probs"][:, :1]
+    return dict(names=list(names), log_probs=torch.cat([model - shift] * len(names), 1))
+
+
+def test_saved_predictions_are_scored_beside_the_recording_and_beside_the_corpus_indexes_side_by_side(tmp_path):
+    selection = make_selection(tmp_path)
+    recording = record(small_mixture(), encode, 0, selection, context=16, batch_tokens=40, suites=SUITES,
+                       sharpness=(5.0,))
+    saved = [predictions(recording, ["pairs near", "pairs far"], 0.5)]
+    listed = {name: (beside, mixer, prior) for name, beside, mixer, prior in ways(recording, [0.05], saved)}
+    assert list(listed) == ["gate", "online 0.3, continuous caches 0.1", "pairs near at 0.05", "pairs far at 0.05",
+                            "all 2 at 0.05 each"]
+    beside, mixer, prior = listed["all 2 at 0.05 each"]
+    assert beside["names"] == recording["names"] + ["pairs near", "pairs far"] and prior == [0.1, 0.05, 0.05]
+    indexed = [(label, predictions(recording, ["corpus index 1 0.75", "model+corpus index 2 0.75"], 0.2))
+               for label in ("web", "code")]
+    listed = {name: (beside, mixer, prior)
+              for name, beside, mixer, prior in ways(recording, [0.05], saved, indexed, together=True,
+                                                     predictors=["corpus index 1 0.75"])}
+    assert list(listed) == [
+        "gate", "online 0.3, continuous caches 0.1", "together: corpus index 1 0.75 at 0.05 each",
+        "together and pairs near at 0.05", "together and pairs far at 0.05", "together and all 2 at 0.05 each",
+        "without the model, the parts and the corpus indexes: corpus index 1 0.75",
+        "without the model, the corpus indexes: corpus index 1 0.75"]
+    beside, mixer, prior = listed["together and pairs far at 0.05"]
+    assert beside["names"] == recording["names"] + ["web corpus index 1 0.75", "code corpus index 1 0.75", "pairs far"]
+    assert prior == [0.1, 0.05, 0.05, 0.05]
+    for beside, mixer, prior in listed.values():   # every way scores the questions
+        got, = score_recording(beside, selection, mixer, suites=SUITES, prior=prior)
+        assert math.isfinite(got["bpb"])
+
+
+def test_corpus_indexes_apart_are_each_scored_alone_and_beside_the_recording(tmp_path):
+    selection = make_selection(tmp_path)
+    recording = record(small_mixture(), encode, 0, selection, context=16, batch_tokens=40, suites=SUITES)
+    indexed = [("web", predictions(recording, ["corpus index 1 0.75", "corpus index 2 0.75"], 0.2))]
+    listed = {name: (beside, mixer, prior) for name, beside, mixer, prior in ways(recording, [0.1], indexed=indexed)}
+    assert list(listed) == ["gate", "online 0.3, continuous caches 0.1", "web: corpus index 1 0.75 alone",
+                            "web: corpus index 1 0.75 at 0.1", "web: corpus index 2 0.75 alone",
+                            "web: corpus index 2 0.75 at 0.1"]
+    beside, mixer, prior = listed["web: corpus index 2 0.75 alone"]
+    alone, = score_recording(beside, selection, mixer, suites=SUITES, prior=prior)
+    model, = score_recording(recording, selection, lambda log_probs, log_weights, valid: log_probs[..., 0],
+                             suites=SUITES)
+    assert alone["bpb"] > model["bpb"]   # the model's predictions less 0.2 nats a token
+
+
+def test_a_recording_alone_is_scored_with_the_model_alone_the_gate_and_mixers_that_go_on_learning(tmp_path):
+    selection = make_selection(tmp_path)
+    recording = record(small_mixture(), encode, 0, selection, context=16, batch_tokens=40, suites=SUITES,
+                       sharpness=(5.0,))
+    names = [name for name, *_ in ways(recording)]
+    assert names[:3] == ["model alone", "gate", "online 0.01"] and "online 0.3, continuous caches 0.1" in names
+    plain = record(small_mixture(), encode, 0, selection, context=16, batch_tokens=40, suites=SUITES)
+    assert not any("continuous caches" in name for name, *_ in ways(plain))
