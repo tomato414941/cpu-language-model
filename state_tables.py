@@ -7,10 +7,10 @@ rows are added to the state that the head of the model predicts from. They start
 tables predicts as before, and they learn from the loss with sparse gradients, as the n-gram tables do: an update
 reads and writes only the rows that the batch's states named, whatever the tables' size.
 
-The directions are fitted to the first states seen in training (their principal components, scaled alike and turned
-at random), and the keys start at some of those states and then follow the states that they are nearest to (a running
-k-means), so that each key is used as the states change with the model. Neither learns from the loss: finding the
-nearest key has no gradient.
+The directions are fitted to the first states seen in training, some tens of thousands of them (their principal
+components, scaled alike and turned at random), and the keys start at some of those states and then follow the states
+that they are nearest to (a running k-means), so that each key is used as the states change with the model. Neither
+learns from the loss: finding the nearest key has no gradient.
 """
 import torch
 from torch import nn
@@ -35,14 +35,16 @@ def fit(states, bits, seed=0):
 class StateTables(nn.Module):
     """`heads` tables of keys^2 rows as wide as the states. A state's projection has 2 x heads groups of `dims`
     directions; head h reads the row named by the nearest keys of groups 2h and 2h + 1. `follow` is how far a key
-    moves, at each training batch, toward the mean of the states nearest to it."""
+    moves, at each training batch, toward the mean of the states nearest to it. The directions are fitted once
+    training has shown `gather` states, and the tables add nothing until then."""
 
-    def __init__(self, width, heads, keys, dims, follow=0.01):
+    def __init__(self, width, heads, keys, dims, follow=0.01, gather=1 << 15):
         super().__init__()
         if 2 * heads * dims > width:
             raise ValueError(f"{heads} state tables of two groups of {dims} directions need states of at least "
                              f"{2 * heads * dims} dimensions, not {width}")
         self.heads, self.keys, self.dims, self.follow = heads, keys, dims, follow
+        self.gather, self.gathered = max(gather, keys, 2 * heads * dims), []
         self.register_buffer("mean", torch.zeros(width))
         self.register_buffer("directions", torch.zeros(width, 2 * heads * dims))
         self.register_buffer("centres", torch.zeros(2 * heads, keys, dims))   # the keys
@@ -83,11 +85,15 @@ class StateTables(nn.Module):
         return pairs[..., 0] * self.keys + pairs[..., 1] + torch.arange(self.heads) * self.keys ** 2
 
     def forward(self, states):
-        """What the tables add to the states, (B, T, D): nothing before the directions are fitted, which the first
-        training batch does."""
+        """What the tables add to the states, (B, T, D): nothing before the directions are fitted, which training
+        does once it has shown enough states."""
         flat = states.reshape(-1, states.shape[-1])
         if not self.fitted:
-            if not self.training or len(flat) < max(self.keys, self.directions.shape[1]):
+            if not self.training:
                 return torch.zeros_like(states)
-            self.fit(flat.detach())
+            self.gathered.append(flat.detach().clone())
+            if sum(len(some) for some in self.gathered) < self.gather:
+                return torch.zeros_like(states)
+            self.fit(torch.cat(self.gathered))
+            self.gathered = []
         return self.rows(self.named(flat.detach())).sum(1).view(states.shape)

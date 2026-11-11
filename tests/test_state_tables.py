@@ -6,7 +6,7 @@ from parts import Gate
 from state_tables import StateTables, fit
 
 CONFIG = dict(sequence_len=64, vocab_size=64, n_layer=2, n_embd=32, short_window=8, train_length=16, head_group=16)
-TABLES = dict(state_heads=2, state_keys=8, state_dims=4)
+TABLES = dict(state_heads=2, state_keys=8, state_dims=4, state_gather=64)
 
 
 def trained(**more):
@@ -62,7 +62,7 @@ def test_the_first_training_batch_fits_the_tables_and_an_update_changes_only_the
 
 def test_keys_follow_the_states_nearest_to_them_in_training_and_stay_where_they_are_otherwise():
     torch.manual_seed(0)
-    tables = StateTables(width=16, heads=2, keys=8, dims=4, follow=0.5)
+    tables = StateTables(width=16, heads=2, keys=8, dims=4, follow=0.5, gather=400)
     states = torch.randn(1, 400, 16)
     tables(states)   # fits, and follows once
     centres = tables.centres.clone()
@@ -78,12 +78,15 @@ def test_keys_follow_the_states_nearest_to_them_in_training_and_stay_where_they_
     assert (moved > 0).any() and (moved == 0).any()   # only the keys that some state was nearest to
 
 
-def test_tables_not_yet_fitted_add_nothing_and_a_batch_too_small_to_fit_them_leaves_them_so():
-    tables = StateTables(width=16, heads=2, keys=8, dims=4)
-    few = torch.randn(1, 5, 16)
-    assert torch.equal(tables(few), torch.zeros(1, 5, 16)) and not tables.fitted
+def test_tables_add_nothing_until_training_has_shown_them_enough_states_to_fit_their_directions():
+    tables = StateTables(width=16, heads=2, keys=8, dims=4, gather=100)
     tables.eval()
     assert torch.equal(tables(torch.randn(1, 400, 16)), torch.zeros(1, 400, 16)) and not tables.fitted
+    tables.train()
+    for _ in range(3):   # three batches of 30 states: not yet a hundred
+        assert torch.equal(tables(torch.randn(1, 30, 16)), torch.zeros(1, 30, 16)) and not tables.fitted
+    tables(torch.randn(1, 30, 16))
+    assert tables.fitted and not tables.gathered   # fitted to the 120 states, which are then let go
 
 
 def test_a_point_with_state_tables_gives_back_the_rows_of_its_checkpoint_and_the_keys_that_it_scored_with(tmp_path):

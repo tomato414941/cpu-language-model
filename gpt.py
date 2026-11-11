@@ -42,6 +42,7 @@ class GPTConfig:
     state_heads: int = 0       # tables read by the final hidden state (state_tables.py): how many (0: none)
     state_keys: int = 256      # the keys of each of a state table's two groups: its rows are their pairs
     state_dims: int = 16       # the directions of a group
+    state_gather: int = 1 << 15  # the states that training shows before the directions are fitted to them
 
 
 def norm(x):
@@ -285,8 +286,8 @@ class GPT(nn.Module):
                            if config.match_table else None)
         self.ngram_proj = (nn.Linear(table_width, config.n_embd, bias=False)
                            if (len(self.ngrams) or config.match_table) and table_width != config.n_embd else None)
-        self.state_tables = (StateTables(config.n_embd, config.state_heads, config.state_keys, config.state_dims)
-                             if config.state_heads else None)
+        self.state_tables = (StateTables(config.n_embd, config.state_heads, config.state_keys, config.state_dims,
+                                         gather=config.state_gather) if config.state_heads else None)
         self.resid_lambdas = nn.Parameter(torch.ones(config.n_layer))
         self.x0_lambdas = nn.Parameter(torch.zeros(config.n_layer))
         self.head_dim = (config.attention_dim or config.n_embd) // config.n_head
