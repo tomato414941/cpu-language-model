@@ -53,7 +53,8 @@ RESULTS = ("mkdir -p results/points && cp {out}/log.jsonl {out}/run.json results
 INDEX_SOURCES = ("fineweb-edu", "cosmopedia-v2", "finemath-4plus", "infiwebmath-4plus", "common-pile")
 RECORDING = f"point/mixing-{SELECTION}.pt"  # where a run that measures corpus indexes finds its point's recording
 # Build a corpus index of each source and predict the recording's positions with it; then score the predictions, each
-# corpus index alone and all of them side by side, and keep the scores alone.
+# corpus index alone and all of them side by side. The scores come back, and each corpus index's predictions, which
+# can stand beside any models' recordings of the same positions later (mixing.py models --corpus-indexes).
 MEASURE = ("mkdir -p results && for source in {sources}; do corpus_index=runs/corpus-index-$source-{size}m; "
            ".venv/bin/python -u corpus_index.py $corpus_index --take $source:{size}e6 "
            "&& .venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index "
@@ -62,7 +63,7 @@ MEASURE = ("mkdir -p results && for source in {sources}; do corpus_index=runs/co
            "--predictors 'corpus index 1 0.75' >> {scores} "
            "&& .venv/bin/python -u mixing.py score point --corpus-indexes {corpus_indexes} --together "
            "--predictors 'corpus index 1 0.75' 'model+corpus index 2 0.75' --priors 0.05 >> {scores} "
-           "&& rm -f point/corpus-index-*.pt")
+           "&& mkdir -p {predictions} && mv point/corpus-index-*.pt {predictions}/")
 
 
 START = "start/checkpoint.pt"  # where a run of variants finds the checkpoint that they learn on from
@@ -103,14 +104,16 @@ def learn_steps(name, learn_args):
 
 
 def corpus_index_steps(sizes):
-    """For each size in millions of tokens, measure on the recording a corpus index of that size of each source."""
+    """For each size in millions of tokens, measure on the recording a corpus index of that size of each source, and
+    bring back the scores and each corpus index's predictions of the recording's positions."""
     steps = []
     for size in sizes:
-        scores = f"results/corpus-indexes-{size}m.txt"
+        scores, predictions = f"results/corpus-indexes-{size}m.txt", f"results/corpus-indexes-{size}m"
         corpus_indexes = " ".join(f"runs/corpus-index-{source}-{size}m" for source in INDEX_SOURCES)
-        steps.append({"name": f"corpus-indexes-{size}m", "inputs": [RECORDING], "outputs": [scores], "command": [
-            "bash", "-c", MEASURE.format(sources=" ".join(INDEX_SOURCES), size=size, scores=scores,
-                                         corpus_indexes=corpus_indexes)]})
+        steps.append({"name": f"corpus-indexes-{size}m", "inputs": [RECORDING], "outputs": [scores, predictions],
+                      "command": ["bash", "-c", MEASURE.format(sources=" ".join(INDEX_SOURCES), size=size,
+                                                               scores=scores, predictions=predictions,
+                                                               corpus_indexes=corpus_indexes)]})
     return steps
 
 

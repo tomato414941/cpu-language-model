@@ -3,7 +3,7 @@ import subprocess
 
 import pytest
 
-from jobs import RECORDING, START, corpus_index_steps, learn_steps, spec, variant_steps
+from jobs import INDEX_SOURCES, RECORDING, START, corpus_index_steps, learn_steps, spec, variant_steps
 from olmes import SELECTION
 
 
@@ -29,21 +29,24 @@ def test_the_results_step_gathers_the_log_settings_and_scores_without_the_weight
     assert kept == ["log.jsonl", "points/00002.000h/scores.jsonl", "run.json"]
 
 
-def test_a_run_of_corpus_indexes_measures_one_of_each_source_alone_and_all_side_by_side_and_returns_the_scores(
+def test_a_run_of_corpus_indexes_measures_one_of_each_source_and_returns_the_scores_and_each_ones_predictions(
         tmp_path):
     first, second = corpus_index_steps([200, 800])
-    assert (first["name"], first["inputs"], first["outputs"]) == ("corpus-indexes-200m", [RECORDING],
-                                                                  ["results/corpus-indexes-200m.txt"])
+    assert (first["name"], first["inputs"], first["outputs"]) == \
+        ("corpus-indexes-200m", [RECORDING], ["results/corpus-indexes-200m.txt", "results/corpus-indexes-200m"])
     files = [dict(path=RECORDING, key="inputs/recording.pt", sha256="0" * 64, bytes=1)]
     value = spec("corpus-indexes", [first, second], files=files)
     assert value["files"] == files
     assert [step["name"] for step in value["steps"]] == ["corpus-indexes-200m", "corpus-indexes-800m"]
-    # run the step with a python that only records how it was called
+    # run the step with a python that only records how it was called and leaves the files that the real one would
     (tmp_path / ".venv" / "bin").mkdir(parents=True)
+    (tmp_path / "point").mkdir()
     fake = tmp_path / ".venv" / "bin" / "python"
     fake.write_text('#!/bin/sh\necho "$@" >> calls.txt\n'
                     'case "$2" in corpus_index.py) mkdir -p "$3"; echo "{}" > "$3/corpus_index.json"; '
-                    ': > "$3/text.bin";; esac\n')
+                    ': > "$3/text.bin";; '
+                    'mixing.py) case "$3" in corpus-index) : > "point/corpus-index-$(basename "$6")-chosen.pt";; '
+                    'esac;; esac\n')
     fake.chmod(0o755)
     subprocess.run(second["command"], cwd=tmp_path, check=True)
     calls = (tmp_path / "calls.txt").read_text().splitlines()
@@ -52,6 +55,9 @@ def test_a_run_of_corpus_indexes_measures_one_of_each_source_alone_and_all_side_
     assert len(calls) == 12 and "--together" in calls[-1] and calls[-1].count("runs/corpus-index-") == 5
     assert calls[-2].endswith("--predictors corpus index 1 0.75") and calls[-2].count("runs/corpus-index-") == 5
     assert not list(tmp_path.glob("runs/*/*.bin")) and (tmp_path / "results" / "corpus-indexes-800m.txt").exists()
+    kept = sorted(file.name for file in (tmp_path / "results" / "corpus-indexes-800m").iterdir())
+    assert kept == sorted(f"corpus-index-corpus-index-{source}-800m-chosen.pt" for source in INDEX_SOURCES)
+    assert not list((tmp_path / "point").iterdir())
 
 
 def test_a_variant_learns_on_from_the_stored_checkpoint_and_its_last_point_is_measured(tmp_path):
