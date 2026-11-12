@@ -30,16 +30,18 @@ RC_SUITES = {"olmo3:base_easy:qa_rc": "qa_rc"}
 PER_TASK = 100
 REQUESTS = "requests-74552645d81c7ad6"
 SELECTION = "selection-05cd62cea5a690b1"
-# What a configuration is judged by: ten categories that count equally, as language-model-research's frame divides
-# them. Five are of what the model answers, ANSWERED, from the three suites' tasks; five are of what it reads, from
-# Paloma's text. The QA suite is divided as AI2 divides the same benchmarks for OLMo 3's base model (arXiv 2512.13961,
-# section 3.3.1): clusters on which models rank alike, the multiple choice divided into STEM and the rest, with MMLU
-# counting in the four parts that OLMES divides its subjects in. The suite's tasks that no cluster holds are left out:
-# LAB-Bench's two, Qasper's and SciRIFF's. Math is the math suite. Code is the mean over 17 languages: Python's is the
-# mean of HumanEval and MBPP, and each other language's is its task of multilingual MBPP.
+# What a configuration is judged by: eleven categories that count equally, as language-model-research's frame divides
+# them. Five are of what the model answers, ANSWERED, from the three suites; six are of what it reads, from Paloma's
+# text (paloma.py). The evaluation is to show what the publishers' sets hold, not what suits a model: nothing of the
+# suites is left out or weighed anew. The QA suite is divided as AI2 divides the same benchmarks for OLMo 3's base
+# model (arXiv 2512.13961, section 3.3.1): clusters on which models rank alike, the multiple choice divided into STEM
+# and the rest, with MMLU counting in the four parts that OLMES divides its subjects in; the four tasks that no
+# cluster holds (LAB-Bench's two, Qasper's and SciRIFF's) count with STEM, as AI2 labels them science QA. Math is the
+# math suite and code is the code suite, as OLMES averages them.
 QA_CATEGORIES = {
     "stem_qa": ("arc:rc:bpb::olmes:full", "mmlu_stem", "medmcqa:rc:bpb::none", "medqa_en:rc:bpb::none",
-                "sciq:rc:bpb::olmo3"),
+                "sciq:rc:bpb::olmo3", "lab_bench_dbqa:bpb", "lab_bench_protocolqa:bpb", "qasper_yesno:rc:bpb::olmes",
+                "sciriff_yesno:rc:bpb::olmes"),
     "nonstem_qa": ("mmlu_humanities", "mmlu_social_sciences", "mmlu_other", "csqa:rc:bpb::olmes:full",
                    "piqa:rc:bpb::olmes:full", "socialiqa:rc:bpb::olmes:full", "coqa:rc:bpb::gen2mc:xlarge",
                    "drop:rc:bpb::gen2mc:xlarge", "jeopardy:rc:bpb::gen2mc:xlarge", "naturalqs:rc:bpb::gen2mc:xlarge",
@@ -67,8 +69,6 @@ MMLU = {
 }
 MMLU_GROUP = "mmlu:rc:bpb::olmes"
 MMLU_TASK = "mmlu_{}:rc:bpb::olmes"
-PYTHON = ("codex_humaneval:3shot:bpb::none", "mbpp:3shot:bpb::none")
-MULTILINGUAL_MBPP = "mt_mbpp_v2fix"
 ANSWERED = (*QA_CATEGORIES, "math", "code")
 
 
@@ -81,17 +81,15 @@ def answered(groups, scores):
             return _mean(scores[MMLU_TASK.format(subject)] for subject in MMLU[name])
         return _mean(score(member) for member in groups[name]) if name in groups else scores[name]
 
-    _, math_suite, code_suite = SUITES
+    qa_suite, math_suite, code_suite = SUITES
     subjects = {MMLU_TASK.format(subject) for part in MMLU.values() for subject in part}
     if set(groups[MMLU_GROUP]) != subjects:
         raise ValueError(f"the categories divide MMLU's {len(subjects)} subjects, and {MMLU_GROUP} holds others")
-    if set(groups[code_suite]) != {*PYTHON, MULTILINGUAL_MBPP}:
-        raise ValueError(f"the code category reads HumanEval, MBPP and multilingual MBPP, and {code_suite} holds "
-                         f"{groups[code_suite]}")
-    languages = [_mean(scores[task] for task in PYTHON)]
-    languages += [scores[task] for task in groups[MULTILINGUAL_MBPP] if task != f"{MULTILINGUAL_MBPP}:python"]
+    divided = {member for members in QA_CATEGORIES.values() for member in members}
+    if (set(groups[qa_suite]) - {MMLU_GROUP}) | set(MMLU) != divided:
+        raise ValueError(f"the QA categories divide the members of {qa_suite}, and it holds others")
     found = {category: _mean(score(member) for member in members) for category, members in QA_CATEGORIES.items()}
-    return {**found, "math": score(math_suite), "code": _mean(languages)}
+    return {**found, "math": score(math_suite), "code": score(code_suite)}
 
 
 def _mean(values):
