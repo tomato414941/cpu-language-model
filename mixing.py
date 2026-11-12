@@ -182,17 +182,18 @@ def ungated(recording, predictors):
                 log_weights=recording["log_weights"][:, :0])
 
 
-def side_by_side(recordings):
+def side_by_side(recordings, whole=None):
     """Several models' recordings of the same positions ({label: recording}) as one without a gate: each model as a
-    predictor of its own, named after its label, with the first recording's other predictors (its parts and
-    continuous caches) beside them."""
-    first, *others = recordings.values()
-    for other in others:
-        if any(not torch.equal(first["windows"][alias], other["windows"][alias]) for alias in first["windows"]):
+    predictor of its own, named after its label, with the other predictors (the parts and continuous caches) of the
+    recording `whole` beside them: the first of them, if none is given. Of the others only the windows and the
+    model's own predictions are read."""
+    whole = next(iter(recordings.values())) if whole is None else whole
+    for other in recordings.values():
+        if any(not torch.equal(whole["windows"][alias], other["windows"][alias]) for alias in whole["windows"]):
             raise ValueError("the recordings hold other windows")
     models = [recording["log_probs"][:, :1] for recording in recordings.values()]
-    return dict(first, names=[f"{label} model" for label in recordings] + first["names"][1:],
-                log_probs=torch.cat(models + [first["log_probs"][:, 1:]], 1), log_weights=first["log_weights"][:, :0])
+    return dict(whole, names=[f"{label} model" for label in recordings] + whole["names"][1:],
+                log_probs=torch.cat(models + [whole["log_probs"][:, 1:]], 1), log_weights=whole["log_weights"][:, :0])
 
 
 def _logsumexp(values):
@@ -383,12 +384,26 @@ def only(predictions, predictors):
                 log_probs=predictions["log_probs"][:, kept].clone())
 
 
+def load_models(entries, beside=(), predictors=None):
+    """What `models` scores, read from its files: the recordings ({label: recording}, each entry LABEL=FILE), the
+    first whole and of the later ones only what is read of them (their windows and their model's predictions), and
+    the saved predictions of the files `beside`, with the predictors that `predictors` names alone."""
+    recordings = {}
+    for label, file in (entry.split("=", 1) for entry in entries):
+        recording = torch.load(file, weights_only=False)
+        recordings[label] = recording if not recordings else dict(
+            windows=recording["windows"], log_probs=recording["log_probs"][:, :1].clone())
+    return recordings, [only(torch.load(file, weights_only=False), predictors) for file in beside]
+
+
 def model_sets(recordings, prior=0.7, mixers=False, saved=(), predictors=None, priors=(0.1,)):
     """The sets of models that `models` scores, each as (its name, the models' recordings side by side, the mixer, the
-    prior weights): each model alone, the models after the first together, and all of them. The models share
-    `prior` at a row's start and the first one's other predictors share the rest; the mixer goes on learning at
-    rate 0.3. With `mixers`, each set of several models is also scored under other mixers: ones that learn slower
-    and faster, and ones that weigh each predictor by how well it has predicted the row so far.
+    prior weights): each model alone, the models after the first together, and all of them. The first recording's
+    other predictors (its parts and continuous caches) stand beside every set, so that the sets differ in their
+    models alone; of the later recordings only the windows and the model's predictions are read. The models share
+    `prior` at a row's start and the other predictors share the rest; the mixer goes on learning at rate 0.3. With
+    `mixers`, each set of several models is also scored under other mixers: ones that learn slower and faster, and
+    ones that weigh each predictor by how well it has predicted the row so far.
 
     With `saved` predictions of the same positions (each a dict of names and log_probs, as a corpus index's are),
     each set is scored again with those of them that `predictors` names (all, if it names none) beside it, each at
@@ -402,11 +417,11 @@ def model_sets(recordings, prior=0.7, mixers=False, saved=(), predictors=None, p
              for predictions in saved for column, name in enumerate(predictions["names"])]
     named = [name for name, _ in every if name in (predictors or ())]
     added = [(name, column) for name, column in every if not named or name in named]
-    positions = len(next(iter(recordings.values()))["log_probs"])
-    if any(len(column) != positions for _, column in added):
+    whole = recordings[labels[0]]
+    if any(len(column) != len(whole["log_probs"]) for _, column in added):
         raise ValueError("the saved predictions are of other positions than the recordings")
     for chosen in dict.fromkeys(map(tuple, sets)):
-        beside = side_by_side({label: recordings[label] for label in chosen})
+        beside = side_by_side({label: recordings[label] for label in chosen}, whole)
         rest = len(beside["names"]) - len(chosen)
         shares = lambda left: [prior * left / len(chosen)] * len(chosen) + [(1 - prior) * left / rest] * rest
         yield " + ".join(chosen), beside, online_mixer(0.3), shares(1.0)
@@ -472,13 +487,7 @@ def main():
                                          for field in whole), flush=True)
 
     if args.action == "models":  # each set of models with the same other predictors, mixed from the same weights
-        recordings = {}
-        for label, file in (entry.split("=", 1) for entry in args.point):
-            recording = torch.load(file, weights_only=False)
-            # of the models after the first, only their own predictions are read: the rest need not stay in memory
-            recordings[label] = recording if not recordings else dict(
-                windows=recording["windows"], log_probs=recording["log_probs"][:, :1].clone())
-        saved = [only(torch.load(file, weights_only=False), args.predictors) for file in args.beside]
+        recordings, saved = load_models(args.point, args.beside, args.predictors)
         for name, beside, mixer, priors in model_sets(recordings, args.models_prior, args.mixers, saved,
                                                       args.predictors, args.priors):
             show(name, beside, mixer, priors)

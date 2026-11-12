@@ -6,7 +6,8 @@ import torch
 
 from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
-from mixing import (components, corpus_index_predictions, evidence_mixer, gate_mixer, model_sets, online_mixer, only,
+from mixing import (components, corpus_index_predictions, evidence_mixer, gate_mixer, load_models, model_sets,
+                    online_mixer, only,
                     predict_again, record, score_recording, side_by_side, temperature_predictions, ungated, ways)
 from olmes import evaluate
 from parts import PARTS, Gate, Mixture, OnlineMixture, continuous_cache
@@ -297,6 +298,31 @@ def test_models_are_scored_again_with_saved_predictions_beside_them_which_take_t
     assert scores["base, with 2 beside at 0.05 each"] < scores["base"]   # predictions that give every target more
     with pytest.raises(ValueError, match="other positions"):
         list(model_sets(recordings, saved=[dict(names=["short"], log_probs=recording["log_probs"][:5, :1])]))
+
+
+def test_models_read_from_their_files_are_scored_in_every_set_with_the_first_ones_parts_beside(tmp_path):
+    selection = make_selection(tmp_path)
+    recording = record(small_mixture(), encode, 0, selection, context=16, batch_tokens=40, suites=SUITES)
+    worse = dict(recording, log_probs=recording["log_probs"] - 1.0)
+    saved = predictions(recording, ["corpus index 1 0.75", "model+corpus index 2 0.75"], -0.3)
+    for name, value in (("base", recording), ("prose", worse), ("code", worse), ("web", saved)):
+        torch.save(value, tmp_path / f"{name}.pt")
+    recordings, beside = load_models([f"{name}={tmp_path / name}.pt" for name in ("base", "prose", "code")],
+                                     [tmp_path / "web.pt"], ["corpus index 1 0.75"])
+    assert sorted(recordings["prose"]) == ["log_probs", "windows"] and recordings["prose"]["log_probs"].shape[1] == 1
+    assert beside[0]["names"] == ["corpus index 1 0.75"]
+    listed = {name: (side, mixer, priors)
+              for name, side, mixer, priors in model_sets(recordings, saved=beside, priors=[0.05])}
+    assert list(listed) == [
+        "base", "base, with 1 beside at 0.05 each", "prose", "prose, with 1 beside at 0.05 each", "code",
+        "code, with 1 beside at 0.05 each", "prose + code", "prose + code, with 1 beside at 0.05 each",
+        "base + prose + code", "base + prose + code, with 1 beside at 0.05 each"]
+    side, mixer, priors = listed["prose + code"]   # a set without the first model still has the first one's parts
+    assert side["names"] == ["prose model", "code model", "cache", "match"]
+    assert torch.equal(side["log_probs"][:, 2:], recording["log_probs"][:, 1:])
+    scores = {name: score_recording(side, selection, mixer, suites=SUITES, prior=priors)[0]["bpb"]
+              for name, (side, mixer, priors) in listed.items()}
+    assert all(math.isfinite(score) for score in scores.values()) and scores["base"] < scores["prose"]
 
 
 def test_saved_predictions_keep_only_the_named_predictors_and_a_scoring_gives_each_questions_log_likelihood(tmp_path):
