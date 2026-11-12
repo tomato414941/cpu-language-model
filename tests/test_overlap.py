@@ -85,3 +85,5 @@ def test_a_source_hands_out_its_documents_without_those_that_overlap_the_evaluat
     later = source(tmp_path, "finemath-4plus", skip=2)  # the documents handed out are those that count
     assert later.take(2) == ["three", "one"] and later.consumed == 4
     assert source(tmp_path, "finemath-4plus", whole=True).take(5) == texts
+    assert overlap.count(tmp_path, "finemath-4plus", 4) == dict(  # of the first four, whole
+        source="finemath-4plus", documents=4, with_a_question=1, with_a_paragraph=1, left_out=2)

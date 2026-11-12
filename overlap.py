@@ -20,6 +20,7 @@ names the one in use, which is kept in the data directory.
 """
 import argparse
 import gzip
+import itertools
 import json
 import re
 import tempfile
@@ -172,6 +173,22 @@ def load(artifact):
     return LOADED[artifact]
 
 
+def count(data, name, documents):
+    """Of a source's first documents, read one at a time: how many hold a question, how many a paragraph, and how
+    many are left out for either."""
+    from stream import source  # stream reads this module
+
+    overlap = load(Path(data) / OVERLAP)
+    counts = dict(source=name, documents=0, with_a_question=0, with_a_paragraph=0, left_out=0)
+    for text in itertools.islice(source(data, name, whole=True).once(), documents):
+        question, paragraph = overlap.holds_question(text), overlap.holds_paragraph(text)
+        counts["documents"] += 1
+        counts["with_a_question"] += question
+        counts["with_a_paragraph"] += paragraph
+        counts["left_out"] += question or paragraph
+    return counts
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("action", choices=["make", "count"])
@@ -182,19 +199,9 @@ def main():
     if args.action == "make":
         out, requests, *texts = args.arguments
         print(make(out, requests, texts))
-        return
-    from stream import source  # stream reads this module
-
-    name, = args.arguments
-    overlap = load(Path(args.data) / OVERLAP)
-    counts = dict(documents=0, with_a_question=0, with_a_paragraph=0, left_out=0)
-    for text in source(args.data, name, whole=True).take(args.documents):
-        question, paragraph = overlap.holds_question(text), overlap.holds_paragraph(text)
-        counts["documents"] += 1
-        counts["with_a_question"] += question
-        counts["with_a_paragraph"] += paragraph
-        counts["left_out"] += question or paragraph
-    print(json.dumps(dict(source=name, **counts)))
+    else:
+        name, = args.arguments
+        print(json.dumps(count(args.data, name, args.documents)))
 
 
 if __name__ == "__main__":

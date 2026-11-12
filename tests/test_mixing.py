@@ -4,13 +4,13 @@ import numpy as np
 import pytest
 import torch
 
+import olmes_measure
+import paloma
 from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
-import paloma
 from mixing import (CATEGORIES, as_one, components, corpus_index_predictions, evidence_mixer, gate_mixer,
                     improvement, load_models, model_sets, online_mixer, only, predict_again, record,
                     score_recording, side_by_side, temperature_predictions, ungated, ways)
-import olmes_measure
 from olmes import answer_reader, evaluate, reserve
 from parts import PARTS, Gate, Mixture, OnlineMixture, continuous_cache
 from test_olmes import make_selection
