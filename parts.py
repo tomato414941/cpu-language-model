@@ -243,6 +243,27 @@ def continuous_cache(hidden, following, sharpness, vocab, floor=0.01, whole=Fals
     return torch.log((1 - floor) * p + spread / vocab)
 
 
+def continuous_caches(hidden, following, sharpness, vocab, floor=0.01):
+    """Continuous caches of several sharpnesses over a row, as `continuous_cache` gives each: the log-probability of
+    each position's `following` under each, [(B, T)]. The cosines and the positions that count are worked out once
+    for all of them, which a recording's long rows need: a cache's work grows with the square of a row's length."""
+    length = hidden.shape[1]
+    unit = F.normalize(hidden.float(), dim=-1)
+    cosine = unit @ unit.transpose(1, 2)
+    usable = torch.ones(length, length, dtype=torch.bool).tril(-1) & (following >= 0)[:, None, :]
+    same = (usable & (following[:, :, None] == following[:, None, :])).float()
+    # the best of a position's earlier ones at 0, and what cannot be used at minus infinity, whose weight is none
+    cosine = torch.where(usable, cosine, float("-inf"))
+    cosine -= cosine.amax(-1, keepdim=True).clamp_(min=-2.0)
+    counted = usable.any(-1)  # elsewhere no earlier position can be used: every token is equally likely
+    weights, found = torch.empty_like(cosine), []
+    for each in sharpness:
+        torch.mul(cosine, each, out=weights).exp_()
+        p = torch.where(counted, (weights * same).sum(-1) / weights.sum(-1).clamp_(min=1e-30), 0.0)
+        found.append(torch.log((1 - floor) * p + torch.where(counted, floor, 1.0) / vocab))
+    return found
+
+
 def online_log_weights(log_weights, log_probs, rate, known):
     """The gate's log-weights (B, T, P), each position's moved by a bias that has learned from the row's earlier
     positions: after a position whose following token is known (`known`, (B, T)), the bias moves by `rate` times each

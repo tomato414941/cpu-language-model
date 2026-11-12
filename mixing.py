@@ -49,7 +49,7 @@ from olmes import ANSWERED, SELECTION, SUITES, answered, is_reserve
 from paloma import ALIAS, READ, SAMPLE, bits_per_byte
 from paloma import categories as read_categories
 from paloma import rows as text_rows
-from parts import continuous_cache, part_outputs
+from parts import continuous_caches, part_outputs
 from tokenizer import Tokenizer
 
 
@@ -60,7 +60,7 @@ def components(mixture, inputs, targets, sharpness=()):
     losses, hidden = mixture.model(inputs, targets, reduction="none", hidden=True)
     outputs = part_outputs(mixture.parts, inputs, targets)
     log_weights = mixture.gate(hidden, [feature for _, feature in outputs], mixture.names)
-    caches = [continuous_cache(hidden, targets, s, mixture.model.config.vocab_size) for s in sharpness]
+    caches = continuous_caches(hidden, targets, sharpness, mixture.model.config.vocab_size) if sharpness else []
     return torch.stack([-losses.view(targets.shape)] + [lp for lp, _ in outputs] + caches, -1), log_weights
 
 

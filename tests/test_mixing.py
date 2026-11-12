@@ -12,7 +12,7 @@ from mixing import (CATEGORIES, as_one, components, corpus_index_predictions, ev
                     improvement, load_models, model_sets, online_mixer, only, predict_again, record,
                     score_recording, side_by_side, temperature_predictions, ungated, ways)
 from olmes import answer_reader, evaluate, reserve
-from parts import PARTS, Gate, Mixture, OnlineMixture, continuous_cache
+from parts import PARTS, Gate, Mixture, OnlineMixture, continuous_cache, continuous_caches
 from test_olmes import make_selection
 from test_paloma import members_files, prepared
 
@@ -159,6 +159,19 @@ def test_a_continuous_cache_gives_a_target_the_weight_of_the_earlier_positions_l
     assert math.isclose(log_p[0, 0].item(), math.log(1 / 10), rel_tol=1e-6)  # no position before it
     assert log_p[0, 5].exp().item() > 0.9  # its twin at position 2 was followed by the same token
     assert log_p[0, 3].exp().item() < 0.01  # no earlier position was followed by its target
+
+
+def test_caches_of_several_sharpnesses_at_once_predict_as_each_does_alone():
+    torch.manual_seed(0)
+    hidden, targets = torch.randn(3, 40, 16), torch.randint(0, 6, (3, 40))
+    targets[1, 5:9] = -1  # positions whose following token is not known are not used
+    hidden[2, 1:] = -hidden[2, :1]  # a row whose later positions are all unlike its first
+    sharpness = (5.0, 20.0, 200.0)
+    together = continuous_caches(hidden, targets, sharpness, vocab=6)
+    for found, each in zip(together, sharpness):
+        alone = continuous_cache(hidden, targets, each, vocab=6)
+        known = targets >= 0
+        assert torch.allclose(found[known], alone[known], atol=1e-4)
 
 
 def test_predicting_a_recording_again_meets_the_same_tokens_at_the_same_positions(tmp_path):
