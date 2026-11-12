@@ -1,10 +1,14 @@
 """The model and optimizer of cpu-language-model-autoresearch's best runs, unchanged in substance: commit ec63ff0 by
-default, and with GPTConfig's mlp, attention_dim and mixers, the hybrid of commit 7b4429f.
+default; with GPTConfig's mlp, attention_dim and mixers, the hybrid of commit 7b4429f; and with its narrower layers,
+shared decay rates and tables of token pairs, the hybrid of commit dfc078c.
 
 A GPT with RMS norm, rotary embeddings, QK norm, local attention, squared-ReLU MLPs, value embeddings on alternating
 layers, per-layer residual and input scalars, and a two-level vocabulary head; trained with Muon (NorMuon, polar
 express, cautious weight decay) for the block matrices and AdamW for the rest. The hybrid puts a gated causal
 convolution (CausalGatedConv) in place of every other attention layer, narrows the attention and uses SwiGLU MLPs.
+The later hybrid halves the widths of the MLPs and convolutions, gives a convolution's channels the same eight decay
+rates, adds to the input embedding the features of four hashed tables of token pairs (learning by Adam on the rows a
+batch used), and has Muon scale the rows of its momentum to one norm before orthogonalizing.
 The autoresearch version is in turn adapted from karpathy/autoresearch, itself taken from nanochat.
 """
 from dataclasses import dataclass
@@ -12,6 +16,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.optim._functional import sparse_adam
 from torch.optim.adamw import adamw
 
 from state_tables import StateTables
@@ -31,8 +36,12 @@ class GPTConfig:
     train_length: int = 256    # inputs longer than this are attended in chunks of 128 queries
     mlp_ratio: int = 2
     mlp: str = "relu2"         # relu2: squared ReLU, mlp_ratio * n_embd wide; swiglu: SiLU-gated, n_embd wide
+    mlp_hidden: int = 0        # width of a SiLU-gated MLP (0: n_embd)
     attention_dim: int = 0     # width of the attention's queries, keys and values (0: n_embd)
     mixers: str = "A"          # each layer's token mixer, the pattern repeated: A = attention, C = CausalGatedConv
+    conv_hidden: int = 0       # width of a CausalGatedConv (0: three quarters of n_embd)
+    shared_decays: bool = False  # a CausalGatedConv's channels have the same eight decay rates, not eight each
+    pair_buckets: tuple = ()   # rows of each hashed table of token pairs whose features join the input embedding
     head_group: int = 512
     ngram_orders: tuple = ()   # orders of the hashed n-gram tables added to the input (2: the token before and the token)
     ngram_rows: int = 0        # rows of each n-gram table
@@ -94,6 +103,14 @@ def ngram_rows(idx, order, rows, pad):
     return h % rows
 
 
+def pair_rows(idx, buckets, pad):
+    """The rows, (B, T, len(buckets)), of the pair that ends at each position (the token before, or `pad` at a row's
+    start, and the token) in hashed tables of `buckets` rows that stand one after another in one table."""
+    hashed = F.pad(idx, (1, 0), value=pad)[:, :-1] * 1_000_003 + idx * 1_000_033
+    starts = [sum(buckets[:index]) for index in range(len(buckets))]
+    return torch.stack([hashed.remainder(rows) + start for rows, start in zip(buckets, starts)], dim=-1)
+
+
 MATCH_LENGTHS = 8  # a match table's rows for each token: one for each range of lengths of the repeat
 
 
@@ -150,7 +167,7 @@ class MLP(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.gated = config.mlp == "swiglu"
-        hidden = config.n_embd if self.gated else config.mlp_ratio * config.n_embd
+        hidden = (config.mlp_hidden or config.n_embd) if self.gated else config.mlp_ratio * config.n_embd
         self.c_fc = nn.Linear(config.n_embd, 2 * hidden if self.gated else hidden, bias=False)
         self.c_proj = nn.Linear(hidden, config.n_embd, bias=False)
 
@@ -161,8 +178,10 @@ class MLP(nn.Module):
         return self.c_proj(F.relu(self.c_fc(x), inplace=True).square())
 
 
-# the weights with sparse gradients, which learn by RowAdagrad
+# the weights with sparse gradients that learn by RowAdagrad
 TABLES = ("ngrams.", "match_rows.", "state_tables.rows.")
+# every weight with sparse gradients: those, and the tables of token pairs, which learn by Adam in the optimizer
+SPARSE = (*TABLES, "pairs.")
 
 
 def current_names(weights):
@@ -174,18 +193,19 @@ def current_names(weights):
 class CausalGatedConv(nn.Module):
     """A token mixer without attention: each channel of the values is mixed with its last eight values, spaced by a
     dilation that grows with depth, and with eight exponentially decaying averages of all its earlier values, as one
-    causal kernel applied by FFT; a sigmoid gate of the input scales the result."""
+    causal kernel applied by FFT; a sigmoid gate of the input scales the result. The averages' decay rates are each
+    channel's own, or with shared_decays the same eight for every channel."""
 
     def __init__(self, config, layer_idx):
         super().__init__()
         self.dilation = min(8 ** layer_idx, 32)
-        hidden = 3 * config.n_embd // 4
+        hidden = config.conv_hidden or 3 * config.n_embd // 4
         self.c_q = nn.Linear(config.n_embd, hidden, bias=False)
         self.c_v = nn.Linear(config.n_embd, hidden, bias=False)
         self.c_proj = nn.Linear(hidden, config.n_embd, bias=False)
         self.temporal = nn.Parameter(torch.empty(8, hidden))  # the weights of the lags 7, 6, ..., 0 dilations back
         self.average_weights = nn.Parameter(torch.empty(8, hidden))
-        self.decay_logits = nn.Parameter(torch.empty(8, hidden))
+        self.decay_logits = nn.Parameter(torch.empty(8, 1 if config.shared_decays else hidden))
 
     def forward(self, x, ve, cos_sin=None, window=None):
         gate = torch.sigmoid(self.c_q(x))
@@ -196,8 +216,11 @@ class CausalGatedConv(nn.Module):
         T = values.size(-1)
         decay = 0.9999 * self.decay_logits.sigmoid()
         positions = torch.arange(T, device=x.device, dtype=x.dtype)
-        kernel = ((1 - decay).unsqueeze(-1) * decay.unsqueeze(-1).pow(positions)
-                  * self.average_weights.unsqueeze(-1)).sum(0)
+        if decay.size(1) == 1:  # the same eight averages for every channel, each channel weighing them its own way
+            kernel = self.average_weights.T @ ((1 - decay) * decay.pow(positions))
+        else:
+            kernel = ((1 - decay).unsqueeze(-1) * decay.unsqueeze(-1).pow(positions)
+                      * self.average_weights.unsqueeze(-1)).sum(0)
         lags = torch.arange(self.temporal.size(0) - 1, -1, -1, device=x.device) * self.dilation
         active = lags < T
         kernel = kernel.index_add(-1, lags[active], self.temporal[active].T)
@@ -274,6 +297,13 @@ class GPT(nn.Module):
             "h": nn.ModuleList([Block(config, i) for i in range(config.n_layer)]),
         })
         self.lm_head = HierarchicalHead(config.n_embd, config.vocab_size, config.head_group)
+        # Hashed tables of token pairs (the token before and the token), one after another in one table: each gives
+        # its share of the features that are added to the token's embedding before it is normalized. They start at
+        # zero and their gradients are sparse.
+        if config.pair_buckets and config.n_embd % len(config.pair_buckets):
+            raise ValueError(f"{len(config.pair_buckets)} tables of token pairs do not divide {config.n_embd}")
+        self.pairs = (nn.Embedding(sum(config.pair_buckets), config.n_embd // len(config.pair_buckets), sparse=True)
+                      if config.pair_buckets else None)
         # Hashed n-gram tables, added to the normalized input embedding. Their gradients are sparse, so that an update
         # reads and writes only the rows a batch used, and they start at zero, so that adding them to a trained model
         # leaves its predictions unchanged. Tables narrower than the model reach it through a learned projection.
@@ -321,6 +351,8 @@ class GPT(nn.Module):
             torch.nn.init.zeros_(block.mlp.c_proj.weight)
         for table in self.ngrams:
             torch.nn.init.zeros_(table.weight)
+        if self.pairs is not None:
+            torch.nn.init.zeros_(self.pairs.weight)
         if self.match_rows is not None:
             torch.nn.init.zeros_(self.match_rows.weight)
         if self.state_tables is not None:
@@ -343,6 +375,7 @@ class GPT(nn.Module):
         """Estimated FLOPs per token (forward and backward), counting the head's two active parts."""
         excluded = (self.transformer.wte.weight.numel() + sum(ve.weight.numel() for ve in self.value_embeds.values())
                     + sum(table.weight.numel() for table in self.ngrams)
+                    + (self.pairs.weight.numel() if self.pairs is not None else 0)
                     + (self.match_rows.weight.numel() if self.match_rows is not None else 0)
                     + (self.state_tables.rows.weight.numel() if self.state_tables is not None else 0)
                     + self.resid_lambdas.numel() + self.x0_lambdas.numel()
@@ -353,11 +386,11 @@ class GPT(nn.Module):
         return 6 * (sum(p.numel() for p in self.parameters()) - excluded) + attn
 
     def dense_parameters(self):
-        """Every parameter but the tables, which have their own sparse optimizer."""
-        return [p for name, p in self.named_parameters() if not name.startswith(TABLES)]
+        """Every parameter but the tables, whose gradients are sparse."""
+        return [p for name, p in self.named_parameters() if not name.startswith(SPARSE)]
 
     def setup_optimizer(self, unembedding_lr, embedding_lr, matrix_lr, weight_decay, adam_betas, scalar_lr,
-                        router_lr_scale=1.0):
+                        router_lr_scale=1.0, equilibrate=False):
         scale = (self.config.n_embd / 768) ** -0.5  # AdamW learning rates scale with 1/sqrt(width), tuned at 768
         adam = dict(kind="adamw", betas=adam_betas, eps=1e-10, weight_decay=0.0)
         if router_lr_scale == 1.0:  # one group for the head, as in the checkpoints made before the router's own rate
@@ -369,6 +402,8 @@ class GPT(nn.Module):
         decays = [p for name, p in self.transformer.h.named_parameters() if name.endswith("decay_logits")]
         groups = head + [
             dict(adam, params=list(self.transformer.wte.parameters()), lr=embedding_lr * scale),
+            *([dict(adam, kind="sparse_adam", params=[self.pairs.weight], lr=embedding_lr * scale)]
+              if self.pairs is not None else []),
             dict(adam, params=list(self.value_embeds.parameters()), lr=embedding_lr * scale),
             dict(adam, params=[self.resid_lambdas] + decays, lr=scalar_lr * 0.01),
             dict(adam, params=[self.x0_lambdas], lr=scalar_lr, betas=(0.96, 0.95)),
@@ -378,8 +413,9 @@ class GPT(nn.Module):
             matrices.append(self.ngram_proj.weight)
         for shape in sorted({p.shape for p in matrices}):
             groups.append(dict(kind="muon", params=[p for p in matrices if p.shape == shape], lr=matrix_lr,
-                               momentum=0.95, ns_steps=5, beta2=0.80, weight_decay=weight_decay))
-        assert sum(len(group["params"]) for group in groups) == len(self.dense_parameters())
+                               momentum=0.95, ns_steps=5, beta2=0.80, weight_decay=weight_decay,
+                               equilibrate=equilibrate))
+        assert sum(len(group["params"]) for group in groups) == len(self.dense_parameters()) + (self.pairs is not None)
         optimizer = MuonAdamW(groups)
         for group in optimizer.param_groups:
             group["initial_lr"] = group["lr"]
@@ -390,7 +426,10 @@ class GPT(nn.Module):
         they add is in them."""
         B, T = idx.size()
         cos_sin = self.cos[:, :T], self.sin[:, :T]
-        x = norm(self.transformer.wte(idx))
+        x = self.transformer.wte(idx)
+        if self.pairs is not None:
+            x = x + self.pairs(pair_rows(idx, self.config.pair_buckets, self.config.vocab_size)).flatten(-2)
+        x = norm(x)
         added = [table(ngram_rows(idx, order, self.config.ngram_rows, self.config.vocab_size))
                  for order, table in zip(self.config.ngram_orders, self.ngrams)]
         if self.match_rows is not None:
@@ -426,10 +465,13 @@ polar_express_coeffs = [
 
 
 def muon_step_fused(stacked_grads, stacked_params, momentum_buffer, second_momentum_buffer,
-                    momentum, lr, wd, beta2, ns_steps, red_dim):
+                    momentum, lr, wd, beta2, ns_steps, red_dim, equilibrate=False):
     momentum_buffer.lerp_(stacked_grads, 1 - momentum)  # Nesterov momentum
     g = stacked_grads.lerp_(momentum_buffer, momentum)
-    X = g / (g.norm(dim=(-2, -1), keepdim=True) * 1.02 + 1e-6)  # polar express orthogonalization
+    X = g
+    if equilibrate:  # every row scaled to the norm that the rows have on average
+        X = g * (g.norm(dim=(-2, -1), keepdim=True) / g.size(-2) ** 0.5 / g.norm(dim=-1, keepdim=True).clamp_min(1e-6))
+    X = X / (X.norm(dim=(-2, -1), keepdim=True) * 1.02 + 1e-6)  # polar express orthogonalization
     if g.size(-2) > g.size(-1):
         for a, b, c in polar_express_coeffs[:ns_steps]:
             A = X.mT @ X
@@ -451,7 +493,8 @@ def muon_step_fused(stacked_grads, stacked_params, momentum_buffer, second_momen
 
 
 class MuonAdamW(torch.optim.Optimizer):
-    """Muon for the block matrices, AdamW (the fused CPU kernel) for everything else."""
+    """Muon for the block matrices, Adam on the rows a batch used for the tables of token pairs, and AdamW (the fused
+    CPU kernel) for everything else."""
 
     def __init__(self, param_groups):
         super().__init__(param_groups, defaults={})
@@ -475,6 +518,20 @@ class MuonAdamW(torch.optim.Optimizer):
               beta1=group["betas"][0], beta2=group["betas"][1], lr=group["lr"],
               weight_decay=group["weight_decay"], eps=group["eps"], maximize=False)
 
+    def _step_sparse_adam(self, group):
+        for p in group["params"]:
+            if p.grad is None:
+                continue
+            state = self.state[p]
+            if not state:
+                state["step"] = 0
+                state["exp_avg"] = torch.zeros_like(p)
+                state["exp_avg_sq"] = torch.zeros_like(p)
+            state["step"] += 1
+            sparse_adam([p], [p.grad], [state["exp_avg"]], [state["exp_avg_sq"]], [state["step"]],
+                        beta1=group["betas"][0], beta2=group["betas"][1], lr=group["lr"], eps=group["eps"],
+                        maximize=False)
+
     def _step_muon(self, group):
         params = group["params"]
         p = params[0]
@@ -490,7 +547,8 @@ class MuonAdamW(torch.optim.Optimizer):
         stacked_params = torch.stack(params)
         muon_step_fused(stacked_grads, stacked_params, state["momentum_buffer"], state["second_momentum_buffer"],
                         group["momentum"], group["lr"] * max(1.0, shape[-2] / shape[-1]) ** 0.5,
-                        group["weight_decay"], group["beta2"], group["ns_steps"], red_dim)
+                        group["weight_decay"], group["beta2"], group["ns_steps"], red_dim,
+                        group.get("equilibrate", False))  # a checkpoint from before this choice has none
         torch._foreach_copy_(params, list(stacked_params.unbind(0)))
 
     @torch.no_grad()
@@ -498,5 +556,7 @@ class MuonAdamW(torch.optim.Optimizer):
         for group in self.param_groups:
             if group["kind"] == "adamw":
                 self._step_adamw(group)
+            elif group["kind"] == "sparse_adam":
+                self._step_sparse_adam(group)
             else:
                 self._step_muon(group)

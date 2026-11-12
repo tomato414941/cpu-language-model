@@ -1,3 +1,4 @@
+import argparse
 import math
 
 import pytest
@@ -6,7 +7,7 @@ import torch.nn.functional as F
 
 from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
-from learn import batch_losses, keep, load_scored, next_point, parse_mix, save_scored
+from learn import batch_losses, build, keep, load_scored, next_point, parse_mix, save_scored
 from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, mix, part_outputs
 from score import point_parts
@@ -91,11 +92,12 @@ def test_a_points_parts_are_built_by_name_and_its_corpus_indexes_are_those_given
 def test_a_point_gives_back_the_weights_it_scored(tmp_path, shared):
     torch.manual_seed(0)
     model = GPT(GPTConfig(sequence_len=64, vocab_size=64, n_layer=2, n_embd=32, short_window=8, train_length=16,
-                          head_group=16, ngram_orders=(2,), ngram_rows=128))
+                          head_group=16, ngram_orders=(2,), ngram_rows=128, pair_buckets=(61, 67)))
     model.init_weights()
     part = PARTS["match"](64, 0)
     with torch.no_grad():
         model.ngrams[0].weight.normal_()  # tables and counts that the run has learned
+        model.pairs.weight.normal_()
     part.hits += 2
     part.trials += 3
     torch.save(dict(model=model.state_dict(), part_states={part.name: part.state_dict()}), tmp_path / "checkpoint.pt")
@@ -104,6 +106,7 @@ def test_a_point_gives_back_the_weights_it_scored(tmp_path, shared):
             parameter.add_(1.0)
         if not shared:  # and a cooldown trains the tables and counts on as well
             model.ngrams[0].weight.add_(1.0)
+            model.pairs.weight.add_(1.0)
             part.hits += 1
     save_scored(tmp_path, model, [part], Gate(32, [part]), shared=shared, kind="ours", hours=1.0, cooldown=0.0)
     saved = load_scored(tmp_path)
@@ -111,6 +114,15 @@ def test_a_point_gives_back_the_weights_it_scored(tmp_path, shared):
     assert saved["model"].keys() == model.state_dict().keys()
     assert all(torch.equal(saved["model"][name], value) for name, value in model.state_dict().items())
     assert torch.equal(saved["part_states"]["match"]["hits"], part.hits)
+
+
+def test_the_later_hybrids_recipe_builds_a_model_of_the_loops_size():
+    settings = dict(width=256, layers=4, window_pattern=None, long_window=0, ngram_orders=[], ngram_rows=0,
+                    ngram_width=0, match_table=0, state_heads=0, state_keys=256, state_dims=16)
+    model = build("hybrid-pairs", 8192, argparse.Namespace(**settings))
+    weights = list(model.parameters())
+    assert (sum(weight.numel() for weight in weights), len(weights)) == (75_792_408, 51)  # as dfc078c reports
+    assert model.config.n_head == 1 and model.windows == [1024] * 4
 
 
 def test_the_original_model_caps_its_logits_and_its_two_outputs_agree():

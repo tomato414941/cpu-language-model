@@ -1,9 +1,10 @@
 import pytest
 import torch
 
-from gpt import GPT, GPTConfig, current_names
+from gpt import GPT, CausalGatedConv, GPTConfig, current_names, muon_step_fused, pair_rows
 
 HYBRID = dict(n_layer=4, attention_dim=24, mixers="CACA", mlp="swiglu")
+PAIRS = dict(HYBRID, mlp_hidden=16, conv_hidden=16, shared_decays=True, pair_buckets=(61, 67))
 
 
 def tiny(**changes):
@@ -18,10 +19,12 @@ def tiny(**changes):
             if hasattr(block.attn, "average_weights"):
                 block.attn.average_weights.normal_(0, 0.5)
                 block.attn.temporal.normal_(0, 0.5)
+        if model.pairs is not None:
+            model.pairs.weight.normal_(0, 0.5)
     return model
 
 
-@pytest.mark.parametrize("changes", [{}, HYBRID], ids=["attention", "hybrid"])
+@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS], ids=["attention", "hybrid", "hybrid-pairs"])
 def test_the_head_gives_a_distribution_whose_loss_matches_the_training_loss(changes):
     model = tiny(**changes)
     x = torch.randint(0, 64, (2, 40))
@@ -32,14 +35,14 @@ def test_the_head_gives_a_distribution_whose_loss_matches_the_training_loss(chan
     assert torch.allclose(model(x, y, reduction="none").view(2, 40), picked, atol=1e-5)
 
 
-@pytest.mark.parametrize("changes", [{}, HYBRID], ids=["attention", "hybrid"])
+@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS], ids=["attention", "hybrid", "hybrid-pairs"])
 def test_long_inputs_read_in_chunks_give_the_same_predictions_as_short_ones(changes):
     model = tiny(**changes)
     x = torch.randint(0, 64, (1, 40))
     assert torch.allclose(model(x)[:, :16], model(x[:, :16]), atol=1e-5)
 
 
-@pytest.mark.parametrize("changes", [{}, HYBRID], ids=["attention", "hybrid"])
+@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS], ids=["attention", "hybrid", "hybrid-pairs"])
 def test_each_prediction_reads_only_the_tokens_before_it(changes):
     model = tiny(**changes)
     x = torch.randint(0, 64, (2, 40))
@@ -79,3 +82,63 @@ def test_weights_saved_under_a_parameters_earlier_name_load_under_its_name_now()
     loaded.load_state_dict(current_names(saved))
     x = torch.randint(0, 64, (2, 40))
     assert torch.equal(loaded(x), model(x))
+
+
+def test_a_pair_of_tokens_gets_the_same_rows_wherever_it_occurs_one_in_each_table():
+    tokens = torch.tensor([[5, 7, 9, 5, 7, 9]])
+    rows = pair_rows(tokens, (61, 67), 64)
+    assert rows.shape == (1, 6, 2)
+    assert torch.equal(rows[0, 1], rows[0, 4]) and torch.equal(rows[0, 2], rows[0, 5])
+    assert not torch.equal(rows[0, 0], rows[0, 3])  # (pad, 5) against (9, 5)
+    assert rows[..., 0].max() < 61 and 61 <= rows[..., 1].min() and rows[..., 1].max() < 61 + 67
+
+
+def test_tables_of_token_pairs_start_silent_and_learn_in_the_rows_that_a_batch_used():
+    torch.manual_seed(0)
+    model = GPT(GPTConfig(sequence_len=64, vocab_size=64, n_embd=32, short_window=8, train_length=16, head_group=16,
+                          **PAIRS))
+    model.init_weights()
+    assert tuple(model.pairs.weight.shape) == (61 + 67, 16) and not model.pairs.weight.any()
+    optimizer = model.setup_optimizer(unembedding_lr=0.004, embedding_lr=0.3, matrix_lr=0.02, weight_decay=0.0,
+                                      adam_betas=(0.8, 0.95), scalar_lr=0.5, router_lr_scale=2.0, equilibrate=True)
+    x = torch.tensor([[1, 2, 3, 1, 2, 3, 4, 5]])
+    first = model(x[:, :-1], x[:, 1:]).item()
+    for _ in range(30):
+        model(x[:, :-1], x[:, 1:]).backward()
+        optimizer.step()
+        model.zero_grad(set_to_none=True)
+    assert model(x[:, :-1], x[:, 1:]).item() < first - 0.5
+    used = pair_rows(x[:, :-1], (61, 67), 64).unique()
+    changed = model.pairs.weight.detach().abs().sum(1).nonzero()[:, 0]
+    assert torch.equal(changed, used)
+
+
+def test_a_convolution_whose_channels_share_their_decay_rates_mixes_as_one_with_those_rates_in_every_channel():
+    torch.manual_seed(0)
+    settings = dict(sequence_len=64, vocab_size=64, n_embd=32, conv_hidden=16)
+    shared = CausalGatedConv(GPTConfig(**settings, shared_decays=True), 0)
+    each = CausalGatedConv(GPTConfig(**settings), 0)
+    assert tuple(shared.decay_logits.shape) == (8, 1) and tuple(each.decay_logits.shape) == (8, 16)
+    with torch.no_grad():
+        for parameter in shared.parameters():
+            parameter.normal_(0, 0.5)
+        each.load_state_dict({name: value.expand(8, 16) if name == "decay_logits" else value
+                              for name, value in shared.state_dict().items()})
+    x = torch.randn(2, 40, 32)
+    assert torch.allclose(shared(x, None), each(x, None), atol=1e-5)
+
+
+@pytest.mark.parametrize("equilibrate", [True, False], ids=["rows at one norm", "rows as they are"])
+def test_muon_with_its_momentums_rows_at_one_norm_steps_the_same_whatever_the_size_of_each_row(equilibrate):
+    torch.manual_seed(0)
+    gradient = torch.randn(1, 6, 4)
+    scaled = gradient * torch.tensor([1.0, 100.0, 0.01, 1.0, 10.0, 1.0])[None, :, None]
+
+    def stepped(gradients):
+        weights = torch.zeros(1, 6, 4)
+        muon_step_fused(gradients.clone(), weights, torch.zeros(1, 6, 4), torch.zeros(1, 6, 1), momentum=0.85,
+                        lr=0.1, wd=0.0, beta2=0.8, ns_steps=5, red_dim=-1, equilibrate=equilibrate)
+        return weights
+
+    assert torch.allclose(stepped(gradient), stepped(scaled), atol=1e-5) == equilibrate
+

@@ -2,8 +2,9 @@
 
 --model ours trains the line's own model (gpt.py: the short-run loop's best recipe, commit ec63ff0, with optional
 n-gram tables and parts); --model hybrid, the same with the loop's later best model (7b4429f: gated causal
-convolutions between the attention layers); --model original trains karpathy/autoresearch's model as it is
-(original.py), the baseline.
+convolutions between the attention layers); --model hybrid-pairs, with its best model after that (dfc078c: narrower
+layers, hashed tables of token pairs in the input, rows of 1,024 and 16,384 tokens per update; give it --width 256);
+--model original trains karpathy/autoresearch's model as it is (original.py), the baseline.
 --mix chooses the training data: sources taken in turn, each as many times as its weight.
 
 The learning rates stay at their peak, so a run can stop and go on any number of times: training for an hour and then
@@ -41,7 +42,7 @@ import olmes_measure
 import torch
 
 from corpus_index_server import open_corpus_index
-from gpt import GPT, GPTConfig, TABLES, current_names
+from gpt import GPT, GPTConfig, SPARSE, TABLES, current_names
 from olmes import RC_SUITES, SELECTION, SUITES
 from olmes import evaluate as evaluate_olmes
 from original import OriginalConfig, OriginalGPT
@@ -62,6 +63,19 @@ RECIPES = {
                    batch=16, length=256, accumulation=2, momentum=lambda step: 0.85,
                    architecture=lambda width: dict(attention_dim=3 * width // 4, mixers="CACA", mlp="swiglu",
                                                    short_window=256)),
+    # the loop's best run at dfc078c: MLPs and convolutions half as wide as the model, a convolution's channels
+    # sharing their decay rates, four hashed tables of token pairs in the input, one attention head, Muon with its
+    # momentum's rows at one norm; rows of 1,024 with a window as long, 16,384 tokens per update. (The loop's run
+    # reads rows of 256 for its first half and lowers its rates to zero over its second: here --length and
+    # --cooldown do that.)
+    "hybrid-pairs": dict(learning=dict(embedding_lr=0.3, unembedding_lr=0.004, matrix_lr=0.08, scalar_lr=0.5,
+                                       weight_decay=0.2, adam_betas=(0.8, 0.95), router_lr_scale=2.0,
+                                       equilibrate=True),
+                         batch=4, length=1024, accumulation=4, momentum=lambda step: 0.85, head_width=256,
+                         architecture=lambda width: dict(attention_dim=3 * width // 4, mixers="CACA", mlp="swiglu",
+                                                         mlp_hidden=width // 2, conv_hidden=width // 2,
+                                                         shared_decays=True, short_window=1024,
+                                                         pair_buckets=(262336, 263104, 264128, 264512))),
     # karpathy/autoresearch's: rows of 2,048 as there, but 8,192 tokens per update instead of 524,288
     "original": dict(learning=dict(embedding_lr=0.6, unembedding_lr=0.004, matrix_lr=0.04, scalar_lr=0.5,
                                    weight_decay=0.2, adam_betas=(0.8, 0.95)),
@@ -162,7 +176,7 @@ def save_scored(point, model, parts, gate, shared, **settings):
     weights = model.state_dict()
     states = {part.name: part.state_dict() for part in parts if hasattr(part, "state_dict")}
     if shared:
-        weights = {name: value for name, value in weights.items() if not name.startswith(TABLES)}
+        weights = {name: value for name, value in weights.items() if not name.startswith(SPARSE)}
         states = {}
     torch.save(dict(settings, config=dataclasses.asdict(model.config), model=weights, parts=[p.name for p in parts],
                     gate=gate.state_dict(), part_states=states, shared=shared), os.path.join(point, "scored.pt"))
@@ -200,7 +214,7 @@ def load_scored(point):
     saved = torch.load(os.path.join(point, "scored.pt"), weights_only=False, mmap=True)
     if saved.get("shared"):
         checkpoint = torch.load(os.path.join(point, "checkpoint.pt"), weights_only=False, mmap=True)
-        tables = {name: value for name, value in checkpoint["model"].items() if name.startswith(TABLES)}
+        tables = {name: value for name, value in checkpoint["model"].items() if name.startswith(SPARSE)}
         saved["model"] = {**tables, **saved["model"]}
         saved["part_states"] = checkpoint.get("part_states", {})
     saved["model"] = current_names(saved["model"])
@@ -227,7 +241,8 @@ def next_point(eval_at, every, after):
 def build(name, vocab, args, bos=0):
     recipe = RECIPES[name]
     if name != "original":
-        heads = max(1, args.width // 128)  # heads of 128 dimensions, one head below that
+        # heads of 128 dimensions of the model's width (or as wide as the recipe says), one head below that
+        heads = max(1, args.width // recipe.get("head_width", 128))
         architecture = recipe.get("architecture", lambda width: {})(args.width)
         if args.window_pattern:
             architecture.update(window_pattern=args.window_pattern, long_window=args.long_window)
@@ -387,7 +402,7 @@ def main():
               + (f", with new tables {added}" if added else ""), flush=True)
     # the weights that --only leaves out, with the values that they keep
     held = [(parameter, parameter.detach().clone()) for name, parameter in model.named_parameters()
-            if args.only and not name.startswith(TABLES) and not name.startswith(tuple(args.only))]
+            if args.only and not name.startswith(SPARSE) and not name.startswith(tuple(args.only))]
     if args.only:
         learning = sum(parameter.numel() for parameter in dense) - sum(value.numel() for _, value in held)
         print(f"only {' '.join(args.only)} learn among the layers: {learning:,} weights", flush=True)
@@ -399,7 +414,7 @@ def main():
                                    commit=commit, host=platform.node(), cpu=cpu, torch=torch.__version__,
                                    step=state["step"], hours=state["seconds"] / 3600)) + "\n")
     print(f"{args.model}: {sum(p.numel() for p in dense):,} dense parameters, "
-          f"{sum(table.weight.numel() for table in tables.values()):,} in tables; "
+          f"{sum(p.numel() for name, p in model.named_parameters() if name.startswith(SPARSE)):,} in tables; "
           f"{model.estimate_flops(args.length or recipe['length']):.3e} FLOPs per token", flush=True)
 
     sources = parse_mix(args.mix)

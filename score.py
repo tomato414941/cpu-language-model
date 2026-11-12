@@ -47,6 +47,7 @@ def load_point(point, data="data", names=None, corpus_indexes=()):
     config = dict(saved["config"])
     if saved["kind"] != "original":
         config["ngram_orders"] = tuple(config["ngram_orders"])
+        config["pair_buckets"] = tuple(config.get("pair_buckets", ()))
         model = GPT(GPTConfig(**config))
     else:
         model = OriginalGPT(OriginalConfig(**config))
