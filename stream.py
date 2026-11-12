@@ -45,12 +45,12 @@ def read_stories(path, block=1 << 24, separator="<|endoftext|>"):
 
 class Documents:
     """The documents of some files, endlessly in file order, without those that `leave_out` tells (a function of a
-    document's text); `consumed` counts those handed out."""
+    document's text, or with `many`, of a list of documents' texts at once); `consumed` counts those handed out."""
 
-    def __init__(self, paths, read, skip=0, leave_out=None):
+    def __init__(self, paths, read, skip=0, leave_out=None, many=False):
         if not paths:
             raise FileNotFoundError("a source has no files")
-        self.paths, self.read, self.leave_out = list(paths), read, leave_out
+        self.paths, self.read, self.leave_out, self.many = list(paths), read, leave_out, many
         self.documents = self._all()
         for _ in range(skip):
             next(self.documents)
@@ -58,10 +58,14 @@ class Documents:
 
     def once(self):
         """The documents of every file, once."""
-        for path in self.paths:
-            for text in self.read(path):
-                if self.leave_out is None or not self.leave_out(text):
-                    yield text
+        texts = (text for path in self.paths for text in self.read(path))
+        if self.leave_out is None:
+            yield from texts
+        elif not self.many:
+            yield from (text for text in texts if not self.leave_out(text))
+        else:
+            while chunk := list(itertools.islice(texts, 4096)):
+                yield from (text for text, left_out in zip(chunk, self.leave_out(chunk)) if not left_out)
 
     def _all(self):
         while True:
@@ -75,19 +79,23 @@ class Documents:
         return [next(self) for _ in range(count)]
 
 
-def source(data, name, skip=0, whole=False):
+def source(data, name, skip=0, whole=False, workers=0):
     """A training source's documents: fineweb-edu (without its held-out shard), common-pile, tinystories, or any of
     the sources kept as parquet files with a text column (finemath-4plus, finemath-3plus, infiwebmath-4plus,
     cosmopedia-v2). Those that overlap the evaluation are left out, as the data directory's artifact tells them
-    (overlap.OVERLAP), unless the source is asked for `whole`."""
+    (overlap.OVERLAP), unless the source is asked for `whole`; with `workers`, so many processes tell them, for a
+    reader that takes documents faster than one process tells them."""
     directory = Path(data) / name
-    leave_out = None if whole else overlap.load(Path(data) / overlap.OVERLAP).holds
+    found = None if whole else overlap.load(Path(data) / overlap.OVERLAP)
+    leave_out = None if whole else found.among(workers) if workers else found.holds
     if name == "common-pile":
-        return Documents(sorted(directory.glob("stack-edu-*.json.gz")), read_json_lines, skip, leave_out)
-    if name == "tinystories":
-        return Documents(sorted(directory.glob("TinyStoriesV2-GPT4-train.txt")), read_stories, skip, leave_out)
-    paths = [path for path in sorted(directory.glob("*.parquet")) if path.name != HELD_OUT.get(name)]
-    return Documents(paths, read_parquet, skip, leave_out)
+        paths, read = sorted(directory.glob("stack-edu-*.json.gz")), read_json_lines
+    elif name == "tinystories":
+        paths, read = sorted(directory.glob("TinyStoriesV2-GPT4-train.txt")), read_stories
+    else:
+        paths = [path for path in sorted(directory.glob("*.parquet")) if path.name != HELD_OUT.get(name)]
+        read = read_parquet
+    return Documents(paths, read, skip, leave_out, many=bool(workers) and not whole)
 
 
 def held_out(data):

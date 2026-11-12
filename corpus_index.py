@@ -130,7 +130,7 @@ def collect(data, takes, tokenizer, batch=1024, skips=None):
     text = np.empty(int(sum(takes.values())), dtype=np.uint16)
     end, taken = len(text), {}
     for name, count in takes.items():
-        documents, used, read = source(data, name), 0, 0
+        documents, used, read = source(data, name, workers=processors()), 0, 0
         skipped = (skips or {}).get(name, 0)
         texts = itertools.islice(documents.once(), skipped, None)
         full = False

@@ -22,6 +22,7 @@ import argparse
 import gzip
 import itertools
 import json
+import multiprocessing
 import re
 import tempfile
 import unicodedata
@@ -126,6 +127,22 @@ class Overlap:
     def holds(self, text):
         """Whether a document overlaps the evaluation."""
         return self.holds_question(text) or self.holds_paragraph(text)
+
+    def among(self, workers):
+        """A function that tells of each of some documents whether it overlaps the evaluation, the documents divided
+        among so many processes: for reading billions of tokens, as a corpus index does. The processes are forked
+        here, with what this holds, and stay for as long as the function does."""
+        global FORKED
+        FORKED = self
+        pool = multiprocessing.get_context("fork").Pool(workers)
+        return lambda texts: pool.map(_holds, texts, chunksize=max(1, len(texts) // (4 * workers)))
+
+
+FORKED = None  # what the processes of `among` tell by, which they take with them when they are forked
+
+
+def _holds(text):
+    return FORKED.holds(text)
 
 
 def make(out, requests, texts):

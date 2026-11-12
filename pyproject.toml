@@ -31,3 +31,5 @@ explicit = true
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+# a test's process has torch's threads when it forks the processes that tell overlapping documents; they use none
+filterwarnings = ["ignore:This process .* is multi-threaded, use of fork:DeprecationWarning"]
