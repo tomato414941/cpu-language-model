@@ -5,6 +5,9 @@ keeps, at every position of every window, the log-probability that the model and
 follows, with the gate's log-weights. `score` scores ways of mixing them with olmes-measure's own formulas: the gate
 as trained (the point's own scores), and mixers that go on learning while they read each window, as PAQ's mixers do.
 A window's positions before its answer are its question, so a mixer learns from them which predictor to trust.
+`record` reads Paloma's text as well (paloma.py: the part of it that the line reads, each document in rows of
+EVAL_LENGTH tokens that are scored whole), so that a scoring gives the eleven categories that judge a configuration:
+five of what it answers, from the suites, and six of what it reads.
 `record` also keeps continuous caches as further predictors (Grave et al.'s continuous cache over the model's final
 hidden states), which the gate never saw; mixers give them a prior weight. `corpus-index` predicts the same positions
 with corpus indexes (corpus_index.py) under a few settings, and `score` then scores each of their predictions beside
@@ -41,6 +44,9 @@ import torch
 from corpus_index_server import name_of, open_corpus_index
 from learn import EVAL_LENGTH
 from olmes import ANSWERED, SELECTION, SUITES, answered
+from paloma import ALIAS, READ, SAMPLE, bits_per_byte
+from paloma import categories as read_categories
+from paloma import rows as text_rows
 from parts import continuous_cache, part_outputs
 from tokenizer import Tokenizer
 
@@ -66,11 +72,20 @@ def task_rows(encode, bos, groups, metrics, tasks, suites):
     return rows
 
 
-def window_batches(encode, bos, selection, context=EVAL_LENGTH, batch_tokens=4096, suites=SUITES):
-    """The windows of the suites' questions in batches, each task's longest first: (task, inputs, targets, windows),
-    a window being (row, start, end, the answer's first position) in its row's tokens."""
+def read_rows(encode, bos, selection, context, suites, text=None):
+    """What is read, as (its name, its rows): every bits-per-byte task of the suites, and then each domain of `text`,
+    an artifact of Paloma's text (paloma.rows), if one is given."""
     groups, metrics, tasks = olmes_measure.read_selection(selection)
-    for alias, rows in task_rows(encode, bos, groups, metrics, tasks, suites).items():
+    yield from task_rows(encode, bos, groups, metrics, tasks, suites).items()
+    if text:
+        yield from text_rows(text, encode, bos, context)
+
+
+def window_batches(encode, bos, selection, context=EVAL_LENGTH, batch_tokens=4096, suites=SUITES, text=None):
+    """The windows of the suites' questions, and of `text`'s rows if it is given, in batches, each task's or
+    domain's longest first: (task or domain, inputs, targets, windows), a window being (row, start, end, the
+    answer's first position) in its row's tokens. A row of text is one window that is all answer."""
+    for alias, rows in read_rows(encode, bos, selection, context, suites, text):
         cut = sorted(((index, *window) for index, (tokens, answer) in enumerate(rows)
                       for window in olmes_measure.windows(len(tokens) - 1, answer, context)),
                      key=lambda window: window[2] - window[1], reverse=True)
@@ -88,29 +103,39 @@ def window_batches(encode, bos, selection, context=EVAL_LENGTH, batch_tokens=409
             yield alias, inputs, targets, batch
 
 
-def record(mixture, encode, bos, selection, context=EVAL_LENGTH, batch_tokens=4096, suites=SUITES, sharpness=()):
+def record(mixture, encode, bos, selection, context=EVAL_LENGTH, batch_tokens=4096, suites=SUITES, sharpness=(),
+           text=None, token_bytes=None):
     """The predictors' log-probabilities and the gate's log-weights at every position of every window of the suites'
-    questions: (N, P) tensors, with each task's windows as rows of (row, offset, length, answer's first position)."""
-    log_probs, log_weights, windows, offset = [], [], {}, 0
-    for alias, inputs, targets, batch in window_batches(encode, bos, selection, context, batch_tokens, suites):
+    questions: (N, P) tensors, with each task's windows as rows of (row, offset, length, answer's first position).
+    With `text`, an artifact of Paloma's text, the same of its rows, each domain's under its alias, with the bytes of
+    each row's scored tokens (`bytes`, from `token_bytes`, each token's) and the artifact's name (`text`)."""
+    log_probs, log_weights, windows, sizes, offset = [], [], {}, {}, 0
+    for alias, inputs, targets, batch in window_batches(encode, bos, selection, context, batch_tokens, suites, text):
         lp, lw = components(mixture, inputs, targets, sharpness)
         for line, (index, start, end, first) in enumerate(batch):
             log_probs.append(lp[line, :end - start].float())
             log_weights.append(lw[line, :end - start].float())
             windows.setdefault(alias, []).append((index, offset, end - start, first - start))
             offset += end - start
+            if alias.startswith(ALIAS):  # a row of text, read in this one window
+                sizes.setdefault(alias, {})[index] = int(token_bytes[targets[line, :end - start]].sum())
     names = ["model"] + list(mixture.names) + [f"continuous cache {s:g}" for s in sharpness]
+    read = {} if not text else dict(text=os.path.basename(os.path.normpath(text)), bytes={
+        alias: torch.tensor([rows[index] for index in range(len(rows))]) for alias, rows in sizes.items()})
     return dict(names=names, context=context,
                 windows={alias: torch.tensor(kept, dtype=torch.long) for alias, kept in windows.items()},
-                log_probs=torch.cat(log_probs), log_weights=torch.cat(log_weights))
+                log_probs=torch.cat(log_probs), log_weights=torch.cat(log_weights), **read)
 
 
 def predict_again(recording, predict, encode, bos, selection, batch_tokens=4096, suites=SUITES):
     """What `predict(inputs, targets, model)` gives at every position of a recording, in the recording's order: (N, R)
-    from its (B, T, R). `model` is the model's recorded log-probability of each target, (B, T)."""
+    from its (B, T, R). `model` is the model's recorded log-probability of each target, (B, T). The text that the
+    recording read, if it read one, is read again from the artifact of its name beside the selection."""
     values, offset, lines = [], 0, {}
+    text = os.path.join(os.path.dirname(os.path.normpath(selection)), recording["text"]) if "text" in recording \
+        else None
     for alias, inputs, targets, batch in window_batches(encode, bos, selection, recording["context"], batch_tokens,
-                                                        suites):
+                                                        suites, text):
         model = torch.zeros(inputs.shape)
         line = lines.get(alias, 0)
         for row, (index, start, end, first) in enumerate(batch):
@@ -121,6 +146,8 @@ def predict_again(recording, predict, encode, bos, selection, batch_tokens=4096,
         lines[alias] = line + len(batch)
         predicted = predict(inputs, targets, model)
         values.extend(predicted[row, :end - start].float() for row, (_, start, end, _) in enumerate(batch))
+    if offset != len(recording["log_probs"]):
+        raise ValueError("the recording holds more positions than were read again")
     return torch.cat(values)
 
 
@@ -190,7 +217,8 @@ def side_by_side(recordings, whole=None):
     model's own predictions are read."""
     whole = next(iter(recordings.values())) if whole is None else whole
     for other in recordings.values():
-        if any(not torch.equal(whole["windows"][alias], other["windows"][alias]) for alias in whole["windows"]):
+        if other["windows"].keys() != whole["windows"].keys() or any(
+                not torch.equal(whole["windows"][alias], other["windows"][alias]) for alias in whole["windows"]):
             raise ValueError("the recordings hold other windows")
     models = [recording["log_probs"][:, :1] for recording in recordings.values()]
     return dict(whole, names=[f"{label} model" for label in recordings] + whole["names"][1:],
@@ -244,48 +272,72 @@ def evidence_mixer(rate, keep):
     return mixer
 
 
-def task_totals(recording, alias, mixer, prior=0.0):
-    """Each row's log-likelihood of its answer under `mixer`, summed over the row's windows. The predictors that the
-    gate does not weigh (continuous caches, corpus indexes) start at weight `prior` (one for all, or one for each), the
-    gate's predictors sharing the rest."""
-    windows = recording["windows"][alias].numpy()
-    lengths = windows[:, 2]
-    gated = recording["log_weights"].shape[1]
-    log_probs = np.full((len(windows), lengths.max(), len(recording["names"])), 0.0)
-    log_weights = np.zeros(log_probs.shape)  # past a window's end: uniform, and never counted
-    extra = log_probs.shape[2] - gated
-    priors = np.broadcast_to(np.asarray(prior, dtype=float), (extra,))
+def row_totals(recording, mixer, prior=0.0, positions=1 << 19):
+    """Each row's log-likelihood of its answer under `mixer`, summed over the row's windows: {task or domain: [nats]}.
+    The predictors that the gate does not weigh (continuous caches, corpus indexes) start at weight `prior` (one for
+    all, or one for each), the gate's predictors sharing the rest. A mixer reads each window by itself, so the
+    windows are mixed in batches of about `positions` positions, the longest first, whatever they belong to."""
+    gated, predictors = recording["log_weights"].shape[1], len(recording["names"])
+    priors = np.broadcast_to(np.asarray(prior, dtype=float), (predictors - gated,))
     with np.errstate(divide="ignore", invalid="ignore"):
-        log_weights[..., gated:] = np.log(priors)
+        late = np.log(priors)
         shift = np.log(1.0 - priors.sum())  # what the gate's predictors share, if there are any
-    for line, (_, offset, length, _) in enumerate(windows):
-        log_probs[line, :length] = recording["log_probs"][offset:offset + length].double().numpy()
-        log_weights[line, :length, :gated] = recording["log_weights"][offset:offset + length].double().numpy() + shift
-    failed = ~np.isfinite(log_probs).all(1)  # a predictor that failed in a window is left out of it
-    log_probs = np.where(failed[:, None], 0.0, log_probs)
-    log_weights = np.where(failed[:, None], -np.inf, log_weights)
-    log_weights = log_weights - _logsumexp(log_weights)[..., None]
-    valid = np.arange(lengths.max())[None] < lengths[:, None]
-    mixed = mixer(log_probs, log_weights, valid)
-    totals = np.zeros(windows[:, 0].max() + 1)
-    for line, (row, _, length, first) in enumerate(windows):
-        totals[row] += mixed[line, first:length].sum()
-    return totals.tolist()
+    every = sorted(((alias, *window) for alias, kept in recording["windows"].items() for window in kept.tolist()),
+                   key=lambda window: window[3], reverse=True)
+    totals = {alias: np.zeros(int(kept[:, 0].max()) + 1) for alias, kept in recording["windows"].items()}
+    at = 0
+    while at < len(every):
+        batch = every[at:at + max(1, positions // every[at][3])]
+        at += len(batch)
+        lengths = np.array([length for _, _, _, length, _ in batch])
+        log_probs = np.zeros((len(batch), lengths.max(), predictors))
+        log_weights = np.zeros(log_probs.shape)  # past a window's end: uniform, and never counted
+        log_weights[..., gated:] = late
+        for line, (_, _, offset, length, _) in enumerate(batch):
+            log_probs[line, :length] = recording["log_probs"][offset:offset + length].double().numpy()
+            log_weights[line, :length, :gated] = \
+                recording["log_weights"][offset:offset + length].double().numpy() + shift
+        failed = ~np.isfinite(log_probs).all(1)  # a predictor that failed in a window is left out of it
+        log_probs = np.where(failed[:, None], 0.0, log_probs)
+        log_weights = np.where(failed[:, None], -np.inf, log_weights)
+        log_weights = log_weights - _logsumexp(log_weights)[..., None]
+        valid = np.arange(lengths.max())[None] < lengths[:, None]
+        mixed = mixer(log_probs, log_weights, valid)
+        for line, (alias, row, _, length, first) in enumerate(batch):
+            totals[alias][row] += mixed[line, first:length].sum()
+    return {alias: values.tolist() for alias, values in totals.items()}
+
+
+CATEGORIES = (*ANSWERED, *READ)  # the eleven that judge a configuration
+
+
+def improvement(scores, standing):
+    """The mean of the categories' rates of improvement of `scores` on `standing` ({category: BPB}): what decides
+    whether a candidate takes the standing configuration's place, which it does when this is positive."""
+    return sum(1 - scores[category] / standing[category] for category in CATEGORIES) / len(CATEGORIES)
 
 
 def score_recording(recording, selection, mixer, suites=SUITES, keeps=(None,), prior=0.0, rows=None):
     """The suites' scores under `mixer` ({field: score}), one for each of `keeps`: None for every question, or a
     function of a question's index that tells which questions to count. Of the three suites of SUITES, the scores of
-    the categories of what a model answers (olmes.ANSWERED) come with them. `rows`, a dict, is given each task's
-    questions' log-likelihoods of their answers ({task: [nats]})."""
+    the categories of what a model answers (olmes.ANSWERED) come with them, and of a recording that holds Paloma's
+    text, the categories of what it reads (paloma.READ) come with the scores of every question. `rows`, a dict, is
+    given each task's questions' log-likelihoods of their answers, and each domain's rows' ({task or domain:
+    [nats]})."""
     groups, metrics, tasks = olmes_measure.read_selection(selection)
-    scores = [{} for _ in keeps]
-    for alias in recording["windows"]:
-        questions, totals = tasks[alias], task_totals(recording, alias, mixer, prior)
-        if len(totals) != len(questions):
-            raise ValueError(f"{alias}: {len(totals)} rows for {len(questions)} questions")
+    scores, domains = [{} for _ in keeps], {}
+    for alias, totals in row_totals(recording, mixer, prior).items():
         if rows is not None:
             rows[alias] = totals
+        if alias.startswith(ALIAS):  # a domain of the text: the bits per byte of its rows
+            sizes = recording["bytes"][alias]
+            if len(totals) != len(sizes):
+                raise ValueError(f"{alias}: {len(totals)} rows, and the bytes of {len(sizes)}")
+            domains[alias.removeprefix(ALIAS)] = bits_per_byte(sum(totals), int(sizes.sum()))
+            continue
+        questions = tasks[alias]
+        if len(totals) != len(questions):
+            raise ValueError(f"{alias}: {len(totals)} rows for {len(questions)} questions")
         for keep, kept in zip(keeps, scores):
             chosen = [i for i in range(len(questions)) if keep is None or keep(i)]
             kept[alias] = olmes_measure.task_score(metrics[alias], [questions[i] for i in chosen],
@@ -295,6 +347,9 @@ def score_recording(recording, selection, mixer, suites=SUITES, keeps=(None,), p
              for kept in scores]
     if suites is SUITES:  # the three suites whole: the categories of what a model answers come from their tasks
         found = [{**fields, **answered(groups, kept)} for fields, kept in zip(found, scores)]
+    if domains:
+        read = read_categories(domains)
+        found = [{**fields, **read} if keep is None else fields for fields, keep in zip(found, keeps)]
     return found
 
 
@@ -472,6 +527,9 @@ def main():
     parser.add_argument("--temperatures", type=float, nargs="+", default=[0.8, 0.9, 1.1, 1.25],
                         help="for temperatures: predict with the model's distribution at each of these")
     parser.add_argument("--selection", default=None, help=f"default: data/{SELECTION}")
+    parser.add_argument("--text", default=None,
+                        help=f"for record: the artifact of Paloma's text to read as well, which stays beside the "
+                             f"selection (default: {SAMPLE} there; '' for the questions alone)")
     parser.add_argument("--data", default="data")
     parser.add_argument("--sharpness", type=float, nargs="*", default=[5.0, 10.0, 20.0],
                         help="record a continuous cache of each sharpness")
@@ -501,6 +559,9 @@ def main():
     parser.add_argument("--rows", default=None, metavar="FILE",
                         help="for models: keep each set's questions' log-likelihoods of their answers in this JSON "
                              "file ({set: {task: [nats]}}), to see where a gain comes from")
+    parser.add_argument("--scores", default=None, metavar="FILE",
+                        help="for models: keep each set's scores in this JSON file ({set: {suite or category: "
+                             "BPB}}), to hold a configuration against another's")
     parser.add_argument("--together", action="store_true",
                         help="score the corpus indexes' predictions side by side, each corpus index a predictor of "
                              "its own")
@@ -511,23 +572,29 @@ def main():
     selection = args.selection or os.path.join(args.data, SELECTION)
     named = os.path.basename(os.path.normpath(selection))
 
-    rows = {}  # each way's questions' log-likelihoods, for --rows
+    rows, scores = {}, {}  # each way's questions' log-likelihoods and its scores, for --rows and --scores
 
     def show(name, recording, mixer, prior):
         whole, even, odd = score_recording(recording, selection, mixer, prior=prior, rows=rows.setdefault(name, {}),
                                            keeps=(None, lambda i: i % 2 == 0, lambda i: i % 2 == 1))
-        print(f"{name:44s} " + "  ".join(f"{field} {whole[field]:.4f} ({even[field]:.4f}/{odd[field]:.4f})"
-                                         for field in SUITES.values())
-              + "  | " + "  ".join(f"{category} {whole[category]:.4f}" for category in ANSWERED), flush=True)
+        scores[name] = whole
+        line = (f"{name:44s} " + "  ".join(f"{field} {whole[field]:.4f} ({even[field]:.4f}/{odd[field]:.4f})"
+                                           for field in SUITES.values())
+                + "  | " + "  ".join(f"{category} {whole[category]:.4f}" for category in ANSWERED))
+        if all(category in whole for category in READ):  # with the text: the eleven categories, held to the first way
+            line += ("  | " + "  ".join(f"{category} {whole[category]:.4f}" for category in READ)
+                     + f"  | {improvement(whole, next(iter(scores.values()))):+.2%} on the first")
+        print(line, flush=True)
 
     if args.action == "models":  # each set of models with the same other predictors, mixed from the same weights
         recordings, saved = load_models(args.point, args.beside, args.predictors, args.merge)
         for name, beside, mixer, priors in model_sets(recordings, args.models_prior, args.mixers, saved,
                                                       args.predictors, args.priors):
             show(name, beside, mixer, priors)
-        if args.rows:
-            with open(args.rows, "w") as file:
-                json.dump(rows, file)
+        for file, kept in ((args.rows, rows), (args.scores, scores)):
+            if file:
+                with open(file, "w") as output:
+                    json.dump(kept, output)
         return
     args.point, = args.point
     path = os.path.join(args.point, f"mixing-{named}.pt")
@@ -544,8 +611,11 @@ def main():
         _, model, parts, gate, tokenizer = load_point(args.point, args.data, corpus_indexes=opened)
         model.eval()
         olmes_measure.check(selection)
+        read = os.path.join(os.path.dirname(os.path.normpath(selection)), SAMPLE) if args.text is None else args.text
+        if read:
+            olmes_measure.check(read)
         torch.save(record(Mixture(model, parts, gate), tokenizer.encode, tokenizer.bos, selection,
-                          sharpness=args.sharpness), path)
+                          sharpness=args.sharpness, text=read, token_bytes=torch.tensor(tokenizer.token_bytes)), path)
         print(f"recorded {path}", flush=True)
         return
     recording = torch.load(path, weights_only=False)
@@ -560,7 +630,7 @@ def main():
     if args.action == "corpus-index":
         tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
         # only the model's predictions are needed again: leave the memory to the corpus index
-        recording = dict(context=recording["context"], windows=recording["windows"],
+        recording = dict({key: recording[key] for key in ("context", "windows", "text") if key in recording},
                          log_probs=recording["log_probs"][:, :1].clone())
         for entry in args.corpus_indexes:
             start = time.time()

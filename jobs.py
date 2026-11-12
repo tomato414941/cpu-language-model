@@ -10,7 +10,7 @@ and deletes the server.
         --file in/base.pt KEY SHA256 BYTES --file in/prose.pt ... --file in/web.pt ...   # score what the store holds
 
 write spec.json and code.tar.gz in runs-remote/NAME. The code is the committed tree with what git does not keep:
-the native code, the tokenizer and the evaluation's selection. The server installs the locked environment with uv
+the native code, the tokenizer, the evaluation's selection and the part of Paloma's text that is read. The server installs the locked environment with uv
 and downloads the training data at its pinned revisions (sources.py); its check is the test suite. The first run is
 learn.py with the given arguments, and its log, its settings and its points' scores (not their weights) come back to
 the store under runs/NAME in the bucket cpu-language-model. The second measures corpus indexes (corpus_index.py) on
@@ -24,8 +24,9 @@ processors of its own, as on the line's machine, so the rented machine needs two
 variants' recordings are then scored side by side, the first against the others (mixing.py models): all the
 variants, or those named, and --compare may be given several times. The fourth scores a configuration from files
 that the store already holds: several models' recordings side by side, and again with saved predictions of the same
-positions beside them (corpus indexes' predictions, for instance); the scores come back, and each question's
-log-likelihood under each set. It trains nothing and downloads no training data.
+positions beside them (corpus indexes' predictions, for instance); the scores come back, as they are printed and as
+a file of each set's, and each question's log-likelihood under each set. It trains nothing and downloads no training
+data.
 
 `job-runner run DIRECTORY` carries a run, given the store's key (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and
 AWS_ENDPOINT_URL), the Hetzner Cloud token (HCLOUD_TOKEN, which job-runner takes from its own .env, the one its
@@ -42,6 +43,7 @@ import tarfile
 from pathlib import Path
 
 from olmes import SELECTION
+from paloma import SAMPLE
 
 # the main line's machines' type and place, for comparable runs
 MACHINE = {"kind": "hetzner", "server_type": "cx23", "location": "hel1", "image": "ubuntu-24.04"}
@@ -49,7 +51,8 @@ BUCKET = "cpu-language-model"
 UV = "0.13.5"
 SOURCES = (("fineweb-edu", 20), ("finemath-4plus", 4), ("common-pile", 2), ("cosmopedia-v2", 1),
            ("infiwebmath-4plus", 1))
-BESIDE = ("native/libcpulm.so", "data/tokenizer/tokenizer.pkl", f"data/{SELECTION}")  # not in git, needed by runs
+# not in git, needed by runs: the native code, the tokenizer, and what is measured on
+BESIDE = ("native/libcpulm.so", "data/tokenizer/tokenizer.pkl", f"data/{SELECTION}", f"data/{SAMPLE}")
 # The points' scores without their weights, gathered into results/ to come back to the store.
 RESULTS = ("mkdir -p results/points && cp {out}/log.jsonl {out}/run.json results/ "
            "&& (cd {out}/points && find . -name '*.jsonl' -exec cp --parents {{}} ../../../results/points/ \\;)")
@@ -135,7 +138,8 @@ def corpus_index_steps(sizes, slices=1):
 
 # Several models' stored recordings side by side, and again with stored predictions beside them.
 CONFIGURATION = ("mkdir -p results && .venv/bin/python -u mixing.py models {models}{beside} "
-                 "--rows results/configuration-rows.json > results/configuration.txt")
+                 "--rows results/configuration-rows.json --scores results/configuration-scores.json "
+                 "> results/configuration.txt")
 
 
 def configuration_steps(models, beside=(), predictors=(), priors=(), merge=1):
@@ -149,7 +153,8 @@ def configuration_steps(models, beside=(), predictors=(), priors=(), merge=1):
         extra += " --priors " + " ".join(f"{prior:g}" for prior in priors) if priors else ""
         extra += f" --merge {merge}" if merge > 1 else ""
     return [{"name": "configuration", "inputs": [entry.split("=", 1)[1] for entry in models] + list(beside),
-             "outputs": ["results/configuration.txt", "results/configuration-rows.json"],
+             "outputs": ["results/configuration.txt", "results/configuration-rows.json",
+                         "results/configuration-scores.json"],
              "command": ["bash", "-c", CONFIGURATION.format(models=shlex.join(models), beside=extra)]}]
 
 

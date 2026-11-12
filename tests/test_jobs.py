@@ -190,13 +190,14 @@ def test_a_configuration_is_scored_from_the_stores_recordings_with_the_saved_pre
                                 ["corpus index 1 0.75"], [0.05])
     assert (step["name"], step["inputs"], step["outputs"]) == \
         ("configuration", ["in/base.pt", "in/prose.pt", "in/web.pt", "in/code.pt"],
-         ["results/configuration.txt", "results/configuration-rows.json"])
+         ["results/configuration.txt", "results/configuration-rows.json", "results/configuration-scores.json"])
     files = [dict(path=path, key=f"inputs/{path}", sha256="0" * 64, bytes=1) for path in step["inputs"]]
     assert spec("configuration", [step], sources=(), files=files)["setup"][-1][-2:] == ["sync", "--frozen"]
     subprocess.run(step["command"], cwd=directory, env=environment, check=True)
     assert (directory / "calls.txt").read_text().splitlines() == [
         "-u mixing.py models base=in/base.pt prose=in/prose.pt --beside in/web.pt in/code.pt "
-        "--predictors corpus index 1 0.75 --priors 0.05 --rows results/configuration-rows.json"]
+        "--predictors corpus index 1 0.75 --priors 0.05 --rows results/configuration-rows.json "
+        "--scores results/configuration-scores.json"]
     assert (directory / "results" / "configuration.txt").read_text() == "compared\n"
     alone, = configuration_steps(["base=in/base.pt", "prose=in/prose.pt"])
     assert "--beside" not in alone["command"][2] and alone["inputs"] == ["in/base.pt", "in/prose.pt"]

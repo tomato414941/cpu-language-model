@@ -6,12 +6,14 @@ import torch
 
 from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
-from mixing import (as_one, components, corpus_index_predictions, evidence_mixer, gate_mixer, load_models,
-                    model_sets, online_mixer, only,
-                    predict_again, record, score_recording, side_by_side, temperature_predictions, ungated, ways)
-from olmes import evaluate
+import paloma
+from mixing import (CATEGORIES, as_one, components, corpus_index_predictions, evidence_mixer, gate_mixer,
+                    improvement, load_models, model_sets, online_mixer, only, predict_again, record,
+                    score_recording, side_by_side, temperature_predictions, ungated, ways)
+from olmes import answer_reader, evaluate
 from parts import PARTS, Gate, Mixture, OnlineMixture, continuous_cache
 from test_olmes import make_selection
+from test_paloma import members_files, prepared
 
 SUITES = {"test:bpb": "bpb"}
 
@@ -379,3 +381,55 @@ def test_the_model_at_temperature_one_predicts_as_recorded_and_flatter_gives_its
     for name, beside, mixer, prior in ways(recording, [0.05], [saved]):
         got, = score_recording(beside, selection, mixer, suites=SUITES, prior=prior)
         assert math.isfinite(got["bpb"])
+
+
+def test_a_recording_with_palomas_text_scores_what_is_read_as_reading_each_domains_rows_does(tmp_path):
+    selection = make_selection(tmp_path)
+    texts = members_files()
+    texts["ptb/val/val.jsonl.gz"] = ["the cat sat on the mat and then the dog sat on the cat", "a mat"]
+    artifact = prepared(tmp_path, texts)  # beside the selection
+    mixture = small_mixture()
+    token_bytes = torch.tensor([0] + [1] * 63)  # the tests' tokens are a byte each
+    recording = record(mixture, encode, 0, selection, context=16, batch_tokens=40, suites=SUITES, sharpness=(5.0,),
+                       text=artifact, token_bytes=token_bytes)
+    assert recording["text"] == artifact.name
+    got, even = score_recording(recording, selection, gate_mixer, suites=SUITES, keeps=(None, lambda i: i % 2 == 0))
+    domains = {}
+    for alias, rows in paloma.rows(artifact, encode, 0, 16):  # documents longer than the context are read in pieces
+        nats, _ = answer_reader(mixture, 16, 0, batch_tokens=40)(rows)
+        domains[alias.removeprefix("paloma:")] = paloma.bits_per_byte(sum(nats), sum(scored for _, scored in rows))
+        assert recording["bytes"][alias].tolist() == [scored for _, scored in rows]
+    expected = paloma.categories(domains)
+    assert all(abs(got[category] - expected[category]) < 1e-5 for category in paloma.READ)
+    assert not set(paloma.READ) & set(even)  # the text has no questions to choose among
+    alone, = score_recording(record(mixture, encode, 0, selection, context=16, batch_tokens=40, suites=SUITES,
+                                    sharpness=(5.0,)), selection, gate_mixer, suites=SUITES)
+    assert abs(got["bpb"] - alone["bpb"]) < 1e-9 and not set(paloma.READ) & set(alone)  # the questions score the same
+
+
+def test_predicting_a_recording_with_text_again_reads_the_text_beside_the_selection(tmp_path):
+    selection = make_selection(tmp_path)
+    artifact = prepared(tmp_path, members_files())
+    mixture = small_mixture()
+    recording = record(mixture, encode, 0, selection, context=6, batch_tokens=40, suites=SUITES, text=artifact,
+                       token_bytes=torch.tensor([0] + [1] * 63))
+    predict = lambda inputs, targets, model: torch.stack([components(mixture, inputs, targets)[0][..., 0], model], -1)
+    values = predict_again(recording, predict, encode, 0, selection, batch_tokens=17, suites=SUITES)
+    assert len(values) == len(recording["log_probs"])
+    assert torch.allclose(values[:, 0], recording["log_probs"][:, 0], atol=1e-5)
+    assert torch.equal(values[:, 1], recording["log_probs"][:, 0])
+    index = corpus_index_predictions(recording, CorpusIndex.of(encode(["the text of ptb"])[0], 64, 0), encode, 0,
+                                     selection, suites=SUITES)
+    beside = dict(recording, names=recording["names"] + index["names"][:1],
+                  log_probs=torch.cat([recording["log_probs"], index["log_probs"][:, :1]], 1))
+    with_index, = score_recording(beside, selection, online_mixer(0.3), suites=SUITES, prior=[0.2])
+    without, = score_recording(recording, selection, online_mixer(0.3), suites=SUITES)
+    assert with_index["news"] < without["news"]  # a corpus that holds the news' text predicts it
+
+
+def test_a_candidate_improves_on_the_standing_by_the_mean_of_the_categories_rates():
+    standing = {category: 2.0 for category in CATEGORIES}
+    candidate = dict(standing, web=1.0, code=2.2)  # one category half as many bits, one a tenth more
+    assert len(CATEGORIES) == 11
+    assert improvement(candidate, standing) == pytest.approx((0.5 - 0.1) / 11)
+    assert improvement(standing, standing) == 0
