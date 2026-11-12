@@ -1,12 +1,15 @@
 import gzip
 import json
+import os
 import tempfile
 from pathlib import Path
 
 import olmes_measure
+import pytest
 import torch
 
-from olmes import answer_reader, evaluate
+from olmes import (ANSWERED, MMLU, MMLU_TASK, QA_CATEGORIES, SELECTION, SUITES, answer_reader, answered,
+                   evaluate)
 
 VOCAB = 257  # one token per byte, after the BOS token 0
 
@@ -96,3 +99,37 @@ def test_scoring_reuses_the_task_scores_already_written_and_writes_the_rest(tmp_
                    scores=str(scores), batch_tokens=40)
     assert got["bpb"] == 9.0
     assert [json.loads(line)["task"] for line in scores.read_text().splitlines()] == ["qa:bpb", "next", "qa:rc"]
+
+
+def test_the_categories_of_what_a_model_answers_hold_the_three_suites_tasks_but_four():
+    groups, _, tasks = olmes_measure.read_selection(os.path.join("data", SELECTION))
+
+    def leaves(name):
+        if name in MMLU:
+            return [MMLU_TASK.format(subject) for subject in MMLU[name]]
+        return [leaf for member in groups[name] for leaf in leaves(member)] if name in groups else [name]
+
+    held = {category: [leaf for member in members for leaf in leaves(member)]
+            for category, members in QA_CATEGORIES.items()}
+    assert {category: len(found) for category, found in held.items()} == {"stem_qa": 23, "nonstem_qa": 47, "gen_qa": 9}
+    qa, math_suite, code_suite = SUITES
+    everything = {leaf for found in held.values() for leaf in found}
+    assert sum(len(found) for found in held.values()) == len(everything)  # no task in two categories
+    assert set(olmes_measure.leaves(groups, qa)) - everything == {
+        "lab_bench_dbqa:bpb", "lab_bench_protocolqa:bpb", "qasper_yesno:rc:bpb::olmes", "sciriff_yesno:rc:bpb::olmes"}
+    assert everything <= set(tasks)
+
+
+def test_a_category_scores_the_mean_of_its_members_with_mmlu_in_four_parts_and_code_by_language():
+    groups, _, tasks = olmes_measure.read_selection(os.path.join("data", SELECTION))
+    scores = {task: 1.0 for task in tasks}
+    scores["mmlu_astronomy:rc:bpb::olmes"] = 19.0       # one of MMLU's 18 STEM subjects, one of stem_qa's five members
+    scores["mbpp:3shot:bpb::none"] = 3.0                # half of Python, one of the 17 languages
+    scores["minerva_math_algebra:bpb::olmes"] = 8.0     # one of the math suite's seven tasks
+    found = answered(groups, scores)
+    assert list(found) == list(ANSWERED)
+    assert found["stem_qa"] == pytest.approx(1 + (19 - 1) / 18 / 5)
+    assert found["nonstem_qa"] == pytest.approx(1.0) and found["gen_qa"] == pytest.approx(1.0)
+    assert found["math"] == pytest.approx(2.0)
+    assert found["code"] == pytest.approx(1 + (3 - 1) / 2 / 17)
+

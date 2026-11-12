@@ -30,6 +30,73 @@ RC_SUITES = {"olmo3:base_easy:qa_rc": "qa_rc"}
 PER_TASK = 100
 REQUESTS = "requests-74552645d81c7ad6"
 SELECTION = "selection-05cd62cea5a690b1"
+# What a configuration is judged by: ten categories that count equally, as language-model-research's frame divides
+# them. Five are of what the model answers, ANSWERED, from the three suites' tasks; five are of what it reads, from
+# Paloma's text. The QA suite is divided as AI2 divides the same benchmarks for OLMo 3's base model (arXiv 2512.13961,
+# section 3.3.1): clusters on which models rank alike, the multiple choice divided into STEM and the rest, with MMLU
+# counting in the four parts that OLMES divides its subjects in. The suite's tasks that no cluster holds are left out:
+# LAB-Bench's two, Qasper's and SciRIFF's. Math is the math suite. Code is the mean over 17 languages: Python's is the
+# mean of HumanEval and MBPP, and each other language's is its task of multilingual MBPP.
+QA_CATEGORIES = {
+    "stem_qa": ("arc:rc:bpb::olmes:full", "mmlu_stem", "medmcqa:rc:bpb::none", "medqa_en:rc:bpb::none",
+                "sciq:rc:bpb::olmo3"),
+    "nonstem_qa": ("mmlu_humanities", "mmlu_social_sciences", "mmlu_other", "csqa:rc:bpb::olmes:full",
+                   "piqa:rc:bpb::olmes:full", "socialiqa:rc:bpb::olmes:full", "coqa:rc:bpb::gen2mc:xlarge",
+                   "drop:rc:bpb::gen2mc:xlarge", "jeopardy:rc:bpb::gen2mc:xlarge", "naturalqs:rc:bpb::gen2mc:xlarge",
+                   "squad:rc:bpb::gen2mc:xlarge"),
+    "gen_qa": ("hellaswag:rc:bpb::olmes:full", "winogrande:rc:bpb::olmes:full", "lambada:bpb",
+               "basic_skills:rc:bpb::olmes"),
+}
+MMLU = {
+    "mmlu_stem": ("abstract_algebra", "astronomy", "college_biology", "college_chemistry", "college_computer_science",
+                  "college_mathematics", "college_physics", "computer_security", "conceptual_physics",
+                  "electrical_engineering", "elementary_mathematics", "high_school_biology", "high_school_chemistry",
+                  "high_school_computer_science", "high_school_mathematics", "high_school_physics",
+                  "high_school_statistics", "machine_learning"),
+    "mmlu_humanities": ("formal_logic", "high_school_european_history", "high_school_us_history",
+                        "high_school_world_history", "international_law", "jurisprudence", "logical_fallacies",
+                        "moral_disputes", "moral_scenarios", "philosophy", "prehistory", "professional_law",
+                        "world_religions"),
+    "mmlu_social_sciences": ("econometrics", "high_school_geography", "high_school_government_and_politics",
+                             "high_school_macroeconomics", "high_school_microeconomics", "high_school_psychology",
+                             "human_sexuality", "professional_psychology", "public_relations", "security_studies",
+                             "sociology", "us_foreign_policy"),
+    "mmlu_other": ("anatomy", "business_ethics", "clinical_knowledge", "college_medicine", "global_facts",
+                   "human_aging", "management", "marketing", "medical_genetics", "miscellaneous", "nutrition",
+                   "professional_accounting", "professional_medicine", "virology"),
+}
+MMLU_GROUP = "mmlu:rc:bpb::olmes"
+MMLU_TASK = "mmlu_{}:rc:bpb::olmes"
+PYTHON = ("codex_humaneval:3shot:bpb::none", "mbpp:3shot:bpb::none")
+MULTILINGUAL_MBPP = "mt_mbpp_v2fix"
+ANSWERED = (*QA_CATEGORIES, "math", "code")
+
+
+def answered(groups, scores):
+    """The BPB of each category of what a model answers (ANSWERED), from each task's score ({task: BPB}) and the
+    groups in which a selection of olmes-measure holds the suites' tasks."""
+
+    def score(name):
+        if name in MMLU:
+            return _mean(scores[MMLU_TASK.format(subject)] for subject in MMLU[name])
+        return _mean(score(member) for member in groups[name]) if name in groups else scores[name]
+
+    _, math_suite, code_suite = SUITES
+    subjects = {MMLU_TASK.format(subject) for part in MMLU.values() for subject in part}
+    if set(groups[MMLU_GROUP]) != subjects:
+        raise ValueError(f"the categories divide MMLU's {len(subjects)} subjects, and {MMLU_GROUP} holds others")
+    if set(groups[code_suite]) != {*PYTHON, MULTILINGUAL_MBPP}:
+        raise ValueError(f"the code category reads HumanEval, MBPP and multilingual MBPP, and {code_suite} holds "
+                         f"{groups[code_suite]}")
+    languages = [_mean(scores[task] for task in PYTHON)]
+    languages += [scores[task] for task in groups[MULTILINGUAL_MBPP] if task != f"{MULTILINGUAL_MBPP}:python"]
+    found = {category: _mean(score(member) for member in members) for category, members in QA_CATEGORIES.items()}
+    return {**found, "math": score(math_suite), "code": _mean(languages)}
+
+
+def _mean(values):
+    values = list(values)
+    return sum(values) / len(values)
 # Whole distributions take a (tokens, vocabulary) tensor for the model and for each of its parts, several gigabytes
 # for a mixture at the answers' batch size, so they are read fewer tokens at a time.
 WHOLE_BATCH_TOKENS = 512

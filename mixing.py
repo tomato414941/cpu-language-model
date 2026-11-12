@@ -40,7 +40,7 @@ import torch
 
 from corpus_index_server import name_of, open_corpus_index
 from learn import EVAL_LENGTH
-from olmes import SELECTION, SUITES
+from olmes import ANSWERED, SELECTION, SUITES, answered
 from parts import continuous_cache, part_outputs
 from tokenizer import Tokenizer
 
@@ -275,7 +275,8 @@ def task_totals(recording, alias, mixer, prior=0.0):
 
 def score_recording(recording, selection, mixer, suites=SUITES, keeps=(None,), prior=0.0, rows=None):
     """The suites' scores under `mixer` ({field: score}), one for each of `keeps`: None for every question, or a
-    function of a question's index that tells which questions to count. `rows`, a dict, is given each task's
+    function of a question's index that tells which questions to count. Of the three suites of SUITES, the scores of
+    the categories of what a model answers (olmes.ANSWERED) come with them. `rows`, a dict, is given each task's
     questions' log-likelihoods of their answers ({task: [nats]})."""
     groups, metrics, tasks = olmes_measure.read_selection(selection)
     scores = [{} for _ in keeps]
@@ -290,8 +291,11 @@ def score_recording(recording, selection, mixer, suites=SUITES, keeps=(None,), p
             kept[alias] = olmes_measure.task_score(metrics[alias], [questions[i] for i in chosen],
                                                    [totals[i] for i in chosen], None, [0] * len(chosen))
     reached = olmes_measure.reached(groups, list(suites))
-    return [{field: olmes_measure.suite_scores(reached, kept)[suite] for suite, field in suites.items()}
-            for kept in scores]
+    found = [{field: olmes_measure.suite_scores(reached, kept)[suite] for suite, field in suites.items()}
+             for kept in scores]
+    if suites is SUITES:  # the three suites whole: the categories of what a model answers come from their tasks
+        found = [{**fields, **answered(groups, kept)} for fields, kept in zip(found, scores)]
+    return found
 
 
 def ways(recording, priors=(0.1,), saved=(), indexed=(), together=False, predictors=None):
@@ -513,7 +517,8 @@ def main():
         whole, even, odd = score_recording(recording, selection, mixer, prior=prior, rows=rows.setdefault(name, {}),
                                            keeps=(None, lambda i: i % 2 == 0, lambda i: i % 2 == 1))
         print(f"{name:44s} " + "  ".join(f"{field} {whole[field]:.4f} ({even[field]:.4f}/{odd[field]:.4f})"
-                                         for field in whole), flush=True)
+                                         for field in SUITES.values())
+              + "  | " + "  ".join(f"{category} {whole[category]:.4f}" for category in ANSWERED), flush=True)
 
     if args.action == "models":  # each set of models with the same other predictors, mixed from the same weights
         recordings, saved = load_models(args.point, args.beside, args.predictors, args.merge)
