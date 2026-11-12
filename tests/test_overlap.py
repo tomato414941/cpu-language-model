@@ -16,9 +16,11 @@ QUESTION = "Which of the following best explains why the sky appears blue to an 
 PARAGRAPH = "The quick brown fox jumps over the lazy dog and then it runs far away."
 
 
-def told(data, monkeypatch, questions=(), paragraphs=()):
-    """An artifact in the data directory that tells these questions and paragraphs, as the one in use."""
-    artifact = overlap.write(data, overlap.keys_of(questions), overlap.digests_of(paragraphs))
+def told(data, monkeypatch, questions=(), paragraphs=(), texts=()):
+    """An artifact in the data directory that tells these questions and paragraphs, and the stretches of these
+    documents' letters, as the one in use."""
+    artifact = overlap.write(data, overlap.keys_of(questions), overlap.digests_of(paragraphs),
+                             overlap.stretches_of(texts))
     monkeypatch.setattr(overlap, "OVERLAP", artifact.name)
     return artifact
 
@@ -55,6 +57,27 @@ def test_a_document_holds_a_paragraph_when_one_of_its_lines_is_a_long_line_of_pa
     assert all(many.holds(f"{PARAGRAPH} {number}") for number in (0, 37, 99)) and not many.holds(f"{PARAGRAPH} 100")
 
 
+def test_a_document_holds_a_stretch_of_palomas_text_however_it_is_spaced_cased_marked_or_broken_into_lines():
+    article = " ".join(f"The {number} lobsters of the northern coast are caught in pots , weighed and sold ."
+                       for number in range(40))  # as Paloma's WikiText stands: spaced around its marks
+    found = overlap.Overlap([], b"", overlap.stretches_of([article, "too short to hold a stretch"]))
+    letters = overlap.normalized(article)
+    assert len(found.hashes) == len(range(0, len(letters) - overlap.LETTERS + 1, overlap.STRIDE))
+    # the same text as an encyclopedia writes it, in other lines: no line is the same, and the letters are
+    copy = article.replace(" ,", ",").replace(" .", ".").upper().replace("POTS, ", "POTS,\n")
+    assert not set(copy.split("\n")) & set(article.split("\n")) and found.holds_stretch(copy) and found.holds(copy)
+    # any LETTERS + STRIDE letters and digits in a row that the two share hold a stretch that is looked for
+    share = overlap.LETTERS + overlap.STRIDE
+    for start in (0, 1, 77, 500, len(letters) - share):
+        assert found.holds_stretch("", "x" * 50 + letters[start:start + share] + "y" * 50)
+    assert not found.holds_stretch("", letters[1:overlap.LETTERS])  # fewer letters than a stretch
+    assert not found.holds("Crabs of the southern coast are another matter, and nobody weighs them at all. " * 20)
+    # every stretch's hash, from one running sum: the sum of code[i + k] x MULTIPLIER^k
+    by_hand = [sum(ord(c) * pow(overlap.MULTIPLIER, k, 1 << 64) for k, c in enumerate(letters[i:i + 5])) % (1 << 64)
+               for i in range(len(letters[:40]) - 4)]
+    assert overlap.stretches(letters[:40], 5).tolist() == by_hand
+
+
 def test_the_artifact_tells_the_questions_of_the_requests_and_the_paragraphs_of_palomas_text(tmp_path):
     work = tmp_path / "work"
     (work / "requests").mkdir(parents=True)
@@ -69,6 +92,8 @@ def test_the_artifact_tells_the_questions_of_the_requests_and_the_paragraphs_of_
     assert artifact.name.startswith("overlap-") and manifest["questions"] == requests.name
     assert (artifact / "questions.txt").read_text() == overlap.question_key(QUESTION) + "\n"
     assert (artifact / "paragraphs.bin").read_bytes() == paloma.digest(PARAGRAPH)
+    assert (artifact / "stretches.bin").read_bytes() == overlap.stretches_of(
+        text for texts_ in texts.values() for text in texts_)  # of every document of the text, long or short
     found = overlap.load(artifact)
     assert found.holds(f"Homework help: {QUESTION.lower()}") and found.holds(f"Old news.\n{PARAGRAPH}")
     assert not found.holds("What is 2 + 2?\nA short line.")
@@ -88,4 +113,4 @@ def test_a_source_hands_out_its_documents_without_those_that_overlap_the_evaluat
     several = source(tmp_path, "finemath-4plus", workers=2)  # the same, told by two processes
     assert several.take(4) == ["one", "two", "three", "one"]
     assert overlap.count(tmp_path, "finemath-4plus", 4) == dict(  # of the first four, whole
-        source="finemath-4plus", documents=4, with_a_question=1, with_a_paragraph=1, left_out=2)
+        source="finemath-4plus", documents=4, with_a_question=1, with_a_paragraph=1, with_a_stretch=0, left_out=2)
