@@ -8,7 +8,9 @@ Mixtral). FineWeb-Edu's last shard is held out: it only monitors training and is
 For the kinds of text that a configuration is judged to read (paloma.py), six more of the Common Pile's filtered
 sets, each document under its own open license or in the public domain: Wikipedia's articles (the files of
 wikimedia_filtered that hold Wikipedia), papers (peS2o), Stack Exchange's questions and answers, Project Gutenberg's
-books, news under Creative Commons licenses, and web pages under them (cccc).
+books, news under Creative Commons licenses, and web pages under them (cccc). Their files hold the documents in the
+order of where they come from (a site after another, a book's number, a crawl's date), so the files that --files
+asks for are taken at even steps through a set, not from its start.
 
     python sources.py fineweb-edu --files 20      # the first 20 shards, and the held-out one
     python sources.py finemath-4plus --files 4
@@ -72,6 +74,7 @@ SOURCES.update({
     "cccc": dict(COMMON_PILE, repository="common-pile/cccc_filtered",
                  revision="03a3de5713a0bb23267d26724346508af0f25327", pattern=r"dolma-cccc-filtered-\d+\.json\.gz"),
 })
+COMMON_PILE_TEXT = ("wikipedia", "pes2o", "stackexchange", "project-gutenberg", "news", "cccc")
 HELD_OUT = {"fineweb-edu": "shard_01822.parquet"}  # never trained on, the tokenizer included
 
 
@@ -136,9 +139,14 @@ def manifest(name, directory):
 
 
 def select(name, files, count=None):
-    """The first `count` training files in path order (all of them when count is None), then the held-out file."""
+    """The first `count` training files in path order (all of them when count is None), then the held-out file. Of
+    the Common Pile's sets of text, whose files follow where the documents come from, `count` files at even steps
+    through the set, so that a few files hold many sites, years and kinds."""
     held_out = [entry for entry in files if Path(entry["path"]).name == HELD_OUT.get(name)]
     training = [entry for entry in files if entry not in held_out]
+    if count is not None and name in COMMON_PILE_TEXT:
+        steps = min(count, len(training))
+        training = [training[index * len(training) // steps] for index in range(steps)]
     return (training if count is None else training[:count]) + held_out
 
 

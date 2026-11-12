@@ -3,8 +3,10 @@
 Each source hands out its documents in file order, again from the start when it runs out, and counts how many it has
 handed out, so that a restarted run skips them. The documents that overlap the evaluation are not among them
 (overlap.py): nothing that learns from a source or looks it up reads them. The sources of the kinds of text that
-Paloma reads (PIECED) hand out a long document in pieces of at most PIECE characters, each a document of its own: a
-book or a paper that holds one line of the evaluation's then loses that piece and not the whole of it. FineWeb-Edu's
+Paloma reads (sources.COMMON_PILE_TEXT) hand out a long document in pieces of at most PIECE characters, each a
+document of its own: a book or a paper that holds one line of the evaluation's then loses that piece and not the
+whole of it. Their files hold one site or one stretch of years after another, so their documents are taken from all
+of a source's files in turn. FineWeb-Edu's
 rows are packed best-fit and start at a document, as in cpu-language-model-autoresearch's prepare.py; the other
 sources are packed as one continuous stream of tokens.
 """
@@ -17,7 +19,7 @@ import pyarrow.parquet as pq
 import torch
 
 import overlap
-from sources import HELD_OUT
+from sources import COMMON_PILE_TEXT, HELD_OUT
 
 
 def read_parquet(path):
@@ -31,7 +33,6 @@ def read_parquet(path):
 JSON_LINES = {"common-pile": "stack-edu-*.json.gz", "wikipedia": "wikimedia-*.json.gz", "pes2o": "peS2o-*.json.gz",
               "stackexchange": "stackexchange-dolma-*.json.gz", "project-gutenberg": "project_gutenberg-dolma-*.json.gz",
               "news": "news-dolma-*.json.gz", "cccc": "dolma-cccc-filtered-*.json.gz"}
-PIECED = ("wikipedia", "pes2o", "stackexchange", "project-gutenberg", "news", "cccc")
 PIECE = 16_000
 
 
@@ -83,14 +84,27 @@ def read_stories(path, block=1 << 24, separator="<|endoftext|>"):
         yield rest.strip()
 
 
-class Documents:
-    """The documents of some files, endlessly in file order, without those that `leave_out` tells (a function of a
-    document's text, or with `many`, of a list of documents' texts at once); `consumed` counts those handed out."""
+def in_turn(streams):
+    """One of each stream after another, round and round, until all have run out."""
+    streams = [iter(stream) for stream in streams]
+    while streams:
+        for stream in list(streams):
+            try:
+                yield next(stream)
+            except StopIteration:
+                streams.remove(stream)
 
-    def __init__(self, paths, read, skip=0, leave_out=None, many=False):
+
+class Documents:
+    """The documents of some files, endlessly in file order, or with `interleave` from all the files in turn,
+    without those that `leave_out` tells (a function of a document's text, or with `many`, of a list of documents'
+    texts at once); `consumed` counts those handed out."""
+
+    def __init__(self, paths, read, skip=0, leave_out=None, many=False, interleave=False):
         if not paths:
             raise FileNotFoundError("a source has no files")
         self.paths, self.read, self.leave_out, self.many = list(paths), read, leave_out, many
+        self.interleave = interleave
         self.documents = self._all()
         for _ in range(skip):
             next(self.documents)
@@ -98,7 +112,8 @@ class Documents:
 
     def once(self):
         """The documents of every file, once."""
-        texts = (text for path in self.paths for text in self.read(path))
+        texts = in_turn(self.read(path) for path in self.paths) if self.interleave else \
+            (text for path in self.paths for text in self.read(path))
         if self.leave_out is None:
             yield from texts
         elif not self.many:
@@ -121,7 +136,8 @@ class Documents:
 
 def source(data, name, skip=0, whole=False, workers=0):
     """A training source's documents: fineweb-edu (without its held-out shard), tinystories, the Common Pile's sets
-    (JSON_LINES: common-pile is its educational code; of wikipedia the articles alone; those of PIECED in pieces), or
+    (JSON_LINES: common-pile is its educational code; of wikipedia the articles alone; its sets of text in pieces,
+    from all their files in turn), or
     any of the sources kept as parquet files with a text column (finemath-4plus, finemath-3plus, infiwebmath-4plus,
     cosmopedia-v2). Those that overlap the evaluation are left out, as the data directory's artifact tells them
     (overlap.OVERLAP), unless the source is asked for `whole`; with `workers`, so many processes tell them, for a
@@ -132,14 +148,15 @@ def source(data, name, skip=0, whole=False, workers=0):
     if name in JSON_LINES:
         paths = sorted(directory.glob(JSON_LINES[name]))
         read = records = read_articles if name == "wikipedia" else read_json_lines
-        if name in PIECED:
+        if name in COMMON_PILE_TEXT:
             read = lambda path: (piece for text in records(path) for piece in pieces(text))
     elif name == "tinystories":
         paths, read = sorted(directory.glob("TinyStoriesV2-GPT4-train.txt")), read_stories
     else:
         paths = [path for path in sorted(directory.glob("*.parquet")) if path.name != HELD_OUT.get(name)]
         read = read_parquet
-    return Documents(paths, read, skip, leave_out, many=bool(workers) and not whole)
+    return Documents(paths, read, skip, leave_out, many=bool(workers) and not whole,
+                     interleave=name in COMMON_PILE_TEXT)
 
 
 def held_out(data):

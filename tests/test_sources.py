@@ -19,6 +19,14 @@ def test_wikipedias_files_are_those_of_wikimedia_that_hold_wikipedia():
     assert not re.fullmatch(SOURCES["cccc"]["pattern"], "README.md")
 
 
+def test_a_set_whose_files_follow_where_its_documents_come_from_gives_files_at_even_steps():
+    files = [dict(path=f"stackexchange-dolma-{index:04d}.json.gz") for index in range(44)]
+    chosen = [int(entry["path"][-12:-8]) for entry in select("stackexchange", files, 4)]
+    assert chosen == [0, 11, 22, 33]
+    assert select("stackexchange", files, 100) == files and select("stackexchange", files) == files
+    assert select("news", files[:1], 3) == files[:1]
+
+
 def test_a_source_without_a_held_out_file_selects_only_training_files():
     files = [dict(path=f"finemath-4plus/train-{index:05d}-of-00064.parquet") for index in range(3)]
     assert select("finemath-4plus", files, 1) == files[:1]

@@ -6,7 +6,7 @@ import torch
 import gzip
 import json
 
-from stream import PIECE, Documents, best_fit_rows, packed_rows, pieces, read_parquet, source
+from stream import PIECE, Documents, best_fit_rows, in_turn, packed_rows, pieces, read_parquet, source
 from test_overlap import told
 
 
@@ -106,3 +106,14 @@ def test_wikipedias_articles_alone_are_handed_out_and_a_long_one_in_pieces(tmp_p
     handed = source(tmp_path, "wikipedia").take(4)
     assert handed[0] == "An article." and handed[-1] == "Another article."
     assert "".join(handed[1:3]) == long and all(len(piece) <= PIECE for piece in handed)
+    # a second file: the documents come from the files in turn, and all of the longer file once the other has ended
+    with gzip.open(tmp_path / "wikipedia" / "wikimedia-0009.json.gz", "wt", encoding="utf-8") as file:
+        file.write(json.dumps(page("From the second file.")) + "\n")
+    both = source(tmp_path, "wikipedia").take(5)
+    assert both[:2] == ["An article.", "From the second file."] and both[-1] == "Another article."
+
+
+def test_documents_in_turn_come_one_of_each_stream_round_and_round():
+    assert list(in_turn(["abc", "d", "ef"])) == ["a", "d", "e", "b", "f", "c"]
+    assert list(Documents(["x", "y"], lambda path: iter(f"{path}1 {path}2".split()), interleave=True).take(5)) == \
+        ["x1", "y1", "x2", "y2", "x1"]  # again from the start when all have run out
