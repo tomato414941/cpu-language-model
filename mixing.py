@@ -19,11 +19,14 @@ parts and the corpus indexes) without the model.
     python mixing.py score runs/main/points/00004.000h --beside FILE ...   # other saved predictions, mixed in
     python mixing.py score POINT --corpus-indexes runs/web runs/code --together --beside FILE   # and beside those
     python mixing.py models base=FILE prose=FILE code=FILE   # several models' recordings: one model against many
+    python mixing.py models base=FILE prose=FILE --beside POINT/corpus-index-*.pt --predictors 'corpus index 1 0.75' \
+        --priors 0.05   # each set of models again, with the corpus indexes' saved predictions beside it
     python mixing.py temperatures POINT   # the model flattened and sharpened: POINT/beside-temperatures-SELECTION.pt
 
 Other predictors keep their predictions of a recording's positions in the same form (part_predictions), and
 `score --beside` mixes those files' predictions in, each at a prior weight: beside the recording's predictors, or with
---corpus-indexes and --together, beside the corpus indexes as well.
+--corpus-indexes and --together, beside the corpus indexes as well. `models --beside` mixes them in beside each set of
+models: a corpus index's predictions do not depend on the model, so one file serves every model's recording.
 """
 import argparse
 import os
@@ -367,25 +370,42 @@ def ways(recording, priors=(0.1,), saved=(), indexed=(), together=False, predict
                    [1 / len(only)] * len(only))
 
 
-def model_sets(recordings, prior=0.7, mixers=False):
+def model_sets(recordings, prior=0.7, mixers=False, saved=(), predictors=None, priors=(0.1,)):
     """The sets of models that `models` scores, each as (its name, the models' recordings side by side, the mixer, the
     prior weights): each model alone, the models after the first together, and all of them. The models share
     `prior` at a row's start and the first one's other predictors share the rest; the mixer goes on learning at
     rate 0.3. With `mixers`, each set of several models is also scored under other mixers: ones that learn slower
-    and faster, and ones that weigh each predictor by how well it has predicted the row so far."""
+    and faster, and ones that weigh each predictor by how well it has predicted the row so far.
+
+    With `saved` predictions of the same positions (each a dict of names and log_probs, as a corpus index's are),
+    each set is scored again with those of them that `predictors` names (all, if it names none) beside it, each at
+    each of `priors`; the models and the other predictors share what that leaves, in the same proportions."""
     labels = list(recordings)
     sets = [[label] for label in labels] + ([labels[1:], labels] if len(labels) > 2 else [labels])
     others = {"online 0.1": online_mixer(0.1), "online 1": online_mixer(1.0),
               "evidence 0.3 keep 0.99": evidence_mixer(0.3, 0.99), "evidence 1 keep 0.99": evidence_mixer(1.0, 0.99),
               "evidence 1 keep 1": evidence_mixer(1.0, 1.0)}
+    every = [(name, predictions["log_probs"][:, column:column + 1])
+             for predictions in saved for column, name in enumerate(predictions["names"])]
+    named = [name for name, _ in every if name in (predictors or ())]
+    added = [(name, column) for name, column in every if not named or name in named]
+    positions = len(next(iter(recordings.values()))["log_probs"])
+    if any(len(column) != positions for _, column in added):
+        raise ValueError("the saved predictions are of other positions than the recordings")
     for chosen in dict.fromkeys(map(tuple, sets)):
         beside = side_by_side({label: recordings[label] for label in chosen})
         rest = len(beside["names"]) - len(chosen)
-        priors = [prior / len(chosen)] * len(chosen) + [(1 - prior) / rest] * rest
-        yield " + ".join(chosen), beside, online_mixer(0.3), priors
+        shares = lambda left: [prior * left / len(chosen)] * len(chosen) + [(1 - prior) * left / rest] * rest
+        yield " + ".join(chosen), beside, online_mixer(0.3), shares(1.0)
         if mixers and len(chosen) > 1:
             for name, mixer in others.items():
-                yield f"{' + '.join(chosen)}, {name}", beside, mixer, priors
+                yield f"{' + '.join(chosen)}, {name}", beside, mixer, shares(1.0)
+        if added:
+            wider = dict(beside, names=beside["names"] + [name for name, _ in added],
+                         log_probs=torch.cat([beside["log_probs"], *(column for _, column in added)], 1))
+            for each in priors:
+                yield (f"{' + '.join(chosen)}, with {len(added)} beside at {each:g} each", wider, online_mixer(0.3),
+                       shares(1 - each * len(added)) + [each] * len(added))
 
 
 def main():
@@ -410,7 +430,8 @@ def main():
     parser.add_argument("--beside", nargs="*", default=[], metavar="FILE",
                         help="score these saved predictions of the recording's positions beside its predictors, "
                              "each at each of the prior weights; with --corpus-indexes and --together, beside the "
-                             "corpus indexes too")
+                             "corpus indexes too; for models, beside each set of models (corpus indexes' saved "
+                             "predictions, for instance)")
     parser.add_argument("--models-prior", type=float, default=0.7,
                         help="for models: the weight that the models share at a row's start, the rest being the "
                              "other predictors'")
@@ -435,7 +456,9 @@ def main():
     if args.action == "models":  # each set of models with the same other predictors, mixed from the same weights
         recordings = {label: torch.load(file, weights_only=False)
                       for label, file in (entry.split("=", 1) for entry in args.point)}
-        for name, beside, mixer, priors in model_sets(recordings, args.models_prior, args.mixers):
+        saved = [torch.load(file, weights_only=False) for file in args.beside]
+        for name, beside, mixer, priors in model_sets(recordings, args.models_prior, args.mixers, saved,
+                                                      args.predictors, args.priors):
             show(name, beside, mixer, priors)
         return
     args.point, = args.point

@@ -276,6 +276,29 @@ def test_models_are_scored_each_alone_the_later_ones_together_and_all_and_under_
         assert math.isfinite(got["bpb"])
 
 
+def test_models_are_scored_again_with_saved_predictions_beside_them_which_take_their_share_from_all_the_others(
+        tmp_path):
+    selection = make_selection(tmp_path)
+    recording = record(small_mixture(), encode, 0, selection, context=16, batch_tokens=40, suites=SUITES)
+    worse = dict(recording, log_probs=recording["log_probs"] - 1.0)
+    recordings = {"base": recording, "prose": worse}
+    saved = [predictions(recording, ["corpus index 1 0.75", "model+corpus index 2 0.75"], -0.3) for _ in range(2)]
+    listed = {name: (beside, mixer, priors)
+              for name, beside, mixer, priors in model_sets(recordings, saved=saved, priors=[0.05],
+                                                            predictors=["corpus index 1 0.75"])}
+    assert list(listed) == ["base", "base, with 2 beside at 0.05 each", "prose", "prose, with 2 beside at 0.05 each",
+                            "base + prose", "base + prose, with 2 beside at 0.05 each"]
+    beside, mixer, priors = listed["base + prose, with 2 beside at 0.05 each"]
+    assert beside["names"] == ["base model", "prose model", "cache", "match", "corpus index 1 0.75",
+                               "corpus index 1 0.75"]
+    assert priors == pytest.approx([0.315, 0.315, 0.135, 0.135, 0.05, 0.05])
+    scores = {name: score_recording(beside, selection, mixer, suites=SUITES, prior=priors)[0]["bpb"]
+              for name, (beside, mixer, priors) in listed.items()}
+    assert scores["base, with 2 beside at 0.05 each"] < scores["base"]   # predictions that give every target more
+    with pytest.raises(ValueError, match="other positions"):
+        list(model_sets(recordings, saved=[dict(names=["short"], log_probs=recording["log_probs"][:5, :1])]))
+
+
 def test_the_model_at_temperature_one_predicts_as_recorded_and_flatter_gives_its_surest_tokens_less(tmp_path):
     selection = make_selection(tmp_path)
     mixture = small_mixture()
