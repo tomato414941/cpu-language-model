@@ -19,6 +19,7 @@ names the one in use, which is kept in the data directory.
     python overlap.py count SOURCE [--documents N]               # how many of a source's first documents overlap
 """
 import argparse
+import atexit
 import gzip
 import itertools
 import json
@@ -100,7 +101,7 @@ class Overlap:
     def __init__(self, keys, digests):
         import ahocorasick
 
-        self.automaton = None
+        self.automaton, self.pools = None, {}  # the processes of `among`, by how many they are
         for key in keys:
             self.automaton = self.automaton or ahocorasick.Automaton()
             self.automaton.add_word(key, key)
@@ -131,10 +132,13 @@ class Overlap:
     def among(self, workers):
         """A function that tells of each of some documents whether it overlaps the evaluation, the documents divided
         among so many processes: for reading billions of tokens, as a corpus index does. The processes are forked
-        here, with what this holds, and stay for as long as the function does."""
+        the first time, with what this holds, and stay until the program ends."""
         global FORKED
-        FORKED = self
-        pool = multiprocessing.get_context("fork").Pool(workers)
+        if workers not in self.pools:
+            FORKED = self
+            self.pools[workers] = multiprocessing.get_context("fork").Pool(workers)
+            atexit.register(self.pools[workers].terminate)  # while the program can still end them in order
+        pool = self.pools[workers]
         return lambda texts: pool.map(_holds, texts, chunksize=max(1, len(texts) // (4 * workers)))
 
 
