@@ -132,7 +132,7 @@ def collect(data, takes, tokenizer, batch=1024, skips=None):
     for name, count in takes.items():
         documents, used, read = source(data, name), 0, 0
         skipped = (skips or {}).get(name, 0)
-        texts = itertools.islice((text_ for path in documents.paths for text_ in documents.read(path)), skipped, None)
+        texts = itertools.islice(documents.once(), skipped, None)
         full = False
         while not full:
             chunk = [text_ for _, text_ in zip(range(batch), texts)]

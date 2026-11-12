@@ -1,0 +1,87 @@
+import gzip
+import json
+from pathlib import Path
+
+import olmes_measure
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+import overlap
+import paloma
+from stream import source
+from test_paloma import members_files, prepared
+
+QUESTION = "Which of the following best explains why the sky appears blue to an observer on the ground at noon?"
+PARAGRAPH = "The quick brown fox jumps over the lazy dog and then it runs far away."
+
+
+def told(data, monkeypatch, questions=(), paragraphs=()):
+    """An artifact in the data directory that tells these questions and paragraphs, as the one in use."""
+    artifact = overlap.write(data, overlap.keys_of(questions), overlap.digests_of(paragraphs))
+    monkeypatch.setattr(overlap, "OVERLAP", artifact.name)
+    return artifact
+
+
+def test_a_question_is_found_by_the_middle_of_its_letters_and_digits_whatever_the_case_marks_and_space():
+    key = overlap.question_key(QUESTION)
+    letters = overlap.normalized(QUESTION)
+    assert letters.startswith("whichofthefollowingbest") and len(key) == overlap.WIDTH and key in letters
+    assert letters.index(key) == (len(letters) - overlap.WIDTH) // 2
+    # what OLMES wraps a question in is not part of it; one too short to tell from other text has no key
+    assert overlap.question_key(f"Question: {QUESTION}\nAnswer:") == key
+    assert overlap.question_key("The following are questions (with answers) about physics.\n\n" + QUESTION) == key
+    assert overlap.question_key("What is 2 + 2?") is None and overlap.keys_of(["What is 2 + 2?", QUESTION]) == [key]
+    found = overlap.Overlap(overlap.keys_of([QUESTION]), b"")
+    assert found.holds_question(f"A page.\n\nWHICH of the following -- best explains why the sky\nappears blue "
+                                f"to an observer on the ground, at noon? Scattering.")
+    assert not found.holds_question("Which of the following best explains why the sea is salty?")
+    assert not overlap.Overlap([], b"").holds("anything at all")
+
+
+def test_a_texts_letters_and_digits_are_the_same_with_and_without_characters_beyond_ascii():
+    plain = "Fig. 3_a (2019):\tThe END -- of it_all\n"
+    assert overlap.normalized(plain) == "fig3a2019theendofitall"
+    assert overlap.normalized(plain + "é") == "fig3a2019theendofitallé"  # the same, by Unicode's rules
+    assert overlap.normalized("Ｃａｆé ２０１９ — ǅ") == "café2019dž"  # compatible forms, and case folded
+
+
+def test_a_document_holds_a_paragraph_when_one_of_its_lines_is_a_long_line_of_palomas():
+    found = overlap.Overlap([], overlap.digests_of(paloma.paragraphs(f"A short line.\n  {PARAGRAPH}\n" * 2)))
+    assert len(found.first) == 1  # the long line, once
+    assert found.holds_paragraph(f"Something else.\n\t{PARAGRAPH}  \nAnd more.") and found.holds(PARAGRAPH)
+    assert not found.holds(f"Something else. {PARAGRAPH} And more, all on one line.\nA short line.")
+    many = overlap.Overlap([], overlap.digests_of(f"{PARAGRAPH} {number}" for number in range(100)))
+    assert all(many.holds(f"{PARAGRAPH} {number}") for number in (0, 37, 99)) and not many.holds(f"{PARAGRAPH} 100")
+
+
+def test_the_artifact_tells_the_questions_of_the_requests_and_the_paragraphs_of_palomas_text(tmp_path):
+    work = tmp_path / "work"
+    (work / "requests").mkdir(parents=True)
+    documents = [{"query": f"Question: {QUESTION}\nAnswer:", "choices": ["a", "b"]}, {"question": "What is 2 + 2?"}]
+    with gzip.open(work / "requests" / "task.jsonl.gz", "wt", encoding="utf-8") as file:
+        file.writelines(json.dumps({"doc": document}) + "\n" for document in documents)
+    requests = olmes_measure.seal(work, "requests", olmes="test")
+    texts = members_files()
+    texts["ptb/val/val.jsonl.gz"] = [f"A short line.\n{PARAGRAPH}"]
+    artifact = overlap.make(tmp_path, requests, [prepared(tmp_path, texts)])
+    manifest = olmes_measure.check(artifact)
+    assert artifact.name.startswith("overlap-") and manifest["questions"] == requests.name
+    assert (artifact / "questions.txt").read_text() == overlap.question_key(QUESTION) + "\n"
+    assert (artifact / "paragraphs.bin").read_bytes() == paloma.digest(PARAGRAPH)
+    found = overlap.load(artifact)
+    assert found.holds(f"Homework help: {QUESTION.lower()}") and found.holds(f"Old news.\n{PARAGRAPH}")
+    assert not found.holds("What is 2 + 2?\nA short line.")
+    with pytest.raises(ValueError, match="no requests artifact"):
+        overlap.make(tmp_path, artifact, [])
+
+
+def test_a_source_hands_out_its_documents_without_those_that_overlap_the_evaluation(tmp_path, monkeypatch):
+    texts = ["one", f"copied: {QUESTION}", "two", f"quoted\n{PARAGRAPH}", "three"]
+    (tmp_path / "finemath-4plus").mkdir()
+    pq.write_table(pa.table({"text": texts}), tmp_path / "finemath-4plus" / "train-0.parquet")
+    told(tmp_path, monkeypatch, [QUESTION], [PARAGRAPH])
+    assert source(tmp_path, "finemath-4plus").take(4) == ["one", "two", "three", "one"]  # again from the start
+    later = source(tmp_path, "finemath-4plus", skip=2)  # the documents handed out are those that count
+    assert later.take(2) == ["three", "one"] and later.consumed == 4
+    assert source(tmp_path, "finemath-4plus", whole=True).take(5) == texts

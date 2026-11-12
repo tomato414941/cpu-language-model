@@ -10,7 +10,8 @@ and deletes the server.
         --file in/base.pt KEY SHA256 BYTES --file in/prose.pt ... --file in/web.pt ...   # score what the store holds
 
 write spec.json and code.tar.gz in runs-remote/NAME. The code is the committed tree with what git does not keep:
-the native code, the tokenizer, the evaluation's selection and the part of Paloma's text that is read. The server installs the locked environment with uv
+the native code, the tokenizer, the evaluation's selection, the part of Paloma's text that is read and what tells
+the documents that overlap the evaluation. The server installs the locked environment with uv
 and downloads the training data at its pinned revisions (sources.py); its check is the test suite. The first run is
 learn.py with the given arguments, and its log, its settings and its points' scores (not their weights) come back to
 the store under runs/NAME in the bucket cpu-language-model. The second measures corpus indexes (corpus_index.py) on
@@ -43,6 +44,7 @@ import tarfile
 from pathlib import Path
 
 from olmes import SELECTION
+from overlap import OVERLAP
 from paloma import SAMPLE
 
 # the main line's machines' type and place, for comparable runs
@@ -51,8 +53,10 @@ BUCKET = "cpu-language-model"
 UV = "0.13.5"
 SOURCES = (("fineweb-edu", 20), ("finemath-4plus", 4), ("common-pile", 2), ("cosmopedia-v2", 1),
            ("infiwebmath-4plus", 1))
-# not in git, needed by runs: the native code, the tokenizer, and what is measured on
-BESIDE = ("native/libcpulm.so", "data/tokenizer/tokenizer.pkl", f"data/{SELECTION}", f"data/{SAMPLE}")
+# not in git, needed by runs: the native code, the tokenizer, what is measured on, and what tells the documents that
+# overlap it, which no source hands out
+BESIDE = ("native/libcpulm.so", "data/tokenizer/tokenizer.pkl", f"data/{SELECTION}", f"data/{SAMPLE}",
+          f"data/{OVERLAP}")
 # The points' scores without their weights, gathered into results/ to come back to the store.
 RESULTS = ("mkdir -p results/points && cp {out}/log.jsonl {out}/run.json results/ "
            "&& (cd {out}/points && find . -name '*.jsonl' -exec cp --parents {{}} ../../../results/points/ \\;)")

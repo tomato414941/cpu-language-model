@@ -1,8 +1,10 @@
 """Training batches from the allowed data, read as endless streams of documents.
 
 Each source hands out its documents in file order, again from the start when it runs out, and counts how many it has
-handed out, so that a restarted run skips them. FineWeb-Edu's rows are packed best-fit and start at a document, as in
-cpu-language-model-autoresearch's prepare.py; the other sources are packed as one continuous stream of tokens.
+handed out, so that a restarted run skips them. The documents that overlap the evaluation are not among them
+(overlap.py): nothing that learns from a source or looks it up reads them. FineWeb-Edu's rows are packed best-fit and
+start at a document, as in cpu-language-model-autoresearch's prepare.py; the other sources are packed as one
+continuous stream of tokens.
 """
 import gzip
 import itertools
@@ -12,6 +14,7 @@ from pathlib import Path
 import pyarrow.parquet as pq
 import torch
 
+import overlap
 from sources import HELD_OUT
 
 
@@ -41,21 +44,28 @@ def read_stories(path, block=1 << 24, separator="<|endoftext|>"):
 
 
 class Documents:
-    """The documents of some files, endlessly in file order; `consumed` counts those handed out."""
+    """The documents of some files, endlessly in file order, without those that `leave_out` tells (a function of a
+    document's text); `consumed` counts those handed out."""
 
-    def __init__(self, paths, read, skip=0):
+    def __init__(self, paths, read, skip=0, leave_out=None):
         if not paths:
             raise FileNotFoundError("a source has no files")
-        self.paths, self.read = list(paths), read
+        self.paths, self.read, self.leave_out = list(paths), read, leave_out
         self.documents = self._all()
         for _ in range(skip):
             next(self.documents)
         self.consumed = skip
 
+    def once(self):
+        """The documents of every file, once."""
+        for path in self.paths:
+            for text in self.read(path):
+                if self.leave_out is None or not self.leave_out(text):
+                    yield text
+
     def _all(self):
         while True:
-            for path in self.paths:
-                yield from self.read(path)
+            yield from self.once()
 
     def __next__(self):
         self.consumed += 1
@@ -65,17 +75,19 @@ class Documents:
         return [next(self) for _ in range(count)]
 
 
-def source(data, name, skip=0):
+def source(data, name, skip=0, whole=False):
     """A training source's documents: fineweb-edu (without its held-out shard), common-pile, tinystories, or any of
     the sources kept as parquet files with a text column (finemath-4plus, finemath-3plus, infiwebmath-4plus,
-    cosmopedia-v2)."""
+    cosmopedia-v2). Those that overlap the evaluation are left out, as the data directory's artifact tells them
+    (overlap.OVERLAP), unless the source is asked for `whole`."""
     directory = Path(data) / name
+    leave_out = None if whole else overlap.load(Path(data) / overlap.OVERLAP).holds
     if name == "common-pile":
-        return Documents(sorted(directory.glob("stack-edu-*.json.gz")), read_json_lines, skip)
+        return Documents(sorted(directory.glob("stack-edu-*.json.gz")), read_json_lines, skip, leave_out)
     if name == "tinystories":
-        return Documents(sorted(directory.glob("TinyStoriesV2-GPT4-train.txt")), read_stories, skip)
+        return Documents(sorted(directory.glob("TinyStoriesV2-GPT4-train.txt")), read_stories, skip, leave_out)
     paths = [path for path in sorted(directory.glob("*.parquet")) if path.name != HELD_OUT.get(name)]
-    return Documents(paths, read_parquet, skip)
+    return Documents(paths, read_parquet, skip, leave_out)
 
 
 def held_out(data):

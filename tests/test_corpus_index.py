@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from corpus_index import CorpusIndex, after, collect, processors
+from test_overlap import told
 
 BOS, VOCAB = 0, 6
 
@@ -147,8 +148,11 @@ class Words:
         return [[BOS] * bos + [int(word) for word in text.split()] for text in texts]
 
 
-def test_collecting_takes_each_sources_first_whole_documents_within_its_count_after_those_it_skips(tmp_path):
-    for name, texts in (("finemath-4plus", ["1 2 3", "4 5", "1 1 1 1"]), ("cosmopedia-v2", ["2 2", "3 3 3"])):
+def test_collecting_takes_each_sources_first_whole_documents_within_its_count_after_those_it_skips(
+        tmp_path, monkeypatch):
+    held = "7 7 7 7 7 7 7 7 7 7 7 7 7"  # a paragraph of the evaluation's text, which no corpus index holds
+    told(tmp_path, monkeypatch, paragraphs=[held])
+    for name, texts in (("finemath-4plus", ["1 2 3", held, "4 5", "1 1 1 1"]), ("cosmopedia-v2", ["2 2", "3 3 3"])):
         (tmp_path / name).mkdir()
         pq.write_table(pa.table({"text": texts}), tmp_path / name / "train-0.parquet")
     text, taken = collect(tmp_path, {"finemath-4plus": 8, "cosmopedia-v2": 100}, Words(), batch=2)
@@ -160,8 +164,9 @@ def test_collecting_takes_each_sources_first_whole_documents_within_its_count_af
     assert taken == {"finemath-4plus": dict(documents=2, tokens=8, skipped=1)}
 
 
-def test_a_corpus_index_built_after_another_takes_the_documents_that_follow_it(tmp_path):
+def test_a_corpus_index_built_after_another_takes_the_documents_that_follow_it(tmp_path, monkeypatch):
     (tmp_path / "data" / "finemath-4plus").mkdir(parents=True)
+    told(tmp_path / "data", monkeypatch)
     pq.write_table(pa.table({"text": ["1 2 3", "4 5", "1 1 1 1", "6 6"]}),
                    tmp_path / "data" / "finemath-4plus" / "train-0.parquet")
     for name, taken in (("first", dict(documents=1, tokens=4)), ("second", dict(documents=2, tokens=8, skipped=1))):

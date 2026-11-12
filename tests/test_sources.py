@@ -1,4 +1,5 @@
 from sources import select
+from test_overlap import PARAGRAPH, told
 
 
 def test_selection_takes_the_first_training_files_in_order_and_always_the_held_out_shard():
@@ -13,15 +14,17 @@ def test_a_source_without_a_held_out_file_selects_only_training_files():
     assert select("finemath-4plus", files, 1) == files[:1]
 
 
-def test_a_tokenizer_trains_to_the_size_asked_and_reads_text_back(tmp_path):
+def test_a_tokenizer_trains_to_the_size_asked_and_reads_text_back(tmp_path, monkeypatch):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    from tokenizer import Tokenizer, train
+    from tokenizer import Tokenizer, train, training_texts
     shards = tmp_path / "fineweb-edu"
     shards.mkdir()
     texts = ["the sum of two numbers is equal to the product of the others " * 4, "let x be a prime and y a ring " * 6]
-    pq.write_table(pa.table({"text": texts * 20}), shards / "shard_00000.parquet")
+    pq.write_table(pa.table({"text": [PARAGRAPH] + texts * 20}), shards / "shard_00000.parquet")
+    told(tmp_path, monkeypatch, paragraphs=[PARAGRAPH])
+    assert list(training_texts(shards)) == texts * 20  # without the document that overlaps the evaluation
     train(str(shards), str(tmp_path / "tokenizer"), vocab=300)
     tokenizer = Tokenizer.load(str(tmp_path / "tokenizer"))
     assert tokenizer.vocab == 300
