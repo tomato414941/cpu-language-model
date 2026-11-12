@@ -119,6 +119,22 @@ def test_a_category_scores_the_mean_of_its_members_and_a_source_the_mean_of_its_
         paloma.categories(domains)
 
 
+def test_a_text_that_lacks_a_member_scores_its_categories_from_the_others_only_when_it_is_partial(tmp_path):
+    texts = members_files()
+    texts["dolma-v1_5/val/val_books.jsonl.gz"] = ["", "  "]  # as Paloma's test text has no books of Dolma's
+    part = paloma.sample(prepared(tmp_path / "whole", texts), tmp_path / "part")
+    held = paloma.files(part)
+    assert ("dolma-v1_5", "books") not in held and len(held) == len(paloma.members()) - 1
+    domains = {f"{source}/{name}": 1.0 for source, name in held}
+    domains["redpajama/books"] = 3.0
+    with pytest.raises(ValueError, match="dolma-v1_5/books"):
+        paloma.categories(domains)
+    assert paloma.categories(domains, partial=True)["books"] == 3.0  # the one member of the books that is held
+    del domains["ptb/ptb"]
+    with pytest.raises(ValueError, match="news"):
+        paloma.categories(domains, partial=True)  # a category with no member at all has no score
+
+
 def test_bits_per_byte_are_the_negative_log_likelihood_in_bits_over_the_texts_bytes():
     assert paloma.bits_per_byte(-8 * math.log(2), 4) == pytest.approx(2.0)
 

@@ -10,7 +10,8 @@ import paloma
 from mixing import (CATEGORIES, as_one, components, corpus_index_predictions, evidence_mixer, gate_mixer,
                     improvement, load_models, model_sets, online_mixer, only, predict_again, record,
                     score_recording, side_by_side, temperature_predictions, ungated, ways)
-from olmes import answer_reader, evaluate
+import olmes_measure
+from olmes import answer_reader, evaluate, reserve
 from parts import PARTS, Gate, Mixture, OnlineMixture, continuous_cache
 from test_olmes import make_selection
 from test_paloma import members_files, prepared
@@ -433,3 +434,23 @@ def test_a_candidate_improves_on_the_standing_by_the_mean_of_the_categories_rate
     assert len(CATEGORIES) == 11
     assert improvement(candidate, standing) == pytest.approx((0.5 - 0.1) / 11)
     assert improvement(standing, standing) == 0
+
+
+def test_the_reserves_recording_is_scored_by_the_tasks_and_the_text_that_the_reserve_holds(tmp_path):
+    whole = make_selection(tmp_path)
+    requests, = tmp_path.glob("requests-*")
+    selection = olmes_measure.select(requests, tmp_path, ["test:bpb", "test:rc"], per_task=1)
+    aside = reserve(requests, selection, tmp_path, per_task=1)
+    texts = members_files("test")
+    texts["dolma-v1_5/test/test_books.jsonl.gz"] = []  # Paloma's test text has no books of Dolma's
+    text = paloma.sample(prepared(tmp_path / "paloma", texts, "test"), tmp_path)
+    assert text.name.startswith("paloma-test-sample-")
+    recording = record(small_mixture(), encode, 0, aside, context=16, batch_tokens=40, suites=SUITES, text=text,
+                       token_bytes=torch.tensor([0] + [1] * 63))
+    got, = score_recording(recording, aside, gate_mixer, suites=SUITES)
+    assert math.isfinite(got["bpb"]) and all(math.isfinite(got[category]) for category in paloma.READ)
+    assert "paloma:dolma-v1_5/books" not in recording["windows"]
+    assert len(recording["windows"]["qa:bpb"]) == 1  # the one question that the selection does not hold
+    assert olmes_measure.read_selection(aside)[2]["qa:bpb"][0]["doc_id"] != \
+        olmes_measure.read_selection(selection)[2]["qa:bpb"][0]["doc_id"]
+    assert whole != aside

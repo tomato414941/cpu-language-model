@@ -43,7 +43,9 @@ import torch
 
 from corpus_index_server import name_of, open_corpus_index
 from learn import EVAL_LENGTH
-from olmes import ANSWERED, SELECTION, SUITES, answered
+import olmes
+import paloma
+from olmes import ANSWERED, SELECTION, SUITES, answered, is_reserve
 from paloma import ALIAS, READ, SAMPLE, bits_per_byte
 from paloma import categories as read_categories
 from paloma import rows as text_rows
@@ -321,10 +323,11 @@ def score_recording(recording, selection, mixer, suites=SUITES, keeps=(None,), p
     """The suites' scores under `mixer` ({field: score}), one for each of `keeps`: None for every question, or a
     function of a question's index that tells which questions to count. Of the three suites of SUITES, the scores of
     the categories of what a model answers (olmes.ANSWERED) come with them, and of a recording that holds Paloma's
-    text, the categories of what it reads (paloma.READ) come with the scores of every question. `rows`, a dict, is
-    given each task's questions' log-likelihoods of their answers, and each domain's rows' ({task or domain:
-    [nats]})."""
+    text, the categories of what it reads (paloma.READ) come with the scores of every question. A reserve's
+    categories are of the tasks and of the text that it holds. `rows`, a dict, is given each task's questions'
+    log-likelihoods of their answers, and each domain's rows' ({task or domain: [nats]})."""
     groups, metrics, tasks = olmes_measure.read_selection(selection)
+    partial = is_reserve(selection)
     scores, domains = [{} for _ in keeps], {}
     for alias, totals in row_totals(recording, mixer, prior).items():
         if rows is not None:
@@ -346,9 +349,9 @@ def score_recording(recording, selection, mixer, suites=SUITES, keeps=(None,), p
     found = [{field: olmes_measure.suite_scores(reached, kept)[suite] for suite, field in suites.items()}
              for kept in scores]
     if suites is SUITES:  # the three suites whole: the categories of what a model answers come from their tasks
-        found = [{**fields, **answered(groups, kept)} for fields, kept in zip(found, scores)]
+        found = [{**fields, **answered(groups, kept, partial)} for fields, kept in zip(found, scores)]
     if domains:
-        read = read_categories(domains)
+        read = read_categories(domains, partial)
         found = [{**fields, **read} if keep is None else fields for fields, keep in zip(found, keeps)]
     return found
 
@@ -527,6 +530,9 @@ def main():
     parser.add_argument("--temperatures", type=float, nargs="+", default=[0.8, 0.9, 1.1, 1.25],
                         help="for temperatures: predict with the model's distribution at each of these")
     parser.add_argument("--selection", default=None, help=f"default: data/{SELECTION}")
+    parser.add_argument("--reserve", action="store_true",
+                        help="read the questions and the text that are kept aside instead (olmes.RESERVE and "
+                             "paloma.RESERVE in the data directory): at milestones alone")
     parser.add_argument("--text", default=None,
                         help=f"for record: the artifact of Paloma's text to read as well, which stays beside the "
                              f"selection (default: {SAMPLE} there; '' for the questions alone)")
@@ -569,7 +575,7 @@ def main():
     parser.add_argument("--samples", type=int, default=256,
                         help="the most occurrences a corpus index counts per order")
     args = parser.parse_args()
-    selection = args.selection or os.path.join(args.data, SELECTION)
+    selection = args.selection or os.path.join(args.data, olmes.RESERVE if args.reserve else SELECTION)
     named = os.path.basename(os.path.normpath(selection))
 
     rows, scores = {}, {}  # each way's questions' log-likelihoods and its scores, for --rows and --scores
@@ -611,7 +617,8 @@ def main():
         _, model, parts, gate, tokenizer = load_point(args.point, args.data, corpus_indexes=opened)
         model.eval()
         olmes_measure.check(selection)
-        read = os.path.join(os.path.dirname(os.path.normpath(selection)), SAMPLE) if args.text is None else args.text
+        read = args.text if args.text is not None else os.path.join(
+            os.path.dirname(os.path.normpath(selection)), paloma.RESERVE if args.reserve else SAMPLE)
         if read:
             olmes_measure.check(read)
         torch.save(record(Mixture(model, parts, gate), tokenizer.encode, tokenizer.bos, selection,

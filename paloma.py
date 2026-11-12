@@ -17,7 +17,9 @@ documents in their order, each from its beginning for the domain's bytes spread 
 than DOCUMENT_BYTES (about what a model reads at once, so that long documents are read far from their beginnings
 too), until the domain's bytes are full. The part is chosen by the text's order alone, before anything is measured.
 SAMPLE is that part of the validation text (about 4.7 million of this line's tokens), which the line's measurements
-read; it is kept in the data directory beside the OLMES selection.
+read; it is kept in the data directory beside the OLMES selection. RESERVE is the same part of the test text, kept
+aside as OLMES's reserve is (olmes.py): read at milestones alone. Paloma's test text has no books of Dolma's, so
+that member is not in it.
 
 Nothing that learns or is looked up reads a document that holds a paragraph of Paloma's text: `paragraphs` gives the
 paragraphs that count, as Paloma's guideline finds them (appendix C.1.1), and `holds_paragraph` finds a document.
@@ -56,6 +58,7 @@ CATEGORIES = {
 }
 READ = tuple(CATEGORIES)
 SAMPLE = "paloma-val-sample-0ee493497ff12446"  # `sample` of paloma-val-2b60e4850e11cb21, `prepare`'s validation text
+RESERVE = "paloma-test-sample-67d8307ccfdc815a"  # `sample` of paloma-test-dcd7bc459cd70f37, `prepare`'s test text
 # The fixed part that this line reads (sample): bytes of a member, the least of a domain, the least of a document.
 MEMBER_BYTES, DOMAIN_BYTES, DOCUMENT_BYTES = 400_000, 24_000, 8_000
 # A paragraph counts from this many tokens on, the length that Paloma takes from GPT-3's and Gopher's checks: shorter
@@ -147,7 +150,7 @@ def beginning(text, limit):
 def sample(artifact, out, member_bytes=MEMBER_BYTES, domain_bytes=DOMAIN_BYTES, document_bytes=DOCUMENT_BYTES):
     """The fixed part of an artifact that `prepare` made, as an artifact of its own with one file for each domain: of
     each domain the beginnings of its first documents, as the module's description gives them. Documents without
-    text are passed over."""
+    text are passed over, and so is a domain without any."""
     import olmes_measure
 
     artifact, out = Path(artifact), Path(out)
@@ -166,7 +169,7 @@ def sample(artifact, out, member_bytes=MEMBER_BYTES, domain_bytes=DOMAIN_BYTES, 
     for (source, name), paths in held.items():
         texts = [text for text in documents(paths) if text.strip()]
         if not texts:
-            raise ValueError(f"{source}/{name} holds no text")
+            continue
         budget = max(member_bytes // domains[owner[source, name]], domain_bytes)
         share = max(budget // len(texts), document_bytes)
         kept, taken = [], 0
@@ -210,19 +213,26 @@ def bits_per_byte(nats, size):
     return -nats / (math.log(2) * size)
 
 
-def categories(domains):
+def categories(domains, partial=False):
     """Each category's bits per byte (READ) from each domain's ({SOURCE/DOMAIN: BPB}): a member is its one domain or
-    the mean of its source's, and a category the mean of its members."""
+    the mean of its source's, and a category the mean of its members. Every member is scored, unless the text is
+    `partial`, as the reserve's is: its categories are of the members that it holds."""
 
-    def member(source, name):
+    def member(name):
+        source, _, one = name.partition("/")
         found = [bits for key, bits in domains.items()
-                 if key.partition("/")[0] == source and name in ("", key.partition("/")[2])]
-        if not found:
-            raise ValueError(f"no domain of {source}/{name} is scored")
-        return sum(found) / len(found)
+                 if key.partition("/")[0] == source and one in ("", key.partition("/")[2])]
+        if not found and not partial:
+            raise ValueError(f"no domain of {name} is scored")
+        return sum(found) / len(found) if found else None
 
-    return {category: sum(member(*name.partition("/")[::2]) for name in names) / len(names)
-            for category, names in CATEGORIES.items()}
+    scores = {}
+    for category, names in CATEGORIES.items():
+        found = [bits for bits in map(member, names) if bits is not None]
+        if not found:
+            raise ValueError(f"no member of {category} is scored")
+        scores[category] = sum(found) / len(found)
+    return scores
 
 
 def paragraphs(text):
