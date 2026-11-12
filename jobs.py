@@ -8,6 +8,7 @@ and deletes the server.
     python jobs.py runs-remote/NAME ... --compare base prose code --compare base web wiki code   # two comparisons
     python jobs.py runs-remote/NAME --configuration base=in/base.pt prose=in/prose.pt --beside in/web.pt \
         --file in/base.pt KEY SHA256 BYTES --file in/prose.pt ... --file in/web.pt ...   # score what the store holds
+    python jobs.py runs-remote/NAME --weights base=in/base.pt --file in/base.pt KEY SHA256 BYTES --reserve
 
 write spec.json and code.tar.gz in runs-remote/NAME. The code is the committed tree with what git does not keep:
 the native code, the tokenizer, the evaluation's selection, the part of Paloma's text that is read and what tells
@@ -21,14 +22,19 @@ each size. The third compares ways of learning on one machine: each variant lear
 learn.py, from the checkpoint that the store holds under KEY if --start names one, and its last point is measured:
 its recording of the questions and of Paloma's text (mixing.py record), the recording's scores in the eleven
 categories (the model by itself, and with what stands beside it under the mixing that goes on learning) and the
-weights that it scored come back with its log and settings. With --at-once the variants run at the same time, each on two
-processors of its own, as on the line's machine, so the rented machine needs two for each; with --compare the
+weights that it scored come back with its log and settings. With --at-once the variants run at the same time, each
+on two processors of its own, as on the line's machine, so the rented machine needs two for each; with --compare the
 variants' recordings are then scored side by side, the first against the others (mixing.py models): all the
 variants, or those named, and --compare may be given several times. The fourth scores a configuration from files
 that the store already holds: several models' recordings side by side, and again with saved predictions of the same
 positions beside them (corpus indexes' predictions, for instance); the scores come back, as they are printed and as
 a file of each set's, and each question's log-likelihood under each set. It trains nothing and downloads no training
-data.
+data. The fifth records weights that the store holds (a point's scored weights, as a variant brings them back) again.
+
+The reserve (olmes.RESERVE and paloma.RESERVE) is recorded when --reserve asks: a variant's last point on it as
+well, and stored weights on it instead of the selection. With --reserve-recording a run that measures corpus indexes
+keeps their predictions of the reserve's positions too, unscored, so that no corpus index is built again for a
+milestone. Nothing here scores the reserve.
 
 `job-runner run DIRECTORY` carries a run, given the store's key (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and
 AWS_ENDPOINT_URL), the Hetzner Cloud token (HCLOUD_TOKEN, which job-runner takes from its own .env, the one its
@@ -44,6 +50,8 @@ import sys
 import tarfile
 from pathlib import Path
 
+import olmes
+import paloma
 from olmes import SELECTION
 from overlap import OVERLAP
 from paloma import SAMPLE
@@ -58,6 +66,7 @@ SOURCES = (("fineweb-edu", 20), ("finemath-4plus", 4), ("common-pile", 2), ("cos
 # overlap it, which no source hands out
 BESIDE = ("native/libcpulm.so", "data/tokenizer/tokenizer.pkl", f"data/{SELECTION}", f"data/{SAMPLE}",
           f"data/{OVERLAP}")
+RESERVED = (f"data/{olmes.RESERVE}", f"data/{paloma.RESERVE}")  # the reserve, which goes with a run that records it
 # The points' scores without their weights, gathered into results/ to come back to the store.
 RESULTS = ("mkdir -p results/points && cp {out}/log.jsonl {out}/run.json results/ "
            "&& (cd {out}/points && find . -name '*.jsonl' -exec cp --parents {{}} ../../../results/points/ \\;)")
@@ -65,6 +74,7 @@ RESULTS = ("mkdir -p results/points && cp {out}/log.jsonl {out}/run.json results
 
 INDEX_SOURCES = ("fineweb-edu", "cosmopedia-v2", "finemath-4plus", "infiwebmath-4plus", "common-pile")
 RECORDING = f"point/mixing-{SELECTION}.pt"  # where a run that measures corpus indexes finds its point's recording
+RESERVE_RECORDING = f"point/mixing-{olmes.RESERVE}.pt"  # and a recording of the reserve, if it predicts that too
 # Build a corpus index of each source and predict the recording's positions with it; then score the predictions, each
 # corpus index alone and all of them side by side. The scores come back, and each corpus index's predictions, which
 # can stand beside any models' recordings of the same positions later (mixing.py models --corpus-indexes).
@@ -75,7 +85,7 @@ ALONE = (" && .venv/bin/python -u mixing.py score point --corpus-indexes {corpus
 MEASURE = ("mkdir -p results && for source in {sources}; do before=; for slice in {slices}; do "
            "corpus_index=runs/corpus-index-$source-{size}m$slice; "
            ".venv/bin/python -u corpus_index.py $corpus_index --take $source:{size}e6 $before "
-           "&& .venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index "
+           "&& .venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index{reserve} "
            "&& cat $corpus_index/corpus_index.json >> {scores} && rm -f $corpus_index/*.bin || exit 1; "
            "before=\"--after $corpus_index\"; done; done{alone} "
            "&& .venv/bin/python -u mixing.py score point --corpus-indexes {corpus_indexes} --together "
@@ -88,7 +98,7 @@ START = "start/checkpoint.pt"  # where a run of variants finds the checkpoint th
 VARIANT = ("mkdir -p {out} results/{name}{start} "
            "&& .venv/bin/python -u learn.py --out {out} {learn} "
            "&& point=$(ls -d {out}/points/*h | sort | tail -n 1) "
-           "&& .venv/bin/python -u mixing.py record $point{data}{indexes} "
+           "&& .venv/bin/python -u mixing.py record $point{data}{indexes}{reserve} "
            "&& .venv/bin/python -u mixing.py models {name}=$point/mixing-{selection}.pt{data} --plain "
            "--scores results/{name}/scores.json > results/{name}/scores.txt "
            "&& cp $point/mixing-*.pt $point/scored.pt {out}/log.jsonl {out}/run.json results/{name}/ && rm -rf {out}")
@@ -118,11 +128,14 @@ def learn_steps(name, learn_args):
             {"name": "results", "command": ["bash", "-c", RESULTS.format(out=out)], "outputs": ["results"]}]
 
 
-def corpus_index_steps(sizes, slices=1):
+def corpus_index_steps(sizes, slices=1, reserve=False):
     """For each size in millions of tokens, measure on the recording a corpus index of that size of each source, and
     bring back the scores and each corpus index's predictions of the recording's positions. With `slices`, each
     source has that many corpus indexes of the size, one after another in its documents, every one a predictor of
-    its own; side by side they are scored at 0.05 and at 0.1 for each source's slices together."""
+    its own; side by side they are scored at 0.05 and at 0.1 for each source's slices together. With `reserve`, each
+    corpus index predicts the positions of the reserve's recording too, and those predictions come back unscored."""
+    also = " && .venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index --reserve" \
+        if reserve else ""
     steps = []
     marks = [""] + [f"-{slice}" for slice in range(2, slices + 1)]
     for size in sizes:
@@ -131,10 +144,11 @@ def corpus_index_steps(sizes, slices=1):
                                   for mark in marks)
         priors = "0.05" if slices == 1 else f"{0.05 / slices:g} {0.1 / slices:g}"
         alone = ALONE.format(corpus_indexes=corpus_indexes, scores=scores) if slices == 1 else ""
-        steps.append({"name": f"corpus-indexes-{size}m", "inputs": [RECORDING], "outputs": [scores, predictions],
+        steps.append({"name": f"corpus-indexes-{size}m", "inputs": [RECORDING] + [RESERVE_RECORDING] * reserve,
+                      "outputs": [scores, predictions],
                       "command": ["bash", "-c", MEASURE.format(
                           sources=" ".join(INDEX_SOURCES), size=size, scores=scores, predictions=predictions,
-                          corpus_indexes=corpus_indexes, priors=priors, alone=alone,
+                          corpus_indexes=corpus_indexes, priors=priors, alone=alone, reserve=also,
                           slices=" ".join(f"'{mark}'" for mark in marks))]})
     return steps
 
@@ -172,14 +186,29 @@ COMPARE = (".venv/bin/python -u mixing.py models {recordings} --mixers >> result
            "&& echo --- >> results/models.txt")
 
 
-def variant_steps(variants, started=False, at_once=False, compare=()):
+# Record stored weights again: a point's scored weights, put where a point keeps them.
+WEIGHTS = ("mkdir -p runs/{name}/points/stored results/{name} && cp {path} runs/{name}/points/stored/scored.pt "
+           "&& .venv/bin/python -u mixing.py record runs/{name}/points/stored{reserve} "
+           "&& cp runs/{name}/points/stored/mixing-*.pt results/{name}/ && rm -rf runs/{name}")
+
+
+def weights_steps(weights, reserve=False):
+    """One step for each of the stored weights, a (name, path): record them on the selection, or with `reserve` on
+    the reserve instead, and bring the recording back."""
+    return [{"name": name, "inputs": [path], "outputs": [f"results/{name}"],
+             "command": ["bash", "-c", WEIGHTS.format(name=name, path=shlex.quote(path),
+                                                       reserve=" --reserve" if reserve else "")]}
+            for name, path in weights]
+
+
+def variant_steps(variants, started=False, at_once=False, compare=(), reserve=False):
     """One step for each variant, a (name, learn.py's arguments): learn, from the stored checkpoint if `started`,
     and measure the last point. The corpus indexes that a variant learns beside are its parts again when it is
     measured, with the data directory that it learned from if it names one (--data: its tokenizer). With `at_once`
     the variants are one step that runs them at the same time, each on PROCESSORS
     processors of its own; one that fails does not stop the others, and is marked in its results. `compare` lists
     comparisons, each the names of the variants whose recordings a last step scores side by side (none: all the
-    variants)."""
+    variants). With `reserve`, each variant's last point is recorded on the reserve as well."""
     steps = []
     for name, learn_args in variants:
         indexes = []
@@ -190,11 +219,12 @@ def variant_steps(variants, started=False, at_once=False, compare=()):
                 indexes.append(value)
         # the variant's own data directory, which holds its tokenizer, is its measuring's too
         data = f" --data {shlex.quote(learn_args[learn_args.index('--data') + 1])}" if "--data" in learn_args else ""
+        measured = "".join(f" {part}" for part in (["--corpus-indexes", *indexes] if indexes else []))
+        again = f" && .venv/bin/python -u mixing.py record $point{data}{measured} --reserve" if reserve else ""
         command = VARIANT.format(out=f"runs/{name}", name=name, learn=shlex.join(learn_args), data=data,
-                                 selection=SELECTION,
+                                 selection=SELECTION, reserve=again,
                                  start=f" && cp {START} runs/{name}/checkpoint.pt" if started else "",
-                                 indexes="".join(f" {part}" for part in (["--corpus-indexes", *indexes] if indexes
-                                                                         else [])))
+                                 indexes=measured)
         steps.append({"name": name, "inputs": [START] if started else [], "outputs": [f"results/{name}"],
                       "command": ["bash", "-c", command]})
     if at_once:
@@ -220,8 +250,8 @@ def variant_steps(variants, started=False, at_once=False, compare=()):
     return steps
 
 
-def write_code(path):
-    """The committed tree, its commit's short hash as COMMIT, and the files of BESIDE, as a gzipped tar."""
+def write_code(path, beside=BESIDE):
+    """The committed tree, its commit's short hash as COMMIT, and the files `beside`, as a gzipped tar."""
     if subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True,
                       check=True).stdout.strip():
         raise SystemExit("commit the changes first: the run takes the committed tree")
@@ -233,7 +263,7 @@ def write_code(path):
         stamp = tarfile.TarInfo("COMMIT")
         stamp.size = len(commit.stdout)
         code.addfile(stamp, io.BytesIO(commit.stdout.encode()))
-        for item in BESIDE:
+        for item in beside:
             code.add(item)
     return commit.stdout.strip()
 
@@ -276,6 +306,15 @@ def main():
     parser.add_argument("--merge", type=int, default=1, metavar="SLICES",
                         help="for --configuration: every so many of --beside in a row are slices of one corpus "
                              "index, read as one")
+    parser.add_argument("--weights", nargs="+", metavar="NAME=PATH",
+                        help="record these stored weights again (each a --file's PATH, a point's scored weights), "
+                             "instead of running learn.py")
+    parser.add_argument("--reserve", action="store_true",
+                        help="record the reserve: each variant's last point on it as well, or the --weights on it "
+                             "instead of the selection")
+    parser.add_argument("--reserve-recording", nargs=3, metavar=("KEY", "SHA256", "BYTES"),
+                        help="for --corpus-indexes: the store's key of a recording of the reserve, whose positions "
+                             "the corpus indexes then predict too")
     parser.add_argument("--setup", action="append", default=[], metavar="COMMAND",
                         help="a shell command to run on the machine after the usual setup")
     parser.add_argument("--at-once", action="store_true",
@@ -299,17 +338,28 @@ def main():
         if missing:
             parser.error("no --file gives " + ", ".join(missing))
         sources = () if args.sources is None else sources  # nothing learns: no training data is read
+    elif args.weights:
+        if learn_args or args.variant or args.corpus_indexes:
+            parser.error("--weights records stored files alone")
+        steps, files = weights_steps([entry.split("=", 1) for entry in args.weights], args.reserve), stored
+        missing = [step["inputs"][0] for step in steps if step["inputs"][0] not in {file["path"] for file in files}]
+        if missing:
+            parser.error("no --file gives " + ", ".join(missing))
+        sources = () if args.sources is None else sources  # nothing learns: no training data is read
     elif args.corpus_indexes:
         if not args.recording or learn_args:
             parser.error("--corpus-indexes needs --recording, and takes no arguments of learn.py")
         key, sha256, size = args.recording
-        steps = corpus_index_steps(args.corpus_indexes, args.slices)
+        steps = corpus_index_steps(args.corpus_indexes, args.slices, bool(args.reserve_recording))
         files = [dict(path=RECORDING, key=key, sha256=sha256, bytes=int(size))]
+        if args.reserve_recording:
+            key, sha256, size = args.reserve_recording
+            files.append(dict(path=RESERVE_RECORDING, key=key, sha256=sha256, bytes=int(size)))
     elif args.variant:
         if learn_args:
             parser.error("--variant takes learn.py's arguments itself")
         steps = variant_steps([(variant, shlex.split(text)) for variant, text in args.variant], bool(args.start),
-                              args.at_once, args.compare or ())
+                              args.at_once, args.compare or (), args.reserve)
         files = [dict(path=START, key=args.start[0], sha256=args.start[1], bytes=int(args.start[2]))] \
             if args.start else []
         files += stored
@@ -319,7 +369,8 @@ def main():
     else:
         steps, files = learn_steps(name, learn_args), []
     args.directory.mkdir(parents=True, exist_ok=True)
-    commit = write_code(args.directory / "code.tar.gz")
+    reserved = args.reserve or bool(args.reserve_recording)
+    commit = write_code(args.directory / "code.tar.gz", BESIDE + RESERVED * reserved)
     value = spec(name, steps, args.budget, dict(MACHINE, server_type=args.server_type), sources, files)
     value["setup"] += [["bash", "-c", command] for command in args.setup]
     (args.directory / "spec.json").write_text(json.dumps(value, indent=2) + "\n")

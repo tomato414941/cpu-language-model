@@ -3,9 +3,9 @@ import subprocess
 
 import pytest
 
-from jobs import (INDEX_SOURCES, RECORDING, START, configuration_steps, corpus_index_steps, learn_steps, spec,
-                  variant_steps)
-from olmes import SELECTION
+from jobs import (INDEX_SOURCES, RECORDING, RESERVE_RECORDING, START, configuration_steps, corpus_index_steps,
+                  learn_steps, spec, variant_steps, weights_steps)
+from olmes import RESERVE, SELECTION
 
 
 def test_a_run_rents_the_lines_machine_type_and_runs_learn_with_its_arguments_into_runs_of_its_name():
@@ -216,3 +216,36 @@ def test_a_variant_that_names_its_data_directory_is_measured_with_it(machine):
     plain, = variant_steps([("small", ["--until", "2"])])
     assert "--data" not in plain["command"][2]
     assert step["command"][2].count("--data data-32k") == 3   # learning, the recording and its scoring
+
+
+def test_the_reserve_is_recorded_only_when_asked_and_corpus_indexes_then_predict_it_unscored(machine):
+    directory, environment = machine
+    plain, = variant_steps([("base", ["--until", "26"])], started=True)
+    assert "--reserve" not in plain["command"][2]
+    step, = variant_steps([("base", ["--until", "26", "--corpus-indexes", "runs/later"])], started=True, reserve=True)
+    subprocess.run(step["command"], cwd=directory, env=environment, check=True)
+    calls = (directory / "calls.txt").read_text().splitlines()
+    assert calls[1:3] == ["-u mixing.py record runs/base/points/00026.000h --corpus-indexes runs/later",
+                          "-u mixing.py record runs/base/points/00026.000h --corpus-indexes runs/later --reserve"]
+    indexed, = corpus_index_steps([800], reserve=True)
+    assert indexed["inputs"] == [RECORDING, RESERVE_RECORDING] == [f"point/mixing-{SELECTION}.pt",
+                                                                 f"point/mixing-{RESERVE}.pt"]
+    command = indexed["command"][2]
+    assert command.count("mixing.py corpus-index point --corpus-indexes $corpus_index --reserve") == 1
+    assert command.count("--reserve") == 1  # predicted, and not scored
+    assert corpus_index_steps([800])[0]["inputs"] == [RECORDING]
+
+
+def test_stored_weights_are_recorded_again_on_the_selection_or_on_the_reserve(machine):
+    directory, environment = machine
+    (directory / "in").mkdir()
+    (directory / "in" / "base.pt").write_text("weights")
+    step, = weights_steps([("base", "in/base.pt")], reserve=True)
+    assert (step["name"], step["inputs"], step["outputs"]) == ("base", ["in/base.pt"], ["results/base"])
+    subprocess.run(step["command"], cwd=directory, env=environment, check=True)
+    assert (directory / "calls.txt").read_text().splitlines() == [
+        "-u mixing.py record runs/base/points/stored --reserve"]
+    assert [file.name for file in (directory / "results" / "base").iterdir()] == [f"mixing-{SELECTION}.pt"]
+    assert not (directory / "runs" / "base").exists()
+    again, = weights_steps([("base", "in/base.pt")])
+    assert "--reserve" not in again["command"][2]
