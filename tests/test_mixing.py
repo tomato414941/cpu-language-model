@@ -280,6 +280,19 @@ def test_models_are_scored_each_alone_the_later_ones_together_and_all_and_under_
         assert math.isfinite(got["bpb"])
 
 
+def test_a_model_scored_by_itself_has_no_other_predictor_beside_it(tmp_path):
+    selection = make_selection(tmp_path)
+    recording = record(small_mixture(), encode, 0, selection, context=16, batch_tokens=40, suites=SUITES)
+    listed = {name: (side, mixer, priors) for name, side, mixer, priors in model_sets({"base": recording}, plain=True)}
+    assert list(listed) == ["base", "base, the model by itself"]
+    side, mixer, priors = listed["base, the model by itself"]
+    assert side["names"] == ["base model"] and priors == [1.0]
+    alone, = score_recording(side, selection, mixer, suites=SUITES, prior=priors)
+    model = lambda log_probs, log_weights, valid: log_probs[..., 0]
+    expected, = score_recording(recording, selection, model, suites=SUITES)
+    assert alone["bpb"] == pytest.approx(expected["bpb"])
+
+
 def test_models_are_scored_again_with_saved_predictions_beside_them_which_take_their_share_from_all_the_others(
         tmp_path):
     selection = make_selection(tmp_path)

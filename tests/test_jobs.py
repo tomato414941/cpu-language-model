@@ -95,17 +95,19 @@ def test_a_variant_learns_on_from_the_stored_checkpoint_and_its_last_point_is_me
     fake = tmp_path / ".venv" / "bin" / "python"
     fake.write_text('#!/bin/sh\necho "$@" >> calls.txt\n'
                     'case "$2" in learn.py) test -f "$4/checkpoint.pt" && mkdir -p "$4/points/00026.000h" '
-                    '&& : > "$4/log.jsonl" && : > "$4/run.json";; '
-                    'mixing.py) : > "$4/mixing-selection.pt";; score.py) echo "{}";; esac\n')
+                    '&& : > "$4/log.jsonl" && : > "$4/run.json" && : > "$4/points/00026.000h/scored.pt";; '
+                    'mixing.py) case "$3" in record) : > "$4/mixing-selection.pt";; *) echo scored;; esac;; esac\n')
     fake.chmod(0o755)
     subprocess.run(step["command"], cwd=tmp_path, check=True)
     calls = (tmp_path / "calls.txt").read_text().splitlines()
-    assert calls[0] == "-u learn.py --out runs/wide --until 26 --corpus-indexes runs/later --points-only"
-    assert calls[1] == "-u score.py runs/wide/points/00026.000h --corpus-indexes runs/later"
-    assert calls[2] == "-u score.py runs/wide/points/00026.000h --model-alone"
-    assert calls[4] == "-u mixing.py record runs/wide/points/00026.000h --corpus-indexes runs/later"
+    assert calls == [
+        "-u learn.py --out runs/wide --until 26 --corpus-indexes runs/later --points-only",
+        "-u mixing.py record runs/wide/points/00026.000h --corpus-indexes runs/later",
+        f"-u mixing.py models wide=runs/wide/points/00026.000h/mixing-{SELECTION}.pt --plain "
+        "--scores results/wide/scores.json"]
     kept = sorted(path.name for path in (tmp_path / "results" / "wide").iterdir())
-    assert kept == ["log.jsonl", "mixing-selection.pt", "run.json", "scores.jsonl"]
+    assert kept == ["log.jsonl", "mixing-selection.pt", "run.json", "scored.pt", "scores.txt"]
+    assert (tmp_path / "results" / "wide" / "scores.txt").read_text() == "scored\n"
     assert not (tmp_path / "runs" / "wide").exists()
     fresh, = variant_steps([("small", ["--until", "2"])])
     assert fresh["inputs"] == [] and "checkpoint.pt" not in fresh["command"][2]
@@ -123,9 +125,9 @@ def machine(tmp_path):
     python.write_text('#!/bin/sh\necho "$@" >> calls.txt\n'
                       'case "$2" in learn.py) case "$*" in *--fail*) exit 1;; esac; '
                       'test -f "$4/checkpoint.pt" && mkdir -p "$4/points/00026.000h" '
-                      '&& : > "$4/log.jsonl" && : > "$4/run.json";; '
+                      '&& : > "$4/log.jsonl" && : > "$4/run.json" && : > "$4/points/00026.000h/scored.pt";; '
                       f'mixing.py) case "$3" in record) : > "$4/mixing-{SELECTION}.pt";; *) echo compared;; esac;; '
-                      'score.py) echo "{}";; esac\n')
+                      'esac\n')
     taskset = tmp_path / "bin" / "taskset"
     taskset.parent.mkdir()
     taskset.write_text('#!/bin/sh\necho "$2" >> processors.txt\nshift 2\nexec "$@"\n')
@@ -151,7 +153,7 @@ def test_variants_at_once_run_as_one_step_each_on_two_processors_of_its_own_and_
     assert "-u learn.py --out runs/wide --until 26 --mix fineweb-edu:1" in calls
     for name in ("base", "wide"):
         kept = sorted(file.name for file in (directory / "results" / name).iterdir())
-        assert kept == ["log.jsonl", f"mixing-{SELECTION}.pt", "output.txt", "run.json", "scores.jsonl"]
+        assert kept == ["log.jsonl", f"mixing-{SELECTION}.pt", "output.txt", "run.json", "scored.pt", "scores.txt"]
     subprocess.run(compare["command"], cwd=directory, env=environment, check=True)
     assert (directory / "calls.txt").read_text().splitlines()[-1] == \
         f"-u mixing.py models base={recordings[0]} wide={recordings[1]} --mixers"
@@ -178,7 +180,7 @@ def test_a_variant_that_fails_among_those_at_once_is_marked_and_the_others_resul
     directory, environment = machine
     together, = variant_steps([("base", ["--until", "26"]), ("broken", ["--fail"])], started=True, at_once=True)
     subprocess.run(together["command"], cwd=directory, env=environment, check=True)
-    assert (directory / "results" / "base" / "scores.jsonl").exists()
+    assert (directory / "results" / "base" / "scores.txt").exists()
     assert not (directory / "results" / "base" / "failed").exists()
     assert (directory / "results" / "broken" / "failed").read_text() == "1\n"
     assert (directory / "results" / "broken" / "output.txt").exists()
@@ -213,4 +215,4 @@ def test_a_variant_that_names_its_data_directory_is_measured_with_it(machine):
     assert calls[0] == "-u learn.py --out runs/large --data data-32k --until 2"
     plain, = variant_steps([("small", ["--until", "2"])])
     assert "--data" not in plain["command"][2]
-    assert step["command"][2].count("--data data-32k") == 5   # learning, three scorings and the recording
+    assert step["command"][2].count("--data data-32k") == 3   # learning, the recording and its scoring

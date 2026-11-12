@@ -19,8 +19,9 @@ a point's recording (mixing.py record) that the store already holds under KEY: f
 many million tokens of each source, scored each alone and all side by side, and the scores come back, one file for
 each size. The third compares ways of learning on one machine: each variant learns with its own arguments of
 learn.py, from the checkpoint that the store holds under KEY if --start names one, and its last point is measured:
-its scores with its parts, with the model alone and with the mixing that goes on learning, and its recording
-(mixing.py record) come back with its log and settings. With --at-once the variants run at the same time, each on two
+its recording of the questions and of Paloma's text (mixing.py record), the recording's scores in the eleven
+categories (the model by itself, and with what stands beside it under the mixing that goes on learning) and the
+weights that it scored come back with its log and settings. With --at-once the variants run at the same time, each on two
 processors of its own, as on the line's machine, so the rented machine needs two for each; with --compare the
 variants' recordings are then scored side by side, the first against the others (mixing.py models): all the
 variants, or those named, and --compare may be given several times. The fourth scores a configuration from files
@@ -87,12 +88,10 @@ START = "start/checkpoint.pt"  # where a run of variants finds the checkpoint th
 VARIANT = ("mkdir -p {out} results/{name}{start} "
            "&& .venv/bin/python -u learn.py --out {out} {learn} "
            "&& point=$(ls -d {out}/points/*h | sort | tail -n 1) "
-           "&& .venv/bin/python -u score.py $point{data}{indexes} >> results/{name}/scores.jsonl "
-           "&& .venv/bin/python -u score.py $point{data} --model-alone >> results/{name}/scores.jsonl "
-           "&& .venv/bin/python -u score.py $point{data} --online 0.3 --continuous-caches 5 10 20{indexes} "
-           ">> results/{name}/scores.jsonl "
            "&& .venv/bin/python -u mixing.py record $point{data}{indexes} "
-           "&& cp $point/mixing-*.pt {out}/log.jsonl {out}/run.json results/{name}/ && rm -rf {out}")
+           "&& .venv/bin/python -u mixing.py models {name}=$point/mixing-{selection}.pt{data} --plain "
+           "--scores results/{name}/scores.json > results/{name}/scores.txt "
+           "&& cp $point/mixing-*.pt $point/scored.pt {out}/log.jsonl {out}/run.json results/{name}/ && rm -rf {out}")
 
 
 def spec(name, steps, budget=2.0, machine=MACHINE, sources=SOURCES, files=()):
@@ -192,6 +191,7 @@ def variant_steps(variants, started=False, at_once=False, compare=()):
         # the variant's own data directory, which holds its tokenizer, is its measuring's too
         data = f" --data {shlex.quote(learn_args[learn_args.index('--data') + 1])}" if "--data" in learn_args else ""
         command = VARIANT.format(out=f"runs/{name}", name=name, learn=shlex.join(learn_args), data=data,
+                                 selection=SELECTION,
                                  start=f" && cp {START} runs/{name}/checkpoint.pt" if started else "",
                                  indexes="".join(f" {part}" for part in (["--corpus-indexes", *indexes] if indexes
                                                                          else [])))

@@ -483,14 +483,15 @@ def load_models(entries, beside=(), predictors=None, merge=1):
     return recordings, saved
 
 
-def model_sets(recordings, prior=0.7, mixers=False, saved=(), predictors=None, priors=(0.1,)):
+def model_sets(recordings, prior=0.7, mixers=False, saved=(), predictors=None, priors=(0.1,), plain=False):
     """The sets of models that `models` scores, each as (its name, the models' recordings side by side, the mixer, the
     prior weights): each model alone, the models after the first together, and all of them. The first recording's
     other predictors (its parts and continuous caches) stand beside every set, so that the sets differ in their
     models alone; of the later recordings only the windows and the model's predictions are read. The models share
     `prior` at a row's start and the other predictors share the rest; the mixer goes on learning at rate 0.3. With
     `mixers`, each set of several models is also scored under other mixers: ones that learn slower and faster, and
-    ones that weigh each predictor by how well it has predicted the row so far.
+    ones that weigh each predictor by how well it has predicted the row so far. With `plain`, each model is also
+    scored by itself, with no other predictor beside it.
 
     With `saved` predictions of the same positions (each a dict of names and log_probs, as a corpus index's are),
     each set is scored again with those of them that `predictors` names (all, if it names none) beside it, each at
@@ -512,6 +513,8 @@ def model_sets(recordings, prior=0.7, mixers=False, saved=(), predictors=None, p
         rest = len(beside["names"]) - len(chosen)
         shares = lambda left: [prior * left / len(chosen)] * len(chosen) + [(1 - prior) * left / rest] * rest
         yield " + ".join(chosen), beside, online_mixer(0.3), shares(1.0)
+        if plain and len(chosen) == 1:
+            yield f"{chosen[0]}, the model by itself", ungated(beside, beside["names"][:1]), online_mixer(0.3), [1.0]
         if mixers and len(chosen) > 1:
             for name, mixer in others.items():
                 yield f"{' + '.join(chosen)}, {name}", beside, mixer, shares(1.0)
@@ -558,6 +561,8 @@ def main():
                              "other predictors'")
     parser.add_argument("--mixers", action="store_true",
                         help="for models: score each set of several models under other mixers as well")
+    parser.add_argument("--plain", action="store_true",
+                        help="for models: score each model by itself as well, with no other predictor beside it")
     parser.add_argument("--merge", type=int, default=1, metavar="SLICES",
                         help="for models: every so many files of --beside in a row are the predictions of slices of "
                              "one corpus index, and are read as one: at each position the slices whose context was "
@@ -595,7 +600,7 @@ def main():
     if args.action == "models":  # each set of models with the same other predictors, mixed from the same weights
         recordings, saved = load_models(args.point, args.beside, args.predictors, args.merge)
         for name, beside, mixer, priors in model_sets(recordings, args.models_prior, args.mixers, saved,
-                                                      args.predictors, args.priors):
+                                                      args.predictors, args.priors, args.plain):
             show(name, beside, mixer, priors)
         for file, kept in ((args.rows, rows), (args.scores, scores)):
             if file:
