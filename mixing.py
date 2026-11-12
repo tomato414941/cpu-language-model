@@ -377,12 +377,14 @@ def ways(recording, priors=(0.1,), saved=(), indexed=(), together=False, predict
 
 
 def only(predictions, predictors):
-    """Saved predictions with those of their predictors alone that `predictors` names (all, if it names none)."""
+    """Saved predictions with those of their predictors alone that `predictors` names (all, if it names none); a
+    corpus index's features stay with them."""
     kept = [column for column, name in enumerate(predictions["names"]) if name in (predictors or ())]
     if not kept:
         return predictions
+    features = {"features": predictions["features"]} if "features" in predictions else {}
     return dict(names=[predictions["names"][column] for column in kept],
-                log_probs=predictions["log_probs"][:, kept].clone())
+                log_probs=predictions["log_probs"][:, kept].clone(), **features)
 
 
 def as_one(slices):
@@ -413,9 +415,9 @@ def load_models(entries, beside=(), predictors=None, merge=1):
     if len(beside) % merge:
         raise ValueError(f"{len(beside)} files of saved predictions are not groups of {merge}")
     saved = []
-    for start in range(0, len(beside), merge):
-        slices = [torch.load(file, weights_only=False) for file in beside[start:start + merge]]
-        saved.append(only(as_one(slices) if merge > 1 else slices[0], predictors))
+    for start in range(0, len(beside), merge):  # only what is scored stays in memory, slice by slice
+        slices = [only(torch.load(file, weights_only=False), predictors) for file in beside[start:start + merge]]
+        saved.append(as_one(slices) if merge > 1 else slices[0])
     return recordings, saved
 
 

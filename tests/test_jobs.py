@@ -77,8 +77,10 @@ def test_a_run_of_sliced_corpus_indexes_builds_each_sources_one_after_another_an
     assert calls[2] == ("-u corpus_index.py runs/corpus-index-fineweb-edu-800m-2 --take fineweb-edu:800e6 "
                         "--after runs/corpus-index-fineweb-edu-800m")
     assert calls[4] == "-u corpus_index.py runs/corpus-index-cosmopedia-v2-800m --take cosmopedia-v2:800e6"
-    assert len(calls) == 22 and calls[-1].count("runs/corpus-index-") == 10
-    assert calls[-1].endswith("--priors 0.05 0.025")
+    assert len(calls) == 21 and calls[-1].count("runs/corpus-index-") == 10   # side by side alone, not each alone
+    assert calls[-1].endswith("--priors 0.025 0.05")
+    four, = corpus_index_steps([1600], slices=4)
+    assert four["command"][2].count("runs/corpus-index-") == 21 and "--priors 0.0125 0.025 " in four["command"][2]
     assert len(list((tmp_path / "results" / "corpus-indexes-800m").iterdir())) == 10
 
 

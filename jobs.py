@@ -60,15 +60,16 @@ RECORDING = f"point/mixing-{SELECTION}.pt"  # where a run that measures corpus i
 # Build a corpus index of each source and predict the recording's positions with it; then score the predictions, each
 # corpus index alone and all of them side by side. The scores come back, and each corpus index's predictions, which
 # can stand beside any models' recordings of the same positions later (mixing.py models --corpus-indexes).
-# With several slices, a source has as many corpus indexes of the size, each of the documents after the one before.
+# With several slices, a source has as many corpus indexes of the size, each of the documents after the one before;
+# they are then scored side by side alone, not each by itself.
+ALONE = (" && .venv/bin/python -u mixing.py score point --corpus-indexes {corpus_indexes} "
+         "--predictors 'corpus index 1 0.75' >> {scores}")
 MEASURE = ("mkdir -p results && for source in {sources}; do before=; for slice in {slices}; do "
            "corpus_index=runs/corpus-index-$source-{size}m$slice; "
            ".venv/bin/python -u corpus_index.py $corpus_index --take $source:{size}e6 $before "
            "&& .venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index "
            "&& cat $corpus_index/corpus_index.json >> {scores} && rm -f $corpus_index/*.bin || exit 1; "
-           "before=\"--after $corpus_index\"; done; done "
-           "&& .venv/bin/python -u mixing.py score point --corpus-indexes {corpus_indexes} "
-           "--predictors 'corpus index 1 0.75' >> {scores} "
+           "before=\"--after $corpus_index\"; done; done{alone} "
            "&& .venv/bin/python -u mixing.py score point --corpus-indexes {corpus_indexes} --together "
            "--predictors 'corpus index 1 0.75' 'model+corpus index 2 0.75' --priors {priors} >> {scores} "
            "&& mkdir -p {predictions} && mv point/corpus-index-*.pt {predictions}/")
@@ -115,18 +116,19 @@ def corpus_index_steps(sizes, slices=1):
     """For each size in millions of tokens, measure on the recording a corpus index of that size of each source, and
     bring back the scores and each corpus index's predictions of the recording's positions. With `slices`, each
     source has that many corpus indexes of the size, one after another in its documents, every one a predictor of
-    its own; side by side they are scored at 0.05 each and at 0.05 for each source's."""
+    its own; side by side they are scored at 0.05 and at 0.1 for each source's slices together."""
     steps = []
     marks = [""] + [f"-{slice}" for slice in range(2, slices + 1)]
     for size in sizes:
         scores, predictions = f"results/corpus-indexes-{size}m.txt", f"results/corpus-indexes-{size}m"
         corpus_indexes = " ".join(f"runs/corpus-index-{source}-{size}m{mark}" for source in INDEX_SOURCES
                                   for mark in marks)
-        priors = "0.05" if slices == 1 else f"0.05 {0.05 / slices:g}"
+        priors = "0.05" if slices == 1 else f"{0.05 / slices:g} {0.1 / slices:g}"
+        alone = ALONE.format(corpus_indexes=corpus_indexes, scores=scores) if slices == 1 else ""
         steps.append({"name": f"corpus-indexes-{size}m", "inputs": [RECORDING], "outputs": [scores, predictions],
                       "command": ["bash", "-c", MEASURE.format(
                           sources=" ".join(INDEX_SOURCES), size=size, scores=scores, predictions=predictions,
-                          corpus_indexes=corpus_indexes, priors=priors,
+                          corpus_indexes=corpus_indexes, priors=priors, alone=alone,
                           slices=" ".join(f"'{mark}'" for mark in marks))]})
     return steps
 
