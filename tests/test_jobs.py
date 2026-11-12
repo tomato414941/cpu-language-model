@@ -61,6 +61,27 @@ def test_a_run_of_corpus_indexes_measures_one_of_each_source_and_returns_the_sco
     assert not list((tmp_path / "point").iterdir())
 
 
+def test_a_run_of_sliced_corpus_indexes_builds_each_sources_one_after_another_and_scores_all_side_by_side(tmp_path):
+    step, = corpus_index_steps([800], slices=2)
+    (tmp_path / ".venv" / "bin").mkdir(parents=True)
+    (tmp_path / "point").mkdir()
+    fake = tmp_path / ".venv" / "bin" / "python"
+    fake.write_text('#!/bin/sh\necho "$@" >> calls.txt\n'
+                    'case "$2" in corpus_index.py) mkdir -p "$3"; echo "{}" > "$3/corpus_index.json";; '
+                    'mixing.py) case "$3" in corpus-index) : > "point/corpus-index-$(basename "$6")-chosen.pt";; '
+                    'esac;; esac\n')
+    fake.chmod(0o755)
+    subprocess.run(step["command"], cwd=tmp_path, check=True)
+    calls = (tmp_path / "calls.txt").read_text().splitlines()
+    assert calls[0] == "-u corpus_index.py runs/corpus-index-fineweb-edu-800m --take fineweb-edu:800e6"
+    assert calls[2] == ("-u corpus_index.py runs/corpus-index-fineweb-edu-800m-2 --take fineweb-edu:800e6 "
+                        "--after runs/corpus-index-fineweb-edu-800m")
+    assert calls[4] == "-u corpus_index.py runs/corpus-index-cosmopedia-v2-800m --take cosmopedia-v2:800e6"
+    assert len(calls) == 22 and calls[-1].count("runs/corpus-index-") == 10
+    assert calls[-1].endswith("--priors 0.05 0.025")
+    assert len(list((tmp_path / "results" / "corpus-indexes-800m").iterdir())) == 10
+
+
 def test_a_variant_learns_on_from_the_stored_checkpoint_and_its_last_point_is_measured(tmp_path):
     step, = variant_steps([("wide", ["--until", "26", "--corpus-indexes", "runs/later", "--points-only"])],
                           started=True)

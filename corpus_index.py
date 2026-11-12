@@ -8,6 +8,7 @@ infini-gram's.
 
     python corpus_index.py runs/corpus-index --take fineweb-edu:50e6 finemath-4plus:25e6 common-pile:25e6
     python corpus_index.py runs/later --take fineweb-edu:50e6:200000   # after the source's first 200,000 documents
+    python corpus_index.py runs/next --take fineweb-edu:50e6 --after runs/corpus-index   # the documents after its
 
 indexes the first tokens of each source, whole documents in file order, each after a BOS: text.bin (the corpus
 reversed, uint16), suffixes.bin (its suffix array, int32) and corpus_index.json (what was taken). A corpus index that
@@ -152,6 +153,14 @@ def processors():
     return len(os.sched_getaffinity(0))
 
 
+def after(directory, takes):
+    """How many documents of each source of `takes` to skip so as to go on where the corpus index in `directory`
+    ended: those it skipped and those it took."""
+    with open(os.path.join(directory, "corpus_index.json")) as file:
+        taken = json.load(file)["sources"]
+    return {name: taken[name].get("skipped", 0) + taken[name]["documents"] for name in takes if name in taken}
+
+
 def build(directory, data, takes, skips=None):
     start = time.time()
     tokenizer = Tokenizer.load(os.path.join(data, "tokenizer"))
@@ -175,11 +184,15 @@ def main():
     parser.add_argument("--take", nargs="+", required=True, metavar="SOURCE:TOKENS[:DOCUMENTS]",
                         help="how many tokens to index of each source, as fineweb-edu:50e6, and how many of its "
                              "first documents to skip before them, as fineweb-edu:50e6:200000")
+    parser.add_argument("--after", default=None, metavar="DIRECTORY",
+                        help="go on where this corpus index ended: skip, of each source, the documents that it "
+                             "skipped and took (several corpus indexes of one source, one after another)")
     parser.add_argument("--data", default="data")
     args = parser.parse_args()
     entries = [take.split(":") for take in args.take]
     takes = {entry[0]: int(float(entry[1])) for entry in entries}
-    skips = {entry[0]: int(float(entry[2])) for entry in entries if len(entry) > 2}
+    skips = after(args.after, takes) if args.after else {}
+    skips.update({entry[0]: int(float(entry[2])) for entry in entries if len(entry) > 2})
     build(args.directory, args.data, takes, skips)
 
 

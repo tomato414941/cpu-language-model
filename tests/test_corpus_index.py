@@ -1,3 +1,4 @@
+import json
 import math
 import os
 
@@ -7,7 +8,7 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 
-from corpus_index import CorpusIndex, collect, processors
+from corpus_index import CorpusIndex, after, collect, processors
 
 BOS, VOCAB = 0, 6
 
@@ -157,6 +158,20 @@ def test_collecting_takes_each_sources_first_whole_documents_within_its_count_af
     later, taken = collect(tmp_path, {"finemath-4plus": 100}, Words(), batch=2, skips={"finemath-4plus": 1})
     assert later[::-1].tolist() == [BOS, 4, 5, BOS, 1, 1, 1, 1]   # after the first document
     assert taken == {"finemath-4plus": dict(documents=2, tokens=8, skipped=1)}
+
+
+def test_a_corpus_index_built_after_another_takes_the_documents_that_follow_it(tmp_path):
+    (tmp_path / "data" / "finemath-4plus").mkdir(parents=True)
+    pq.write_table(pa.table({"text": ["1 2 3", "4 5", "1 1 1 1", "6 6"]}),
+                   tmp_path / "data" / "finemath-4plus" / "train-0.parquet")
+    for name, taken in (("first", dict(documents=1, tokens=4)), ("second", dict(documents=2, tokens=8, skipped=1))):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "corpus_index.json").write_text(json.dumps(dict(sources={"finemath-4plus": taken})))
+    assert after(tmp_path / "first", {"finemath-4plus": 100}) == {"finemath-4plus": 1}
+    skips = after(tmp_path / "second", {"finemath-4plus": 100, "cosmopedia-v2": 100})
+    assert skips == {"finemath-4plus": 3}   # those it skipped and those it took; a source it does not hold: none
+    text, taken = collect(tmp_path / "data", {"finemath-4plus": 100}, Words(), batch=2, skips=skips)
+    assert text[::-1].tolist() == [BOS, 6, 6] and taken == {"finemath-4plus": dict(documents=1, tokens=3, skipped=3)}
 
 
 def test_processors_counts_those_that_the_process_is_kept_to():
