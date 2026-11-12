@@ -9,6 +9,16 @@ def test_selection_takes_the_first_training_files_in_order_and_always_the_held_o
     assert [entry["path"] for entry in select("fineweb-edu", files)] == [entry["path"] for entry in files]
 
 
+def test_wikipedias_files_are_those_of_wikimedia_that_hold_wikipedia():
+    import re
+
+    from sources import SOURCES
+    held = [index for index in range(40) if re.fullmatch(SOURCES["wikipedia"]["pattern"], f"wikimedia-{index:04d}.json.gz")]
+    assert held == [6, 9, *range(10, 40)]  # 0 to 5, 7 and 8 hold Wikibooks, Wikiversity, Wiktionary and Wikisource
+    assert re.fullmatch(SOURCES["pes2o"]["pattern"], "peS2o-0090.json.gz")
+    assert not re.fullmatch(SOURCES["cccc"]["pattern"], "README.md")
+
+
 def test_a_source_without_a_held_out_file_selects_only_training_files():
     files = [dict(path=f"finemath-4plus/train-{index:05d}-of-00064.parquet") for index in range(3)]
     assert select("finemath-4plus", files, 1) == files[:1]

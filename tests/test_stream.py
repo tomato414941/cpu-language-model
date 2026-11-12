@@ -3,7 +3,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from stream import Documents, best_fit_rows, packed_rows, read_parquet
+import gzip
+import json
+
+from stream import PIECE, Documents, best_fit_rows, packed_rows, pieces, read_parquet, source
+from test_overlap import told
 
 
 class Bytes:
@@ -74,3 +78,31 @@ def test_reading_a_parquet_file_holds_only_the_part_being_read(tmp_path):
         if index % 1024 == 512:  # in the middle of each batch of documents
             held = max(held, pa.total_allocated_bytes() - before)
     assert held < 8 * 2**20  # a batch of 1,024 documents is 4 MiB of the file's 32
+
+
+def test_a_long_document_is_read_in_pieces_that_end_with_a_line_and_are_the_document_end_to_end():
+    lines = [f"line {number} of the book\n" for number in range(30)]
+    text = "".join(lines) + "its last line has no end"
+    found = list(pieces(text, 100))
+    assert "".join(found) == text and all(len(piece) <= 100 for piece in found) and len(found) > 5
+    assert all(piece.endswith("\n") for piece in found[:-1])  # no line is cut
+    long = "word " * 50  # one line longer than a piece: cut after a space
+    cut = list(pieces("short\n" + long + "\nend", 100))
+    assert "".join(cut) == "short\n" + long + "\nend" and all(len(piece) <= 100 for piece in cut)
+    assert cut[0] == "short\n" and cut[1] == "word " * 20
+    assert list(pieces("a short document")) == ["a short document"] and list(pieces("")) == []
+
+
+def test_wikipedias_articles_alone_are_handed_out_and_a_long_one_in_pieces(tmp_path, monkeypatch):
+    page = lambda text, wiki="wikipedia.com", namespace="0": {"text": text, "metadata": {"wiki": wiki,
+                                                                                        "namespace": namespace}}
+    long = "".join(f"Sentence {number} of a long article.\n" for number in range(PIECE // 20))
+    (tmp_path / "wikipedia").mkdir()
+    with gzip.open(tmp_path / "wikipedia" / "wikimedia-0006.json.gz", "wt", encoding="utf-8") as file:
+        for record in (page("An article."), page("Talk about it.", namespace="1"), page("A recipe.", "wikibooks.com"),
+                       page(long), page("Another article.")):
+            file.write(json.dumps(record) + "\n")
+    told(tmp_path, monkeypatch)
+    handed = source(tmp_path, "wikipedia").take(4)
+    assert handed[0] == "An article." and handed[-1] == "Another article."
+    assert "".join(handed[1:3]) == long and all(len(piece) <= PIECE for piece in handed)

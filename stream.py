@@ -2,9 +2,11 @@
 
 Each source hands out its documents in file order, again from the start when it runs out, and counts how many it has
 handed out, so that a restarted run skips them. The documents that overlap the evaluation are not among them
-(overlap.py): nothing that learns from a source or looks it up reads them. FineWeb-Edu's rows are packed best-fit and
-start at a document, as in cpu-language-model-autoresearch's prepare.py; the other sources are packed as one
-continuous stream of tokens.
+(overlap.py): nothing that learns from a source or looks it up reads them. The sources of the kinds of text that
+Paloma reads (PIECED) hand out a long document in pieces of at most PIECE characters, each a document of its own: a
+book or a paper that holds one line of the evaluation's then loses that piece and not the whole of it. FineWeb-Edu's
+rows are packed best-fit and start at a document, as in cpu-language-model-autoresearch's prepare.py; the other
+sources are packed as one continuous stream of tokens.
 """
 import gzip
 import itertools
@@ -25,10 +27,48 @@ def read_parquet(path):
         yield from batch.column(0).to_pylist()
 
 
+# The Common Pile's sets: each source's files, gzipped JSON lines.
+JSON_LINES = {"common-pile": "stack-edu-*.json.gz", "wikipedia": "wikimedia-*.json.gz", "pes2o": "peS2o-*.json.gz",
+              "stackexchange": "stackexchange-dolma-*.json.gz", "project-gutenberg": "project_gutenberg-dolma-*.json.gz",
+              "news": "news-dolma-*.json.gz", "cccc": "dolma-cccc-filtered-*.json.gz"}
+PIECED = ("wikipedia", "pes2o", "stackexchange", "project-gutenberg", "news", "cccc")
+PIECE = 16_000
+
+
 def read_json_lines(path):
     with gzip.open(path, "rt", encoding="utf-8") as lines:
         for line in lines:
             yield json.loads(line)["text"]
+
+
+def read_articles(path):
+    """Wikipedia's articles in a file of Wikimedia's pages: not its talk, user and project pages, which the file
+    holds too."""
+    with gzip.open(path, "rt", encoding="utf-8") as lines:
+        for line in lines:
+            record = json.loads(line)
+            if record["metadata"]["wiki"] == "wikipedia.com" and str(record["metadata"]["namespace"]) == "0":
+                yield record["text"]
+
+
+def pieces(text, limit=PIECE):
+    """A document in pieces of at most `limit` characters that end where a line ends; a line longer than that is cut
+    after a space. End to end the pieces are the document."""
+    piece = ""
+    for line in text.splitlines(keepends=True):
+        while len(line) > limit:
+            cut = line.rfind(" ", 0, limit) + 1 or limit
+            if piece:
+                yield piece
+                piece = ""
+            yield line[:cut]
+            line = line[cut:]
+        if piece and len(piece) + len(line) > limit:
+            yield piece
+            piece = ""
+        piece += line
+    if piece:
+        yield piece
 
 
 def read_stories(path, block=1 << 24, separator="<|endoftext|>"):
@@ -80,16 +120,20 @@ class Documents:
 
 
 def source(data, name, skip=0, whole=False, workers=0):
-    """A training source's documents: fineweb-edu (without its held-out shard), common-pile, tinystories, or any of
-    the sources kept as parquet files with a text column (finemath-4plus, finemath-3plus, infiwebmath-4plus,
+    """A training source's documents: fineweb-edu (without its held-out shard), tinystories, the Common Pile's sets
+    (JSON_LINES: common-pile is its educational code; of wikipedia the articles alone; those of PIECED in pieces), or
+    any of the sources kept as parquet files with a text column (finemath-4plus, finemath-3plus, infiwebmath-4plus,
     cosmopedia-v2). Those that overlap the evaluation are left out, as the data directory's artifact tells them
     (overlap.OVERLAP), unless the source is asked for `whole`; with `workers`, so many processes tell them, for a
     reader that takes documents faster than one process tells them."""
     directory = Path(data) / name
     found = None if whole else overlap.load(Path(data) / overlap.OVERLAP)
     leave_out = None if whole else found.among(workers) if workers else found.holds
-    if name == "common-pile":
-        paths, read = sorted(directory.glob("stack-edu-*.json.gz")), read_json_lines
+    if name in JSON_LINES:
+        paths = sorted(directory.glob(JSON_LINES[name]))
+        read = records = read_articles if name == "wikipedia" else read_json_lines
+        if name in PIECED:
+            read = lambda path: (piece for text in records(path) for piece in pieces(text))
     elif name == "tinystories":
         paths, read = sorted(directory.glob("TinyStoriesV2-GPT4-train.txt")), read_stories
     else:

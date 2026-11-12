@@ -5,12 +5,18 @@ infiwebmath-4plus, Common Pile's stackv2_edu_filtered (educational code, every f
 TinyStories V2's GPT-4 training stories and Cosmopedia v2 (SmolLM's corpus of textbooks and articles written by
 Mixtral). FineWeb-Edu's last shard is held out: it only monitors training and is never trained on.
 
+For the kinds of text that a configuration is judged to read (paloma.py), six more of the Common Pile's filtered
+sets, each document under its own open license or in the public domain: Wikipedia's articles (the files of
+wikimedia_filtered that hold Wikipedia), papers (peS2o), Stack Exchange's questions and answers, Project Gutenberg's
+books, news under Creative Commons licenses, and web pages under them (cccc).
+
     python sources.py fineweb-edu --files 20      # the first 20 shards, and the held-out one
     python sources.py finemath-4plus --files 4
     python sources.py infiwebmath-4plus --files 1
     python sources.py common-pile --files 2
     python sources.py cosmopedia-v2 --files 1
     python sources.py tinystories
+    python sources.py wikipedia --files 2
 
 Each source goes to its own directory under --data, next to a manifest of its files at the pinned revision.
 """
@@ -46,6 +52,26 @@ SOURCES = {
                           subset="cosmopedia-v2", pattern=r"cosmopedia-v2/train-\d+-of-\d+\.parquet",
                           license="ODC-By-1.0"),
 }
+# The Common Pile's filtered sets, as gzipped JSON lines; of wikimedia's files, those that hold Wikipedia (the others
+# hold Wikibooks, Wikiversity, Wiktionary and Wikisource).
+COMMON_PILE = dict(subset="", license="each document's own open license, or the public domain")
+SOURCES.update({
+    "wikipedia": dict(COMMON_PILE, repository="common-pile/wikimedia_filtered",
+                      revision="0641bb84bd9b7162bcddf8be7836822161a9a342",
+                      pattern=r"wikimedia-00(?:06|09|[123]\d)\.json\.gz"),
+    "pes2o": dict(COMMON_PILE, repository="common-pile/peS2o_filtered",
+                  revision="297747513bfb0ff1fbf61ddad3b03319d0f04597", pattern=r"peS2o-\d+\.json\.gz"),
+    "stackexchange": dict(COMMON_PILE, repository="common-pile/stackexchange_filtered",
+                          revision="c0ac7373830c688a43fc12d1988c4b19ccd884ab",
+                          pattern=r"stackexchange-dolma-\d+\.json\.gz"),
+    "project-gutenberg": dict(COMMON_PILE, repository="common-pile/project_gutenberg_filtered",
+                              revision="3cdf6879c807f4e4e063f2ceb23bc268d8c29ab7",
+                              pattern=r"project_gutenberg-dolma-\d+\.json\.gz"),
+    "news": dict(COMMON_PILE, repository="common-pile/news_filtered",
+                 revision="59aaa8f104e189e6fb8033f0ed319c5c343a03b1", pattern=r"news-dolma-\d+\.json\.gz"),
+    "cccc": dict(COMMON_PILE, repository="common-pile/cccc_filtered",
+                 revision="03a3de5713a0bb23267d26724346508af0f25327", pattern=r"dolma-cccc-filtered-\d+\.json\.gz"),
+})
 HELD_OUT = {"fineweb-edu": "shard_01822.parquet"}  # never trained on, the tokenizer included
 
 
