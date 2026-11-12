@@ -198,6 +198,8 @@ def test_a_configuration_is_scored_from_the_stores_recordings_with_the_saved_pre
     assert (directory / "results" / "configuration.txt").read_text() == "compared\n"
     alone, = configuration_steps(["base=in/base.pt", "prose=in/prose.pt"])
     assert "--beside" not in alone["command"][2] and alone["inputs"] == ["in/base.pt", "in/prose.pt"]
+    sliced, = configuration_steps(["base=in/base.pt"], ["in/web.pt", "in/web-2.pt"], merge=2)
+    assert "--beside in/web.pt in/web-2.pt --merge 2 --rows" in sliced["command"][2]
 
 
 def test_a_variant_that_names_its_data_directory_is_measured_with_it(machine):

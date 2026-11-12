@@ -136,14 +136,16 @@ CONFIGURATION = ("mkdir -p results && .venv/bin/python -u mixing.py models {mode
                  "--rows results/configuration-rows.json > results/configuration.txt")
 
 
-def configuration_steps(models, beside=(), predictors=(), priors=()):
+def configuration_steps(models, beside=(), predictors=(), priors=(), merge=1):
     """One step that scores a configuration: the models' recordings (each LABEL=PATH) side by side, and with the
-    saved predictions `beside` them (those of `predictors`, at each of `priors`). The step reads every path."""
+    saved predictions `beside` them (those of `predictors`, at each of `priors`; with `merge`, every so many in a
+    row read as one corpus index's). The step reads every path."""
     extra = ""
     if beside:
         extra = " --beside " + shlex.join(beside)
         extra += " --predictors " + shlex.join(predictors) if predictors else ""
         extra += " --priors " + " ".join(f"{prior:g}" for prior in priors) if priors else ""
+        extra += f" --merge {merge}" if merge > 1 else ""
     return [{"name": "configuration", "inputs": [entry.split("=", 1)[1] for entry in models] + list(beside),
              "outputs": ["results/configuration.txt", "results/configuration-rows.json"],
              "command": ["bash", "-c", CONFIGURATION.format(models=shlex.join(models), beside=extra)]}]
@@ -260,6 +262,9 @@ def main():
                         help="for --configuration: the saved predictions' predictors to score")
     parser.add_argument("--priors", type=float, nargs="+", default=[0.05],
                         help="for --configuration: the prior weights to score each saved prediction at")
+    parser.add_argument("--merge", type=int, default=1, metavar="SLICES",
+                        help="for --configuration: every so many of --beside in a row are slices of one corpus "
+                             "index, read as one")
     parser.add_argument("--setup", action="append", default=[], metavar="COMMAND",
                         help="a shell command to run on the machine after the usual setup")
     parser.add_argument("--at-once", action="store_true",
@@ -277,7 +282,8 @@ def main():
     if args.configuration:
         if learn_args or args.variant or args.corpus_indexes:
             parser.error("--configuration scores stored files alone")
-        steps, files = configuration_steps(args.configuration, args.beside, args.predictors, args.priors), stored
+        steps, files = configuration_steps(args.configuration, args.beside, args.predictors, args.priors,
+                                           args.merge), stored
         missing = [path for path in steps[0]["inputs"] if path not in {file["path"] for file in files}]
         if missing:
             parser.error("no --file gives " + ", ".join(missing))

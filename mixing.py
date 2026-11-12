@@ -21,6 +21,7 @@ parts and the corpus indexes) without the model.
     python mixing.py models base=FILE prose=FILE code=FILE   # several models' recordings: one model against many
     python mixing.py models base=FILE prose=FILE --beside POINT/corpus-index-*.pt --predictors 'corpus index 1 0.75' \
         --priors 0.05   # each set of models again, with the corpus indexes' saved predictions beside it
+    python mixing.py models base=FILE --beside WEB.pt WEB-2.pt CODE.pt CODE-2.pt --merge 2   # slices read as one
     python mixing.py temperatures POINT   # the model flattened and sharpened: POINT/beside-temperatures-SELECTION.pt
 
 Other predictors keep their predictions of a recording's positions in the same form (part_predictions), and
@@ -384,16 +385,38 @@ def only(predictions, predictors):
                 log_probs=predictions["log_probs"][:, kept].clone())
 
 
-def load_models(entries, beside=(), predictors=None):
+def as_one(slices):
+    """Several corpus indexes' saved predictions of the same positions, read as one corpus index's: at each position
+    the slices whose context was found longest predict, each in proportion to that context's occurrences in it. One
+    corpus index of all their text would add their counts at every order; this comes near it from predictions that
+    were made with one slice in memory at a time."""
+    orders = torch.stack([torch.expm1(slice["features"][:, 0].double()).round() for slice in slices])
+    weights = torch.stack([torch.expm1(slice["features"][:, 1].double()) for slice in slices])
+    weights = weights * (orders == orders.max(0).values)
+    weights = torch.where(weights.sum(0, keepdim=True) > 0, weights, torch.ones_like(weights))  # found nowhere
+    log_weights = (weights / weights.sum(0, keepdim=True)).log()
+    log_probs = torch.logsumexp(torch.stack([slice["log_probs"].double() for slice in slices])
+                                + log_weights[:, :, None], 0)
+    return dict(names=slices[0]["names"], log_probs=log_probs.float())
+
+
+def load_models(entries, beside=(), predictors=None, merge=1):
     """What `models` scores, read from its files: the recordings ({label: recording}, each entry LABEL=FILE), the
     first whole and of the later ones only what is read of them (their windows and their model's predictions), and
-    the saved predictions of the files `beside`, with the predictors that `predictors` names alone."""
+    the saved predictions of the files `beside`, with the predictors that `predictors` names alone. With `merge`,
+    every so many files in a row are slices of one corpus index and are read as one (as_one)."""
     recordings = {}
     for label, file in (entry.split("=", 1) for entry in entries):
         recording = torch.load(file, weights_only=False)
         recordings[label] = recording if not recordings else dict(
             windows=recording["windows"], log_probs=recording["log_probs"][:, :1].clone())
-    return recordings, [only(torch.load(file, weights_only=False), predictors) for file in beside]
+    if len(beside) % merge:
+        raise ValueError(f"{len(beside)} files of saved predictions are not groups of {merge}")
+    saved = []
+    for start in range(0, len(beside), merge):
+        slices = [torch.load(file, weights_only=False) for file in beside[start:start + merge]]
+        saved.append(only(as_one(slices) if merge > 1 else slices[0], predictors))
+    return recordings, saved
 
 
 def model_sets(recordings, prior=0.7, mixers=False, saved=(), predictors=None, priors=(0.1,)):
@@ -465,6 +488,10 @@ def main():
                              "other predictors'")
     parser.add_argument("--mixers", action="store_true",
                         help="for models: score each set of several models under other mixers as well")
+    parser.add_argument("--merge", type=int, default=1, metavar="SLICES",
+                        help="for models: every so many files of --beside in a row are the predictions of slices of "
+                             "one corpus index, and are read as one: at each position the slices whose context was "
+                             "found longest predict")
     parser.add_argument("--rows", default=None, metavar="FILE",
                         help="for models: keep each set's questions' log-likelihoods of their answers in this JSON "
                              "file ({set: {task: [nats]}}), to see where a gain comes from")
@@ -487,7 +514,7 @@ def main():
                                          for field in whole), flush=True)
 
     if args.action == "models":  # each set of models with the same other predictors, mixed from the same weights
-        recordings, saved = load_models(args.point, args.beside, args.predictors)
+        recordings, saved = load_models(args.point, args.beside, args.predictors, args.merge)
         for name, beside, mixer, priors in model_sets(recordings, args.models_prior, args.mixers, saved,
                                                       args.predictors, args.priors):
             show(name, beside, mixer, priors)

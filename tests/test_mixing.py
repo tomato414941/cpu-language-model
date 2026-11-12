@@ -6,8 +6,8 @@ import torch
 
 from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
-from mixing import (components, corpus_index_predictions, evidence_mixer, gate_mixer, load_models, model_sets,
-                    online_mixer, only,
+from mixing import (as_one, components, corpus_index_predictions, evidence_mixer, gate_mixer, load_models,
+                    model_sets, online_mixer, only,
                     predict_again, record, score_recording, side_by_side, temperature_predictions, ungated, ways)
 from olmes import evaluate
 from parts import PARTS, Gate, Mixture, OnlineMixture, continuous_cache
@@ -323,6 +323,29 @@ def test_models_read_from_their_files_are_scored_in_every_set_with_the_first_one
     scores = {name: score_recording(side, selection, mixer, suites=SUITES, prior=priors)[0]["bpb"]
               for name, (side, mixer, priors) in listed.items()}
     assert all(math.isfinite(score) for score in scores.values()) and scores["base"] < scores["prose"]
+    index = corpus_index_predictions(recording, CorpusIndex.of(encode(["the cat sat on the mat"])[0], 64, 0), encode,
+                                     0, selection, suites=SUITES)
+    torch.save(index, tmp_path / "slice.pt")
+    _, merged = load_models([f"base={tmp_path / 'base'}.pt"], [tmp_path / "slice.pt"] * 4, ["corpus index 1 0.75"], 2)
+    assert len(merged) == 2 and merged[0]["names"] == ["corpus index 1 0.75"]   # twice the same slice: itself
+    assert torch.allclose(merged[0]["log_probs"][:, 0], index["log_probs"][:, index["names"].index("corpus index 1 0.75")],
+                          atol=1e-5)
+    with pytest.raises(ValueError, match="groups of 2"):
+        load_models([f"base={tmp_path / 'base'}.pt"], [tmp_path / "slice.pt"] * 3, None, 2)
+
+
+def test_slices_of_a_corpus_index_are_read_as_one_by_the_slice_whose_context_was_found_longest():
+    def slice_of(log_probs, orders, occurrences):
+        features = torch.log1p(torch.tensor([orders, occurrences], dtype=torch.float64).T)
+        return dict(names=["corpus index 1 0.75"], log_probs=torch.tensor(log_probs).log()[:, None], features=features)
+
+    first = slice_of([0.8, 0.2, 0.6, 0.5], orders=[5, 2, 3, 0], occurrences=[10, 4, 30, 0])
+    second = slice_of([0.1, 0.4, 0.2, 0.3], orders=[3, 4, 3, 0], occurrences=[99, 1, 10, 0])
+    one = as_one([first, second])
+    # the longer context alone; on a tie, in proportion to the occurrences; found in neither: equally
+    assert one["log_probs"][:, 0].exp().tolist() == pytest.approx([0.8, 0.4, (30 * 0.6 + 10 * 0.2) / 40, 0.4])
+    assert one["names"] == ["corpus index 1 0.75"]
+    assert torch.allclose(as_one([first])["log_probs"], first["log_probs"])
 
 
 def test_saved_predictions_keep_only_the_named_predictors_and_a_scoring_gives_each_questions_log_likelihood(tmp_path):
