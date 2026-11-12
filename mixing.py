@@ -29,6 +29,7 @@ Other predictors keep their predictions of a recording's positions in the same f
 models: a corpus index's predictions do not depend on the model, so one file serves every model's recording.
 """
 import argparse
+import json
 import os
 import time
 
@@ -270,15 +271,18 @@ def task_totals(recording, alias, mixer, prior=0.0):
     return totals.tolist()
 
 
-def score_recording(recording, selection, mixer, suites=SUITES, keeps=(None,), prior=0.0):
+def score_recording(recording, selection, mixer, suites=SUITES, keeps=(None,), prior=0.0, rows=None):
     """The suites' scores under `mixer` ({field: score}), one for each of `keeps`: None for every question, or a
-    function of a question's index that tells which questions to count."""
+    function of a question's index that tells which questions to count. `rows`, a dict, is given each task's
+    questions' log-likelihoods of their answers ({task: [nats]})."""
     groups, metrics, tasks = olmes_measure.read_selection(selection)
     scores = [{} for _ in keeps]
     for alias in recording["windows"]:
         questions, totals = tasks[alias], task_totals(recording, alias, mixer, prior)
         if len(totals) != len(questions):
             raise ValueError(f"{alias}: {len(totals)} rows for {len(questions)} questions")
+        if rows is not None:
+            rows[alias] = totals
         for keep, kept in zip(keeps, scores):
             chosen = [i for i in range(len(questions)) if keep is None or keep(i)]
             kept[alias] = olmes_measure.task_score(metrics[alias], [questions[i] for i in chosen],
@@ -370,6 +374,15 @@ def ways(recording, priors=(0.1,), saved=(), indexed=(), together=False, predict
                    [1 / len(only)] * len(only))
 
 
+def only(predictions, predictors):
+    """Saved predictions with those of their predictors alone that `predictors` names (all, if it names none)."""
+    kept = [column for column, name in enumerate(predictions["names"]) if name in (predictors or ())]
+    if not kept:
+        return predictions
+    return dict(names=[predictions["names"][column] for column in kept],
+                log_probs=predictions["log_probs"][:, kept].clone())
+
+
 def model_sets(recordings, prior=0.7, mixers=False, saved=(), predictors=None, priors=(0.1,)):
     """The sets of models that `models` scores, each as (its name, the models' recordings side by side, the mixer, the
     prior weights): each model alone, the models after the first together, and all of them. The models share
@@ -437,6 +450,9 @@ def main():
                              "other predictors'")
     parser.add_argument("--mixers", action="store_true",
                         help="for models: score each set of several models under other mixers as well")
+    parser.add_argument("--rows", default=None, metavar="FILE",
+                        help="for models: keep each set's questions' log-likelihoods of their answers in this JSON "
+                             "file ({set: {task: [nats]}}), to see where a gain comes from")
     parser.add_argument("--together", action="store_true",
                         help="score the corpus indexes' predictions side by side, each corpus index a predictor of "
                              "its own")
@@ -447,19 +463,28 @@ def main():
     selection = args.selection or os.path.join(args.data, SELECTION)
     named = os.path.basename(os.path.normpath(selection))
 
+    rows = {}  # each way's questions' log-likelihoods, for --rows
+
     def show(name, recording, mixer, prior):
-        whole, even, odd = score_recording(recording, selection, mixer, prior=prior,
+        whole, even, odd = score_recording(recording, selection, mixer, prior=prior, rows=rows.setdefault(name, {}),
                                            keeps=(None, lambda i: i % 2 == 0, lambda i: i % 2 == 1))
         print(f"{name:44s} " + "  ".join(f"{field} {whole[field]:.4f} ({even[field]:.4f}/{odd[field]:.4f})"
                                          for field in whole), flush=True)
 
     if args.action == "models":  # each set of models with the same other predictors, mixed from the same weights
-        recordings = {label: torch.load(file, weights_only=False)
-                      for label, file in (entry.split("=", 1) for entry in args.point)}
-        saved = [torch.load(file, weights_only=False) for file in args.beside]
+        recordings = {}
+        for label, file in (entry.split("=", 1) for entry in args.point):
+            recording = torch.load(file, weights_only=False)
+            # of the models after the first, only their own predictions are read: the rest need not stay in memory
+            recordings[label] = recording if not recordings else dict(
+                windows=recording["windows"], log_probs=recording["log_probs"][:, :1].clone())
+        saved = [only(torch.load(file, weights_only=False), args.predictors) for file in args.beside]
         for name, beside, mixer, priors in model_sets(recordings, args.models_prior, args.mixers, saved,
                                                       args.predictors, args.priors):
             show(name, beside, mixer, priors)
+        if args.rows:
+            with open(args.rows, "w") as file:
+                json.dump(rows, file)
         return
     args.point, = args.point
     path = os.path.join(args.point, f"mixing-{named}.pt")

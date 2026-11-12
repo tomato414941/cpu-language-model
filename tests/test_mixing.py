@@ -6,7 +6,7 @@ import torch
 
 from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
-from mixing import (components, corpus_index_predictions, evidence_mixer, gate_mixer, model_sets, online_mixer,
+from mixing import (components, corpus_index_predictions, evidence_mixer, gate_mixer, model_sets, online_mixer, only,
                     predict_again, record, score_recording, side_by_side, temperature_predictions, ungated, ways)
 from olmes import evaluate
 from parts import PARTS, Gate, Mixture, OnlineMixture, continuous_cache
@@ -297,6 +297,22 @@ def test_models_are_scored_again_with_saved_predictions_beside_them_which_take_t
     assert scores["base, with 2 beside at 0.05 each"] < scores["base"]   # predictions that give every target more
     with pytest.raises(ValueError, match="other positions"):
         list(model_sets(recordings, saved=[dict(names=["short"], log_probs=recording["log_probs"][:5, :1])]))
+
+
+def test_saved_predictions_keep_only_the_named_predictors_and_a_scoring_gives_each_questions_log_likelihood(tmp_path):
+    selection = make_selection(tmp_path)
+    recording = record(small_mixture(), encode, 0, selection, context=16, batch_tokens=40, suites=SUITES)
+    saved = predictions(recording, ["corpus index 1 0.75", "model+corpus index 2 0.75"], 0.2)
+    kept = only(saved, ["model+corpus index 2 0.75", "something else"])
+    assert kept["names"] == ["model+corpus index 2 0.75"] and torch.equal(kept["log_probs"], saved["log_probs"][:, 1:])
+    assert only(saved, ["something else"]) is saved and only(saved, None) is saved
+    rows = {}
+    whole, = score_recording(recording, selection, gate_mixer, suites=SUITES, rows=rows)
+    (task, totals), = rows.items()   # the selection's one task: a log-likelihood in nats for each of its questions
+    assert len(totals) > 1 and all(total < 0 for total in totals)
+    worse, = score_recording(dict(recording, log_probs=recording["log_probs"] - 1.0), selection, gate_mixer,
+                             suites=SUITES)
+    assert whole["bpb"] < worse["bpb"]
 
 
 def test_the_model_at_temperature_one_predicts_as_recorded_and_flatter_gives_its_surest_tokens_less(tmp_path):

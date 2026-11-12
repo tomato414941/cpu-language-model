@@ -6,6 +6,8 @@ and deletes the server.
     python jobs.py runs-remote/NAME --start KEY SHA256 BYTES --variant base "--until 26 ..." --variant wide "..."
     python jobs.py runs-remote/NAME --server-type cpx42 --at-once --compare --variant base "..." --variant wide "..."
     python jobs.py runs-remote/NAME ... --compare base prose code --compare base web wiki code   # two comparisons
+    python jobs.py runs-remote/NAME --configuration base=in/base.pt prose=in/prose.pt --beside in/web.pt \
+        --file in/base.pt KEY SHA256 BYTES --file in/prose.pt ... --file in/web.pt ...   # score what the store holds
 
 write spec.json and code.tar.gz in runs-remote/NAME. The code is the committed tree with what git does not keep:
 the native code, the tokenizer and the evaluation's selection. The server installs the locked environment with uv
@@ -20,7 +22,10 @@ its scores with its parts, with the model alone and with the mixing that goes on
 (mixing.py record) come back with its log and settings. With --at-once the variants run at the same time, each on two
 processors of its own, as on the line's machine, so the rented machine needs two for each; with --compare the
 variants' recordings are then scored side by side, the first against the others (mixing.py models): all the
-variants, or those named, and --compare may be given several times.
+variants, or those named, and --compare may be given several times. The fourth scores a configuration from files
+that the store already holds: several models' recordings side by side, and again with saved predictions of the same
+positions beside them (corpus indexes' predictions, for instance); the scores come back, and each question's
+log-likelihood under each set. It trains nothing and downloads no training data.
 
 `job-runner run DIRECTORY` carries a run, given the store's key (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and
 AWS_ENDPOINT_URL), the Hetzner Cloud token (HCLOUD_TOKEN, which job-runner takes from its own .env, the one its
@@ -115,6 +120,24 @@ def corpus_index_steps(sizes):
                                                                scores=scores, predictions=predictions,
                                                                corpus_indexes=corpus_indexes)]})
     return steps
+
+
+# Several models' stored recordings side by side, and again with stored predictions beside them.
+CONFIGURATION = ("mkdir -p results && .venv/bin/python -u mixing.py models {models}{beside} "
+                 "--rows results/configuration-rows.json > results/configuration.txt")
+
+
+def configuration_steps(models, beside=(), predictors=(), priors=()):
+    """One step that scores a configuration: the models' recordings (each LABEL=PATH) side by side, and with the
+    saved predictions `beside` them (those of `predictors`, at each of `priors`). The step reads every path."""
+    extra = ""
+    if beside:
+        extra = " --beside " + shlex.join(beside)
+        extra += " --predictors " + shlex.join(predictors) if predictors else ""
+        extra += " --priors " + " ".join(f"{prior:g}" for prior in priors) if priors else ""
+    return [{"name": "configuration", "inputs": [entry.split("=", 1)[1] for entry in models] + list(beside),
+             "outputs": ["results/configuration.txt", "results/configuration-rows.json"],
+             "command": ["bash", "-c", CONFIGURATION.format(models=shlex.join(models), beside=extra)]}]
 
 
 PROCESSORS = 2  # those that a variant runs on when several run at once: as many as the line's machine has
@@ -213,7 +236,18 @@ def main():
     parser.add_argument("--start", nargs=3, metavar=("KEY", "SHA256", "BYTES"),
                         help="the store's key of the checkpoint that the variants learn on from")
     parser.add_argument("--file", nargs=4, action="append", default=[], metavar=("PATH", "KEY", "SHA256", "BYTES"),
-                        help="a file of the store that the variants read, put at PATH before they run")
+                        help="a file of the store that the variants or the configuration read, put at PATH before "
+                             "they run")
+    parser.add_argument("--configuration", nargs="+", metavar="LABEL=PATH",
+                        help="score these models' recordings side by side (each a --file's PATH), instead of running "
+                             "learn.py")
+    parser.add_argument("--beside", nargs="+", default=[], metavar="PATH",
+                        help="for --configuration: saved predictions to score beside each set of models (each a "
+                             "--file's PATH)")
+    parser.add_argument("--predictors", nargs="+", default=["corpus index 1 0.75"],
+                        help="for --configuration: the saved predictions' predictors to score")
+    parser.add_argument("--priors", type=float, nargs="+", default=[0.05],
+                        help="for --configuration: the prior weights to score each saved prediction at")
     parser.add_argument("--setup", action="append", default=[], metavar="COMMAND",
                         help="a shell command to run on the machine after the usual setup")
     parser.add_argument("--at-once", action="store_true",
@@ -227,7 +261,16 @@ def main():
     name = args.directory.name
     sources = SOURCES if args.sources is None else tuple(
         (source, int(count)) for source, count in (item.split(":") for item in args.sources))
-    if args.corpus_indexes:
+    stored = [dict(path=path, key=key, sha256=sha256, bytes=int(size)) for path, key, sha256, size in args.file]
+    if args.configuration:
+        if learn_args or args.variant or args.corpus_indexes:
+            parser.error("--configuration scores stored files alone")
+        steps, files = configuration_steps(args.configuration, args.beside, args.predictors, args.priors), stored
+        missing = [path for path in steps[0]["inputs"] if path not in {file["path"] for file in files}]
+        if missing:
+            parser.error("no --file gives " + ", ".join(missing))
+        sources = () if args.sources is None else sources  # nothing learns: no training data is read
+    elif args.corpus_indexes:
         if not args.recording or learn_args:
             parser.error("--corpus-indexes needs --recording, and takes no arguments of learn.py")
         key, sha256, size = args.recording
@@ -240,7 +283,7 @@ def main():
                               args.at_once, args.compare or ())
         files = [dict(path=START, key=args.start[0], sha256=args.start[1], bytes=int(args.start[2]))] \
             if args.start else []
-        files += [dict(path=path, key=key, sha256=sha256, bytes=int(size)) for path, key, sha256, size in args.file]
+        files += stored
         for step in steps:  # every step that learns reads the files
             if step["name"] != "compare":
                 step["inputs"] = [*step["inputs"], *(path for path, *_ in args.file)]

@@ -3,7 +3,8 @@ import subprocess
 
 import pytest
 
-from jobs import INDEX_SOURCES, RECORDING, START, corpus_index_steps, learn_steps, spec, variant_steps
+from jobs import (INDEX_SOURCES, RECORDING, START, configuration_steps, corpus_index_steps, learn_steps, spec,
+                  variant_steps)
 from olmes import SELECTION
 
 
@@ -158,6 +159,24 @@ def test_a_variant_that_fails_among_those_at_once_is_marked_and_the_others_resul
     assert not (directory / "results" / "base" / "failed").exists()
     assert (directory / "results" / "broken" / "failed").read_text() == "1\n"
     assert (directory / "results" / "broken" / "output.txt").exists()
+
+
+def test_a_configuration_is_scored_from_the_stores_recordings_with_the_saved_predictions_beside_them(machine):
+    directory, environment = machine
+    step, = configuration_steps(["base=in/base.pt", "prose=in/prose.pt"], ["in/web.pt", "in/code.pt"],
+                                ["corpus index 1 0.75"], [0.05])
+    assert (step["name"], step["inputs"], step["outputs"]) == \
+        ("configuration", ["in/base.pt", "in/prose.pt", "in/web.pt", "in/code.pt"],
+         ["results/configuration.txt", "results/configuration-rows.json"])
+    files = [dict(path=path, key=f"inputs/{path}", sha256="0" * 64, bytes=1) for path in step["inputs"]]
+    assert spec("configuration", [step], sources=(), files=files)["setup"][-1][-2:] == ["sync", "--frozen"]
+    subprocess.run(step["command"], cwd=directory, env=environment, check=True)
+    assert (directory / "calls.txt").read_text().splitlines() == [
+        "-u mixing.py models base=in/base.pt prose=in/prose.pt --beside in/web.pt in/code.pt "
+        "--predictors corpus index 1 0.75 --priors 0.05 --rows results/configuration-rows.json"]
+    assert (directory / "results" / "configuration.txt").read_text() == "compared\n"
+    alone, = configuration_steps(["base=in/base.pt", "prose=in/prose.pt"])
+    assert "--beside" not in alone["command"][2] and alone["inputs"] == ["in/base.pt", "in/prose.pt"]
 
 
 def test_a_variant_that_names_its_data_directory_is_measured_with_it(machine):
