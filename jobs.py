@@ -155,16 +155,16 @@ CONFIGURATION = ("mkdir -p results && .venv/bin/python -u mixing.py models {mode
                  "> results/configuration.txt")
 
 
-def configuration_steps(models, beside=(), predictors=(), priors=(), merge=1):
+def configuration_steps(models, beside=(), predictors=(), priors=(), merge=(1,)):
     """One step that scores a configuration: the models' recordings (each LABEL=PATH) side by side, and with the
     saved predictions `beside` them (those of `predictors`, at each of `priors`; with `merge`, every so many in a
-    row read as one corpus index's). The step reads every path."""
+    row read as one corpus index's, or so many for each corpus index in turn). The step reads every path."""
     extra = ""
     if beside:
         extra = " --beside " + shlex.join(beside)
         extra += " --predictors " + shlex.join(predictors) if predictors else ""
         extra += " --priors " + " ".join(f"{prior:g}" for prior in priors) if priors else ""
-        extra += f" --merge {merge}" if merge > 1 else ""
+        extra += " --merge " + " ".join(map(str, merge)) if list(merge) != [1] else ""
     return [{"name": "configuration", "inputs": [entry.split("=", 1)[1] for entry in models] + list(beside),
              "outputs": ["results/configuration.txt", "results/configuration-rows.json",
                          "results/configuration-scores.json"],
@@ -302,9 +302,9 @@ def main():
                         help="for --configuration: the saved predictions' predictors to score")
     parser.add_argument("--priors", type=float, nargs="+", default=[0.05],
                         help="for --configuration: the prior weights to score each saved prediction at")
-    parser.add_argument("--merge", type=int, default=1, metavar="SLICES",
+    parser.add_argument("--merge", type=int, nargs="+", default=[1], metavar="SLICES",
                         help="for --configuration: every so many of --beside in a row are slices of one corpus "
-                             "index, read as one")
+                             "index, read as one; several numbers give each corpus index's slices in turn")
     parser.add_argument("--weights", nargs="+", metavar="NAME=PATH",
                         help="record these stored weights again (each a --file's PATH, a point's scored weights), "
                              "instead of running learn.py")

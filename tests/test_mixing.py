@@ -357,12 +357,20 @@ def test_models_read_from_their_files_are_scored_in_every_set_with_the_first_one
     index = corpus_index_predictions(recording, CorpusIndex.of(encode(["the cat sat on the mat"])[0], 64, 0), encode,
                                      0, selection, suites=SUITES)
     torch.save(index, tmp_path / "slice.pt")
-    _, merged = load_models([f"base={tmp_path / 'base'}.pt"], [tmp_path / "slice.pt"] * 4, ["corpus index 1 0.75"], 2)
+    _, merged = load_models([f"base={tmp_path / 'base'}.pt"], [tmp_path / "slice.pt"] * 4, ["corpus index 1 0.75"],
+                            [2])
     assert len(merged) == 2 and merged[0]["names"] == ["corpus index 1 0.75"]   # twice the same slice: itself
     assert torch.allclose(merged[0]["log_probs"][:, 0], index["log_probs"][:, index["names"].index("corpus index 1 0.75")],
                           atol=1e-5)
     with pytest.raises(ValueError, match="groups of 2"):
-        load_models([f"base={tmp_path / 'base'}.pt"], [tmp_path / "slice.pt"] * 3, None, 2)
+        load_models([f"base={tmp_path / 'base'}.pt"], [tmp_path / "slice.pt"] * 3, None, [2])
+    # a size for each corpus index: three slices of one, then one that is whole and keeps its features
+    _, uneven = load_models([f"base={tmp_path / 'base'}.pt"], [tmp_path / "slice.pt"] * 4, ["corpus index 1 0.75"],
+                            [3, 1])
+    assert len(uneven) == 2 and "features" not in uneven[0] and "features" in uneven[1]
+    assert torch.allclose(uneven[0]["log_probs"], merged[0]["log_probs"], atol=1e-5)
+    with pytest.raises(ValueError, match="groups of 3 2"):
+        load_models([f"base={tmp_path / 'base'}.pt"], [tmp_path / "slice.pt"] * 4, None, [3, 2])
 
 
 def test_slices_of_a_corpus_index_are_read_as_one_by_the_slice_whose_context_was_found_longest():

@@ -25,6 +25,7 @@ parts and the corpus indexes) without the model.
     python mixing.py models base=FILE prose=FILE --beside POINT/corpus-index-*.pt --predictors 'corpus index 1 0.75' \
         --priors 0.05   # each set of models again, with the corpus indexes' saved predictions beside it
     python mixing.py models base=FILE --beside WEB.pt WEB-2.pt CODE.pt CODE-2.pt --merge 2   # slices read as one
+    python mixing.py models base=FILE --beside WEB.pt WEB-2.pt WIKI.pt --merge 2 1   # two slices of one, another whole
     python mixing.py temperatures POINT   # the model flattened and sharpened: POINT/beside-temperatures-SELECTION.pt
 
 Other predictors keep their predictions of a recording's positions in the same form (part_predictions), and
@@ -455,22 +456,25 @@ def as_one(slices):
     return dict(names=slices[0]["names"], log_probs=log_probs.float())
 
 
-def load_models(entries, beside=(), predictors=None, merge=1):
+def load_models(entries, beside=(), predictors=None, merge=(1,)):
     """What `models` scores, read from its files: the recordings ({label: recording}, each entry LABEL=FILE), the
     first whole and of the later ones only what is read of them (their windows and their model's predictions), and
     the saved predictions of the files `beside`, with the predictors that `predictors` names alone. With `merge`,
-    every so many files in a row are slices of one corpus index and are read as one (as_one)."""
+    files in a row are slices of one corpus index and are read as one (as_one): every so many of them, or, when it
+    gives several sizes, so many for each corpus index in turn."""
     recordings = {}
     for label, file in (entry.split("=", 1) for entry in entries):
         recording = torch.load(file, weights_only=False)
         recordings[label] = recording if not recordings else dict(
             windows=recording["windows"], log_probs=recording["log_probs"][:, :1].clone())
-    if len(beside) % merge:
-        raise ValueError(f"{len(beside)} files of saved predictions are not groups of {merge}")
-    saved = []
-    for start in range(0, len(beside), merge):  # only what is scored stays in memory, slice by slice
-        slices = [only(torch.load(file, weights_only=False), predictors) for file in beside[start:start + merge]]
-        saved.append(as_one(slices) if merge > 1 else slices[0])
+    sizes = list(merge) if len(merge) > 1 else list(merge) * (len(beside) // merge[0])
+    if sum(sizes) != len(beside):
+        raise ValueError(f"{len(beside)} files of saved predictions are not groups of {' '.join(map(str, merge))}")
+    saved, start = [], 0
+    for size in sizes:  # only what is scored stays in memory, slice by slice
+        slices = [only(torch.load(file, weights_only=False), predictors) for file in beside[start:start + size]]
+        saved.append(as_one(slices) if size > 1 else slices[0])
+        start += size
     return recordings, saved
 
 
@@ -554,10 +558,10 @@ def main():
                         help="for models: score each set of several models under other mixers as well")
     parser.add_argument("--plain", action="store_true",
                         help="for models: score each model by itself as well, with no other predictor beside it")
-    parser.add_argument("--merge", type=int, default=1, metavar="SLICES",
+    parser.add_argument("--merge", type=int, nargs="+", default=[1], metavar="SLICES",
                         help="for models: every so many files of --beside in a row are the predictions of slices of "
                              "one corpus index, and are read as one: at each position the slices whose context was "
-                             "found longest predict")
+                             "found longest predict; several numbers give each corpus index's slices in turn")
     parser.add_argument("--rows", default=None, metavar="FILE",
                         help="for models: keep each set's questions' log-likelihoods of their answers in this JSON "
                              "file ({set: {task: [nats]}}), to see where a gain comes from")
