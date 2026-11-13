@@ -7,7 +7,8 @@ import torch.nn.functional as F
 
 from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
-from learn import batch_losses, build, keep, load_scored, next_point, parse_mix, save_scored
+from learn import (RowAdagrad, batch_losses, build, cooling_scale, keep, load_scored, next_point, parse_mix,
+                   save_scored, set_rates)
 from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, mix, part_outputs
 from score import point_parts
@@ -17,6 +18,27 @@ from test_mixing import small_mixture
 def test_measurements_come_at_the_listed_hours_then_at_a_fixed_interval():
     hours = lambda after: next_point([0.5, 1, 2], 4, after * 3600) / 3600
     assert [hours(-1), hours(0.5), hours(1.5), hours(2), hours(6)] == [0.5, 1, 2, 6, 10]
+
+
+def test_a_cooling_copys_rates_fall_in_a_straight_line_or_as_one_minus_the_square_root():
+    assert [cooling_scale(done) for done in (0.0, 0.25, 1.0, 1.5)] == [1.0, 0.75, 0.0, 0.0]
+    assert [cooling_scale(done, "sqrt") for done in (0.0, 0.25, 1.0)] == [1.0, 0.5, 0.0]
+    assert cooling_scale(0.5, "sqrt") < cooling_scale(0.5)   # the square root falls faster at first
+
+
+def test_the_optimizers_learn_at_a_share_of_their_peak_rates_and_muon_decays_its_weights_as_told():
+    model = GPT(GPTConfig(sequence_len=64, vocab_size=64, n_layer=2, n_embd=32, short_window=8, train_length=16,
+                          head_group=16))
+    optimizer = model.setup_optimizer(unembedding_lr=0.004, embedding_lr=0.3, matrix_lr=0.02, weight_decay=0.2,
+                                      adam_betas=(0.8, 0.95), scalar_lr=0.5)
+    table = RowAdagrad(torch.zeros(4, 2), 0.1)
+    gate = torch.optim.AdamW([torch.nn.Parameter(torch.zeros(1))], lr=1e-3)
+    set_rates(optimizer, {"table": table}, gate, 1e-3, 0.5, 0.05)
+    assert all(group["lr"] == group["initial_lr"] * 0.5 for group in optimizer.param_groups)
+    assert {group["weight_decay"] for group in optimizer.param_groups if group["kind"] == "muon"} == {0.05}
+    assert table.lr == 0.05 and table.peak == 0.1 and gate.param_groups[0]["lr"] == 5e-4
+    set_rates(optimizer, {"table": table}, None, 1e-3, 1.0, 0.2)   # and back at the peak, without a gate
+    assert all(group["lr"] == group["initial_lr"] for group in optimizer.param_groups) and table.lr == 0.1
 
 
 def test_a_mix_lists_sources_with_their_weights():

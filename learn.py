@@ -14,7 +14,8 @@ run goes on until it is stopped (SIGTERM stops it after the current update, with
 A run is measured at the training times of --eval-at (hours), then every --eval-every hours, on the line's OLMES
 selection (evaluation.py) and FineWeb-Edu's held-out shard. By default the scored weights are a moving average of the dense weights; with
 --cooldown F, a copy trains F times the elapsed time more with the learning rates falling to zero and is scored, and
-the run then goes on from where it stopped. Each measured point keeps its checkpoint (to branch from) and the scored
+the run then goes on from where it stopped; --cooldown-shape chooses how they fall. --rate runs the whole run at a
+share of the recipe's learning rates. Each measured point keeps its checkpoint (to branch from) and the scored
 weights (to score again on other sets with score.py) in points/; run.json records each start's settings.
 
 --ngram-orders adds hashed n-gram tables to the input of the line's model; --parts adds parts that predict beside it,
@@ -171,6 +172,30 @@ def score_rc(predictor, tokenizer, selection, scores, context=EVAL_LENGTH):
     return result
 
 
+# how a cooling copy's rates fall, as the share of its starting rates when `done` (0 to 1) of the cooling is over
+COOLDOWN_SHAPES = {"linear": lambda done: 1.0 - done, "sqrt": lambda done: 1.0 - math.sqrt(done)}
+
+
+def cooling_scale(done, shape="linear"):
+    """The share of its starting rates at which a cooling copy learns when `done` of its cooling is over: falling to
+    zero in a straight line, or as one minus the square root, which falls fast at first and slowly at the end."""
+    return max(0.0, COOLDOWN_SHAPES[shape](min(max(done, 0.0), 1.0)))
+
+
+def set_rates(optimizer, tables, gate_optimizer, gate_lr, rate, weight_decay):
+    """Give the optimizers their learning rates at `rate` of their peak (the recipe's rates, the tables' and the
+    gate's), and Muon its weight decay."""
+    for group in optimizer.param_groups:
+        group["lr"] = group["initial_lr"] * rate
+        if group["kind"] == "muon":
+            group["weight_decay"] = weight_decay
+    for table in tables.values():
+        table.lr = table.peak * rate
+    if gate_optimizer:
+        for group in gate_optimizer.param_groups:
+            group["lr"] = gate_lr * rate
+
+
 def save_scored(point, model, parts, gate, shared, **settings):
     """Keep the weights that a point scores in its scored.pt. With `shared` (averaged weights), only the dense weights
     differ from the point's checkpoint, so the tables and the parts' states are left to the checkpoint."""
@@ -295,6 +320,11 @@ def main():
     parser.add_argument("--selection", default=None, help=f"the OLMES selection to score on (default: data/{SELECTION})")
     parser.add_argument("--cooldown", type=float, default=0.0,
                         help="measure a copy cooled down for this fraction of the elapsed training time")
+    parser.add_argument("--cooldown-shape", choices=sorted(COOLDOWN_SHAPES), default="linear",
+                        help="how a cooling copy's rates fall to zero: in a straight line, or as one minus the square "
+                             "root of the share of the cooling that is over")
+    parser.add_argument("--rate", type=float, default=1.0,
+                        help="learn at this share of the recipe's learning rates (its weight decay stays)")
     parser.add_argument("--average", type=float, default=0.998, help="decay per update of the weights' moving average")
     parser.add_argument("--checkpoint-minutes", type=float, default=30)
     parser.add_argument("--ngram-orders", type=int, nargs="*", default=[])
@@ -443,18 +473,14 @@ def main():
         return time.time()
 
     def update(scale=1.0):
-        """One update with the learning rates (and Muon's weight decay) at `scale` of their peak."""
+        """One update with the learning rates (and Muon's weight decay) at `scale` of the run's: --rate of their peak
+        for the rates, the recipe's for the weight decay."""
         start = time.time()
+        set_rates(optimizer, tables, gate_optimizer, args.gate_lr, args.rate * scale,
+                  recipe["learning"]["weight_decay"] * scale)
         for group in optimizer.param_groups:
-            group["lr"] = group["initial_lr"] * scale
             if group["kind"] == "muon":
                 group["momentum"] = recipe["momentum"](state["step"])
-                group["weight_decay"] = recipe["learning"]["weight_decay"] * scale
-        for table in tables.values():
-            table.lr = table.peak * scale
-        if gate_optimizer:
-            for group in gate_optimizer.param_groups:
-                group["lr"] = args.gate_lr * scale
         total = mixed_total = 0.0
         weights = torch.zeros(1 + len(parts))
         for _ in range(accumulation):
@@ -499,7 +525,7 @@ def main():
         if args.cooldown:
             target, spent = state["seconds"] * args.cooldown, 0.0
             while spent < target:
-                spent += update(max(0.0, 1 - spent / target))[3]
+                spent += update(cooling_scale(spent / target, args.cooldown_shape))[3]
             live = None
         else:
             live = [p.detach().clone() for p in dense]
