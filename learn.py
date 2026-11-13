@@ -9,7 +9,10 @@ layers, hashed tables of token pairs in the input, rows of 1,024 and 16,384 toke
 
 The learning rates stay at their peak, so a run can stop and go on any number of times: training for an hour and then
 for another hour is the same as training for two. --hours trains that much more, measures and stops; without it, a
-run goes on until it is stopped (SIGTERM stops it after the current update, with a checkpoint).
+run goes on until it is stopped (SIGTERM stops it after the current update, with a checkpoint). With --decay-over H
+the run's length is planned instead: its rates fall to zero over H hours of training (give --until H to end it there),
+its points are scored as they stand, and a copy of a point that goes on with the same H on another mix finishes the
+fall on that mix.
 
 A run is measured at the training times of --eval-at (hours), then every --eval-every hours, on the line's OLMES
 selection (evaluation.py) and FineWeb-Edu's held-out shard. By default the scored weights are a moving average of the dense weights; with
@@ -183,6 +186,12 @@ def cooling_scale(done, shape="linear"):
     return max(0.0, COOLDOWN_SHAPES[shape](min(max(done, 0.0), 1.0)))
 
 
+def planned_scale(seconds, decay_over, shape="linear"):
+    """The share of its rates at which a run learns after `seconds` of training: all of them, or, when the rates are
+    planned to fall to zero over `decay_over` hours of training, what the fall has left of them."""
+    return 1.0 if decay_over is None else cooling_scale(seconds / (decay_over * 3600), shape)
+
+
 def set_rates(optimizer, tables, gate_optimizer, gate_lr, rate, weight_decay):
     """Give the optimizers their learning rates at `rate` of their peak (the recipe's rates, the tables' and the
     gate's), and Muon its weight decay."""
@@ -326,6 +335,9 @@ def main():
                              "root of the share of the cooling that is over")
     parser.add_argument("--rate", type=float, default=1.0,
                         help="learn at this share of the recipe's learning rates (its weight decay stays)")
+    parser.add_argument("--decay-over", type=float, default=None, metavar="HOURS",
+                        help="plan the run's length: its rates fall to zero over this many hours of training (as "
+                             "--cooldown-shape says); its points are scored as they stand, without --cooldown")
     parser.add_argument("--go-on-cooled", action="store_true",
                         help="after a cooled copy is measured, go on from the copy at the run's rates, instead of "
                              "from where the run stood before the cooling: the cooling then counts in the training "
@@ -368,6 +380,8 @@ def main():
                         help="keep each point's weights unscored, for score.py to score elsewhere")
     parser.add_argument("--log-steps", type=int, default=200)
     args = parser.parse_args()
+    if args.decay_over is not None and args.cooldown:
+        parser.error("--decay-over plans the run's own fall; --cooldown cools a copy of a run at its rates")
     os.makedirs(args.out, exist_ok=True)
     selection = args.selection or os.path.join(args.data, SELECTION)
     olmes_measure.check(selection)  # its name and every file, before hours of training lead to its scoring
@@ -532,6 +546,8 @@ def main():
             while spent < target:
                 spent += update(cooling_scale(spent / target, args.cooldown_shape))[3]
             live = None
+        elif args.decay_over is not None:
+            live = None  # a planned run is scored as it stands: its rates have fallen as far as its plan has them
         else:
             live = [p.detach().clone() for p in dense]
             with torch.no_grad():
@@ -566,7 +582,8 @@ def main():
                       cooldown=args.cooldown, cooldown_seconds=round(cooled, 1), selection=named,
                       **result, seconds=round(time.time() - start, 1),
                       peak_rss_mb=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024))
-        if live is None and args.go_on_cooled:  # the cooled copy is the run from here on, at its rates again
+        if live is None and (args.go_on_cooled or args.decay_over is not None):
+            # the cooled copy is the run from here on, at its rates again; a planned run was not changed by its scoring
             with torch.no_grad():
                 for value, parameter in zip(average, dense):
                     value.copy_(parameter)
@@ -603,7 +620,8 @@ def main():
             if state["seconds"] >= stop_at:
                 write(dict(event="stop", step=state["step"], hours=round(state["seconds"] / 3600, 4)))
                 return
-        total, mixed_total, weights, elapsed = update()
+        scale = planned_scale(state["seconds"], args.decay_over, args.cooldown_shape)
+        total, mixed_total, weights, elapsed = update(scale)
         with torch.no_grad():
             torch._foreach_lerp_(average, [p.detach() for p in dense], 1 - args.average)
         losses.append(total)
@@ -616,6 +634,8 @@ def main():
                           tokens=state["step"] * batch * length * accumulation,
                           loss=round(sum(losses) / len(losses), 4), tokens_per_second=round(tokens_since / seconds_since),
                           rss_mb=resident_mb())
+            if args.decay_over is not None:
+                record["rates"] = round(scale, 4)  # the share of the run's rates at this update
             if tables:
                 record["table_rows_used"] = [int((table.sums > 0).sum()) for table in tables.values()]
             if parts:

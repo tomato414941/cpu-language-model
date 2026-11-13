@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
 from learn import (RowAdagrad, batch_losses, build, cooling_scale, keep, load_scored, next_point, parse_mix,
-                   save_scored, set_rates)
+                   planned_scale, save_scored, set_rates)
 from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, mix, part_outputs
 from score import point_parts
@@ -24,6 +24,13 @@ def test_a_cooling_copys_rates_fall_in_a_straight_line_or_as_one_minus_the_squar
     assert [cooling_scale(done) for done in (0.0, 0.25, 1.0, 1.5)] == [1.0, 0.75, 0.0, 0.0]
     assert [cooling_scale(done, "sqrt") for done in (0.0, 0.25, 1.0)] == [1.0, 0.5, 0.0]
     assert cooling_scale(0.5, "sqrt") < cooling_scale(0.5)   # the square root falls faster at first
+
+
+def test_a_planned_runs_rates_fall_to_zero_over_its_hours_and_an_unplanned_runs_stay():
+    assert [planned_scale(seconds, None) for seconds in (0.0, 7200.0)] == [1.0, 1.0]
+    assert [planned_scale(seconds, 2.0) for seconds in (0.0, 1800.0, 3600.0, 7200.0, 9000.0)] == [
+        1.0, 0.75, 0.5, 0.0, 0.0]
+    assert planned_scale(1800.0, 2.0, "sqrt") == 0.5
 
 
 def test_the_optimizers_learn_at_a_share_of_their_peak_rates_and_muon_decays_its_weights_as_told():
