@@ -14,7 +14,8 @@ run goes on until it is stopped (SIGTERM stops it after the current update, with
 A run is measured at the training times of --eval-at (hours), then every --eval-every hours, on the line's OLMES
 selection (evaluation.py) and FineWeb-Edu's held-out shard. By default the scored weights are a moving average of the dense weights; with
 --cooldown F, a copy trains F times the elapsed time more with the learning rates falling to zero and is scored, and
-the run then goes on from where it stopped; --cooldown-shape chooses how they fall. --rate runs the whole run at a
+the run then goes on from where it stopped (or, with --go-on-cooled, from the cooled copy, so that the cooling is
+part of its training); --cooldown-shape chooses how they fall. --rate runs the whole run at a
 share of the recipe's learning rates. Each measured point keeps its checkpoint (to branch from) and the scored
 weights (to score again on other sets with score.py) in points/; run.json records each start's settings.
 
@@ -325,6 +326,10 @@ def main():
                              "root of the share of the cooling that is over")
     parser.add_argument("--rate", type=float, default=1.0,
                         help="learn at this share of the recipe's learning rates (its weight decay stays)")
+    parser.add_argument("--go-on-cooled", action="store_true",
+                        help="after a cooled copy is measured, go on from the copy at the run's rates, instead of "
+                             "from where the run stood before the cooling: the cooling then counts in the training "
+                             "time, and the later points' hours with it")
     parser.add_argument("--average", type=float, default=0.998, help="decay per update of the weights' moving average")
     parser.add_argument("--checkpoint-minutes", type=float, default=30)
     parser.add_argument("--ngram-orders", type=int, nargs="*", default=[])
@@ -561,7 +566,11 @@ def main():
                       cooldown=args.cooldown, cooldown_seconds=round(cooled, 1), selection=named,
                       **result, seconds=round(time.time() - start, 1),
                       peak_rss_mb=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024))
-        if live is None:
+        if live is None and args.go_on_cooled:  # the cooled copy is the run from here on, at its rates again
+            with torch.no_grad():
+                for value, parameter in zip(average, dense):
+                    value.copy_(parameter)
+        elif live is None:
             load(checkpoint)  # back to the uncooled run
             start_streams()
         else:
