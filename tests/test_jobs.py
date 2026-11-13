@@ -236,6 +236,13 @@ def test_the_reserve_is_recorded_only_when_asked_and_corpus_indexes_then_predict
     assert corpus_index_steps([800])[0]["inputs"] == [RECORDING]
 
 
+def test_a_run_of_corpus_indexes_indexes_the_sources_that_it_is_given():
+    step, = corpus_index_steps([400], sources=["wikipedia", "pes2o"])
+    command = step["command"][2]
+    assert "for source in wikipedia pes2o;" in command and "fineweb-edu" not in command
+    assert command.count("runs/corpus-index-wikipedia-400m") == command.count("runs/corpus-index-pes2o-400m") == 2
+
+
 def test_stored_weights_are_recorded_again_on_the_selection_or_on_the_reserve(machine):
     directory, environment = machine
     (directory / "in").mkdir()

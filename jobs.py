@@ -124,7 +124,7 @@ def learn_steps(name, learn_args):
             {"name": "results", "command": ["bash", "-c", RESULTS.format(out=out)], "outputs": ["results"]}]
 
 
-def corpus_index_steps(sizes, slices=1, reserve=False):
+def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES):
     """For each size in millions of tokens, measure on the recording a corpus index of that size of each source, and
     bring back the scores and each corpus index's predictions of the recording's positions. With `slices`, each
     source has that many corpus indexes of the size, one after another in its documents, every one a predictor of
@@ -136,14 +136,14 @@ def corpus_index_steps(sizes, slices=1, reserve=False):
     marks = [""] + [f"-{slice}" for slice in range(2, slices + 1)]
     for size in sizes:
         scores, predictions = f"results/corpus-indexes-{size}m.txt", f"results/corpus-indexes-{size}m"
-        corpus_indexes = " ".join(f"runs/corpus-index-{source}-{size}m{mark}" for source in INDEX_SOURCES
+        corpus_indexes = " ".join(f"runs/corpus-index-{source}-{size}m{mark}" for source in sources
                                   for mark in marks)
         priors = "0.05" if slices == 1 else f"{0.05 / slices:g} {0.1 / slices:g}"
         alone = ALONE.format(corpus_indexes=corpus_indexes, scores=scores) if slices == 1 else ""
         steps.append({"name": f"corpus-indexes-{size}m", "inputs": [RECORDING] + [RESERVE_RECORDING] * reserve,
                       "outputs": [scores, predictions],
                       "command": ["bash", "-c", MEASURE.format(
-                          sources=" ".join(INDEX_SOURCES), size=size, scores=scores, predictions=predictions,
+                          sources=" ".join(sources), size=size, scores=scores, predictions=predictions,
                           corpus_indexes=corpus_indexes, priors=priors, alone=alone, reserve=also,
                           slices=" ".join(f"'{mark}'" for mark in marks))]})
     return steps
@@ -276,6 +276,9 @@ def main():
     parser.add_argument("--corpus-indexes", type=int, nargs="+", metavar="MILLIONS",
                         help="measure corpus indexes of so many million tokens of each source, instead of running "
                              "learn.py")
+    parser.add_argument("--index-sources", nargs="+", default=list(INDEX_SOURCES), metavar="SOURCE",
+                        help="for --corpus-indexes: the sources to index, each by itself (default: "
+                             + " ".join(INDEX_SOURCES) + ")")
     parser.add_argument("--slices", type=int, default=1,
                         help="for --corpus-indexes: so many corpus indexes of each size for each source, one after "
                              "another in its documents (a corpus index holds at most 2^31 tokens)")
@@ -346,7 +349,8 @@ def main():
         if not args.recording or learn_args:
             parser.error("--corpus-indexes needs --recording, and takes no arguments of learn.py")
         key, sha256, size = args.recording
-        steps = corpus_index_steps(args.corpus_indexes, args.slices, bool(args.reserve_recording))
+        steps = corpus_index_steps(args.corpus_indexes, args.slices, bool(args.reserve_recording),
+                                   args.index_sources)
         files = [dict(path=RECORDING, key=key, sha256=sha256, bytes=int(size))]
         if args.reserve_recording:
             key, sha256, size = args.reserve_recording
