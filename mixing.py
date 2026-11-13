@@ -5,9 +5,9 @@ keeps, at every position of every window, the log-probability that the model and
 follows, with the gate's log-weights. `score` scores ways of mixing them with olmes-measure's own formulas: the gate
 as trained (the point's own scores), and mixers that go on learning while they read each window, as PAQ's mixers do.
 A window's positions before its answer are its question, so a mixer learns from them which predictor to trust.
-`record` reads Paloma's text as well (paloma.py: the part of it that the line reads, each document in rows of
-EVAL_LENGTH tokens that are scored whole), so that a scoring gives the eleven categories that judge a configuration:
-five of what it answers, from the suites, and six of what it reads.
+`record` reads Paloma's text as well (evaluation.TEXT: the part of it that the line reads, each document in rows of
+EVAL_LENGTH tokens that are scored whole), so that a scoring gives the eleven categories that judge a configuration
+(evaluation.py): five of what it answers, from the suites, and six of what it reads.
 `record` also keeps continuous caches as further predictors (Grave et al.'s continuous cache over the model's final
 hidden states), which the gate never saw; mixers give them a prior weight. `corpus-index` predicts the same positions
 with corpus indexes (corpus_index.py) under a few settings, and `score` then scores each of their predictions beside
@@ -40,15 +40,15 @@ import time
 import numpy as np
 import olmes_measure
 import torch
+from language_model_evaluation.paloma import ALIAS, bits_per_byte
+from language_model_evaluation.paloma import rows as text_rows
 
 from corpus_index_server import name_of, open_corpus_index
 from learn import EVAL_LENGTH
-import olmes
-import paloma
-from olmes import ANSWERED, SELECTION, SUITES, answered, is_reserve
-from paloma import ALIAS, READ, SAMPLE, bits_per_byte
-from paloma import categories as read_categories
-from paloma import rows as text_rows
+import evaluation
+from evaluation import ANSWERED, READ, SELECTION, TEXT, answered, improvement
+from evaluation import read as read_categories
+from olmes import SUITES
 from parts import continuous_caches, part_outputs
 from tokenizer import Tokenizer
 
@@ -76,7 +76,7 @@ def task_rows(encode, bos, groups, metrics, tasks, suites):
 
 def read_rows(encode, bos, selection, context, suites, text=None):
     """What is read, as (its name, its rows): every bits-per-byte task of the suites, and then each domain of `text`,
-    an artifact of Paloma's text (paloma.rows), if one is given."""
+    an artifact of Paloma's text (language-model-evaluation's paloma.rows), if one is given."""
     groups, metrics, tasks = olmes_measure.read_selection(selection)
     yield from task_rows(encode, bos, groups, metrics, tasks, suites).items()
     if text:
@@ -310,24 +310,15 @@ def row_totals(recording, mixer, prior=0.0, positions=1 << 19):
     return {alias: values.tolist() for alias, values in totals.items()}
 
 
-CATEGORIES = (*ANSWERED, *READ)  # the eleven that judge a configuration
-
-
-def improvement(scores, standing):
-    """The mean of the categories' rates of improvement of `scores` on `standing` ({category: BPB}): what decides
-    whether a candidate takes the standing configuration's place, which it does when this is positive."""
-    return sum(1 - scores[category] / standing[category] for category in CATEGORIES) / len(CATEGORIES)
-
-
 def score_recording(recording, selection, mixer, suites=SUITES, keeps=(None,), prior=0.0, rows=None):
     """The suites' scores under `mixer` ({field: score}), one for each of `keeps`: None for every question, or a
     function of a question's index that tells which questions to count. Of the three suites of SUITES, the scores of
-    the categories of what a model answers (olmes.ANSWERED) come with them, and of a recording that holds Paloma's
-    text, the categories of what it reads (paloma.READ) come with the scores of every question. A reserve's
+    the categories of what a model answers (evaluation.ANSWERED) come with them, and of a recording that holds
+    Paloma's text, the categories of what it reads (evaluation.READ) come with the scores of every question. A reserve's
     categories are of the tasks and of the text that it holds. `rows`, a dict, is given each task's questions'
     log-likelihoods of their answers, and each domain's rows' ({task or domain: [nats]})."""
     groups, metrics, tasks = olmes_measure.read_selection(selection)
-    partial = is_reserve(selection)
+    partial = olmes_measure.is_reserve(selection)
     scores, domains = [{} for _ in keeps], {}
     for alias, totals in row_totals(recording, mixer, prior).items():
         if rows is not None:
@@ -534,11 +525,11 @@ def main():
                         help="for temperatures: predict with the model's distribution at each of these")
     parser.add_argument("--selection", default=None, help=f"default: data/{SELECTION}")
     parser.add_argument("--reserve", action="store_true",
-                        help="read the questions and the text that are kept aside instead (olmes.RESERVE and "
-                             "paloma.RESERVE in the data directory): at milestones alone")
+                        help="read the questions and the text that are kept aside instead (evaluation.RESERVE "
+                             "and evaluation.TEXT_RESERVE in the data directory): at milestones alone")
     parser.add_argument("--text", default=None,
                         help=f"for record: the artifact of Paloma's text to read as well, which stays beside the "
-                             f"selection (default: {SAMPLE} there; '' for the questions alone)")
+                             f"selection (default: {TEXT} there; '' for the questions alone)")
     parser.add_argument("--data", default="data")
     parser.add_argument("--sharpness", type=float, nargs="*", default=[5.0, 10.0, 20.0],
                         help="record a continuous cache of each sharpness")
@@ -580,7 +571,7 @@ def main():
     parser.add_argument("--samples", type=int, default=256,
                         help="the most occurrences a corpus index counts per order")
     args = parser.parse_args()
-    selection = args.selection or os.path.join(args.data, olmes.RESERVE if args.reserve else SELECTION)
+    selection = args.selection or os.path.join(args.data, evaluation.RESERVE if args.reserve else SELECTION)
     named = os.path.basename(os.path.normpath(selection))
 
     rows, scores = {}, {}  # each way's questions' log-likelihoods and its scores, for --rows and --scores
@@ -623,7 +614,7 @@ def main():
         model.eval()
         olmes_measure.check(selection)
         read = args.text if args.text is not None else os.path.join(
-            os.path.dirname(os.path.normpath(selection)), paloma.RESERVE if args.reserve else SAMPLE)
+            os.path.dirname(os.path.normpath(selection)), evaluation.TEXT_RESERVE if args.reserve else TEXT)
         if read:
             olmes_measure.check(read)
         torch.save(record(Mixture(model, parts, gate), tokenizer.encode, tokenizer.bos, selection,

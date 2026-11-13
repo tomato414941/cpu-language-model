@@ -12,7 +12,7 @@ for another hour is the same as training for two. --hours trains that much more,
 run goes on until it is stopped (SIGTERM stops it after the current update, with a checkpoint).
 
 A run is measured at the training times of --eval-at (hours), then every --eval-every hours, on the line's OLMES
-selection (olmes.py) and FineWeb-Edu's held-out shard. By default the scored weights are a moving average of the dense weights; with
+selection (evaluation.py) and FineWeb-Edu's held-out shard. By default the scored weights are a moving average of the dense weights; with
 --cooldown F, a copy trains F times the elapsed time more with the learning rates falling to zero and is scored, and
 the run then goes on from where it stopped. Each measured point keeps its checkpoint (to branch from) and the scored
 weights (to score again on other sets with score.py) in points/; run.json records each start's settings.
@@ -43,7 +43,8 @@ import torch
 
 from corpus_index_server import open_corpus_index
 from gpt import GPT, GPTConfig, SPARSE, TABLES, current_names
-from olmes import RC_SUITES, SELECTION, SUITES
+from evaluation import SELECTION
+from olmes import RC_SUITES, SUITES
 from olmes import evaluate as evaluate_olmes
 from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, Mixture, mix, part_outputs

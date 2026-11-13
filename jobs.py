@@ -31,10 +31,10 @@ positions beside them (corpus indexes' predictions, for instance); the scores co
 a file of each set's, and each question's log-likelihood under each set. It trains nothing and downloads no training
 data. The fifth records weights that the store holds (a point's scored weights, as a variant brings them back) again.
 
-The reserve (olmes.RESERVE and paloma.RESERVE) is recorded when --reserve asks: a variant's last point on it as
-well, and stored weights on it instead of the selection. With --reserve-recording a run that measures corpus indexes
-keeps their predictions of the reserve's positions too, unscored, so that no corpus index is built again for a
-milestone. Nothing here scores the reserve.
+The reserve (evaluation.RESERVE and evaluation.TEXT_RESERVE) is recorded when --reserve asks: a variant's last point
+on it as well, and stored weights on it instead of the selection. With --reserve-recording a run that measures corpus
+indexes keeps their predictions of the reserve's positions too, unscored, so that no corpus index is built again for
+a milestone. Nothing here scores the reserve.
 
 `job-runner run DIRECTORY` carries a run, given the store's key (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and
 AWS_ENDPOINT_URL), the Hetzner Cloud token (HCLOUD_TOKEN, which job-runner takes from its own .env, the one its
@@ -50,11 +50,7 @@ import sys
 import tarfile
 from pathlib import Path
 
-import olmes
-import paloma
-from olmes import SELECTION
-from overlap import OVERLAP
-from paloma import SAMPLE
+from evaluation import OVERLAP, RESERVE, SELECTION, TEXT, TEXT_RESERVE
 
 # the main line's machines' type and place, for comparable runs
 MACHINE = {"kind": "hetzner", "server_type": "cx23", "location": "hel1", "image": "ubuntu-24.04"}
@@ -64,9 +60,9 @@ SOURCES = (("fineweb-edu", 20), ("finemath-4plus", 4), ("common-pile", 2), ("cos
            ("infiwebmath-4plus", 1))
 # not in git, needed by runs: the native code, the tokenizer, what is measured on, and what tells the documents that
 # overlap it, which no source hands out
-BESIDE = ("native/libcpulm.so", "data/tokenizer/tokenizer.pkl", f"data/{SELECTION}", f"data/{SAMPLE}",
+BESIDE = ("native/libcpulm.so", "data/tokenizer/tokenizer.pkl", f"data/{SELECTION}", f"data/{TEXT}",
           f"data/{OVERLAP}")
-RESERVED = (f"data/{olmes.RESERVE}", f"data/{paloma.RESERVE}")  # the reserve, which goes with a run that records it
+RESERVED = (f"data/{RESERVE}", f"data/{TEXT_RESERVE}")  # the reserve, which goes with a run that records it
 # The points' scores without their weights, gathered into results/ to come back to the store.
 RESULTS = ("mkdir -p results/points && cp {out}/log.jsonl {out}/run.json results/ "
            "&& (cd {out}/points && find . -name '*.jsonl' -exec cp --parents {{}} ../../../results/points/ \\;)")
@@ -74,7 +70,7 @@ RESULTS = ("mkdir -p results/points && cp {out}/log.jsonl {out}/run.json results
 
 INDEX_SOURCES = ("fineweb-edu", "cosmopedia-v2", "finemath-4plus", "infiwebmath-4plus", "common-pile")
 RECORDING = f"point/mixing-{SELECTION}.pt"  # where a run that measures corpus indexes finds its point's recording
-RESERVE_RECORDING = f"point/mixing-{olmes.RESERVE}.pt"  # and a recording of the reserve, if it predicts that too
+RESERVE_RECORDING = f"point/mixing-{RESERVE}.pt"  # and a recording of the reserve, if it predicts that too
 # Build a corpus index of each source and predict the recording's positions with it; then score the predictions, each
 # corpus index alone and all of them side by side. The scores come back, and each corpus index's predictions, which
 # can stand beside any models' recordings of the same positions later (mixing.py models --corpus-indexes).

@@ -1,4 +1,4 @@
-"""Score a measured point of a run again, on the line's OLMES selection or another one (olmes.py).
+"""Score a measured point of a run again, on the line's OLMES selection (evaluation.py) or another one.
 
 A point is a directory that learn.py keeps under its run's points/: scored.pt holds the weights it scored (cooled down
 or averaged), the model's kind and settings, and its parts; averaged weights take their n-gram tables and the parts'
@@ -24,7 +24,7 @@ import olmes_measure
 from corpus_index_server import open_corpus_index
 from gpt import GPT, GPTConfig
 from learn import EVAL_LENGTH, load_scored, score, score_rc
-from olmes import SELECTION
+from evaluation import SELECTION
 from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, Mixture, OnlineMixture
 from tokenizer import Tokenizer

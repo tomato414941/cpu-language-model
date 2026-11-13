@@ -6,8 +6,8 @@ import torch
 import gzip
 import json
 
-from stream import PIECE, Documents, best_fit_rows, in_turn, packed_rows, pieces, read_parquet, source
-from test_overlap import told
+from helpers import PARAGRAPH, QUESTION, told
+from stream import PIECE, Documents, best_fit_rows, count, in_turn, packed_rows, pieces, read_parquet, source
 
 
 class Bytes:
@@ -117,3 +117,18 @@ def test_documents_in_turn_come_one_of_each_stream_round_and_round():
     assert list(in_turn(["abc", "d", "ef"])) == ["a", "d", "e", "b", "f", "c"]
     assert list(Documents(["x", "y"], lambda path: iter(f"{path}1 {path}2".split()), interleave=True).take(5)) == \
         ["x1", "y1", "x2", "y2", "x1"]  # again from the start when all have run out
+
+
+def test_a_source_hands_out_its_documents_without_those_that_overlap_the_evaluation(tmp_path, monkeypatch):
+    texts = ["one", f"copied: {QUESTION}", "two", f"quoted\n{PARAGRAPH}", "three"]
+    (tmp_path / "finemath-4plus").mkdir()
+    pq.write_table(pa.table({"text": texts}), tmp_path / "finemath-4plus" / "train-0.parquet")
+    told(tmp_path, monkeypatch, [QUESTION], [PARAGRAPH])
+    assert source(tmp_path, "finemath-4plus").take(4) == ["one", "two", "three", "one"]  # again from the start
+    later = source(tmp_path, "finemath-4plus", skip=2)  # the documents handed out are those that count
+    assert later.take(2) == ["three", "one"] and later.consumed == 4
+    assert source(tmp_path, "finemath-4plus", whole=True).take(5) == texts
+    several = source(tmp_path, "finemath-4plus", workers=2)  # the same, told by two processes
+    assert several.take(4) == ["one", "two", "three", "one"]
+    assert count(tmp_path, "finemath-4plus", 4) == dict(  # of the first four, whole
+        source="finemath-4plus", documents=4, with_a_question=1, with_a_paragraph=1, with_a_stretch=0, left_out=2)

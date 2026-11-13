@@ -5,7 +5,7 @@ import pytest
 
 from jobs import (INDEX_SOURCES, RECORDING, RESERVE_RECORDING, START, configuration_steps, corpus_index_steps,
                   learn_steps, spec, variant_steps, weights_steps)
-from olmes import RESERVE, SELECTION
+from evaluation import RESERVE, SELECTION
 
 
 def test_a_run_rents_the_lines_machine_type_and_runs_learn_with_its_arguments_into_runs_of_its_name():

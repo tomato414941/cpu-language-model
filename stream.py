@@ -1,15 +1,20 @@
 """Training batches from the allowed data, read as endless streams of documents.
 
 Each source hands out its documents in file order, again from the start when it runs out, and counts how many it has
-handed out, so that a restarted run skips them. The documents that overlap the evaluation are not among them
-(overlap.py): nothing that learns from a source or looks it up reads them. The sources of the kinds of text that
+handed out, so that a restarted run skips them. The documents that overlap the evaluation are not among them: those
+that hold a question of OLMES's or text of Paloma's, as language-model-evaluation's overlap test tells them from the
+artifact that the line's evaluation names (evaluation.OVERLAP). Nothing that learns from a source or looks it up
+reads them. The sources of the kinds of text that
 Paloma reads (sources.COMMON_PILE_TEXT) hand out a long document in pieces of at most PIECE characters, each a
 document of its own: a book or a paper that holds one line of the evaluation's then loses that piece and not the
 whole of it. Their files hold one site or one stretch of years after another, so their documents are taken from all
 of a source's files in turn. FineWeb-Edu's
 rows are packed best-fit and start at a document, as in cpu-language-model-autoresearch's prepare.py; the other
 sources are packed as one continuous stream of tokens.
+
+    python stream.py count SOURCE [--documents N]   # how many of a source's first documents overlap the evaluation
 """
+import argparse
 import gzip
 import itertools
 import json
@@ -17,8 +22,9 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 import torch
+from language_model_evaluation import overlap
 
-import overlap
+import evaluation
 from sources import COMMON_PILE_TEXT, HELD_OUT
 
 
@@ -140,10 +146,10 @@ def source(data, name, skip=0, whole=False, workers=0):
     from all their files in turn), or
     any of the sources kept as parquet files with a text column (finemath-4plus, finemath-3plus, infiwebmath-4plus,
     cosmopedia-v2). Those that overlap the evaluation are left out, as the data directory's artifact tells them
-    (overlap.OVERLAP), unless the source is asked for `whole`; with `workers`, so many processes tell them, for a
+    (evaluation.OVERLAP), unless the source is asked for `whole`; with `workers`, so many processes tell them, for a
     reader that takes documents faster than one process tells them."""
     directory = Path(data) / name
-    found = None if whole else overlap.load(Path(data) / overlap.OVERLAP)
+    found = None if whole else overlap.load(Path(data) / evaluation.OVERLAP)
     leave_out = None if whole else found.among(workers) if workers else found.holds
     if name in JSON_LINES:
         paths = sorted(directory.glob(JSON_LINES[name]))
@@ -214,3 +220,30 @@ def mixture(*loaders):
     """Batches taken from the loaders in turn."""
     for loader in itertools.cycle(loaders):
         yield next(loader)
+
+
+def count(data, name, documents):
+    """Of a source's first documents, read one at a time: how many hold a question, how many a paragraph, how many
+    a stretch of the text's letters, and how many are left out for any of these."""
+    found = overlap.load(Path(data) / evaluation.OVERLAP)
+    counts = dict(source=name, documents=0, with_a_question=0, with_a_paragraph=0, with_a_stretch=0, left_out=0)
+    for text in itertools.islice(source(data, name, whole=True).once(), documents):
+        letters = overlap.normalized(text)
+        question, paragraph = found.holds_question(text, letters), found.holds_paragraph(text)
+        stretch = found.holds_stretch(text, letters)
+        counts["documents"] += 1
+        counts["with_a_question"] += question
+        counts["with_a_paragraph"] += paragraph
+        counts["with_a_stretch"] += stretch
+        counts["left_out"] += question or paragraph or stretch
+    return counts
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("action", choices=["count"])
+    parser.add_argument("source")
+    parser.add_argument("--documents", type=int, default=100_000, help="the source's first documents")
+    parser.add_argument("--data", default="data")
+    args = parser.parse_args()
+    print(json.dumps(count(args.data, args.source, args.documents)))

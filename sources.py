@@ -5,7 +5,7 @@ infiwebmath-4plus, Common Pile's stackv2_edu_filtered (educational code, every f
 TinyStories V2's GPT-4 training stories and Cosmopedia v2 (SmolLM's corpus of textbooks and articles written by
 Mixtral). FineWeb-Edu's last shard is held out: it only monitors training and is never trained on.
 
-For the kinds of text that a configuration is judged to read (paloma.py), six more of the Common Pile's filtered
+For the kinds of text that a configuration is judged to read (evaluation.py), six more of the Common Pile's filtered
 sets, each document under its own open license or in the public domain: Wikipedia's articles (the files of
 wikimedia_filtered that hold Wikipedia), papers (peS2o), Stack Exchange's questions and answers, Project Gutenberg's
 books, news under Creative Commons licenses, and web pages under them (cccc). Their files hold the documents in the

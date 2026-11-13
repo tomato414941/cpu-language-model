@@ -3,9 +3,8 @@ name = "cpu-language-model"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
+    "language-model-evaluation",
     "numpy>=2.0",
-    "olmes-measure",
-    "pyahocorasick>=2.3.1",
     "pyarrow>=21.0.0",
     "requests>=2.34.2",
     "rustbpe>=0.1.0",
@@ -22,7 +21,7 @@ package = false
 
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }
-olmes-measure = { url = "https://github.com/tomato414941/olmes-measure/archive/ba56001a3abe16eeb6292a069b711681dd04dc9b.zip" }
+language-model-evaluation = { url = "https://github.com/tomato414941/olmes-measure/archive/192e588f488563d9a72ad1e139ef6ae2d5c62cb4.zip" }
 
 [[tool.uv.index]]
 name = "pytorch-cpu"

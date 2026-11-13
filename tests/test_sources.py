@@ -1,5 +1,5 @@
 from sources import select
-from test_overlap import PARAGRAPH, told
+from helpers import PARAGRAPH, told
 
 
 def test_selection_takes_the_first_training_files_in_order_and_always_the_held_out_shard():

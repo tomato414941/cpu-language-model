@@ -1,7 +1,7 @@
 """The tokenizer: a byte-level BPE of 8,192 tokens trained with rustbpe on FineWeb-Edu's training shards (the first
 billion characters, each document cut at 10,000), and used through tiktoken. The same recipe as
 cpu-language-model-autoresearch's prepare.py, so that both lines read text the same way; one trained here is made
-without the documents that overlap the evaluation (overlap.py), as everything that learns is.
+without the documents that overlap the evaluation (stream.py), as everything that learns is.
 
     python tokenizer.py      # trains data/tokenizer/tokenizer.pkl unless it is there
     python tokenizer.py --vocab 32768 --out data-32k/tokenizer   # another size, kept elsewhere
@@ -18,8 +18,9 @@ from pathlib import Path
 import pyarrow.parquet as pq
 import rustbpe
 import tiktoken
+from language_model_evaluation import overlap
 
-import overlap
+import evaluation
 from sources import HELD_OUT
 
 VOCAB = 8192
@@ -32,7 +33,7 @@ BOS = "<|reserved_0|>"
 def training_texts(directory, max_chars=1_000_000_000, doc_cap=10_000):
     """FineWeb-Edu's training documents in file order, each cut at `doc_cap` characters, up to `max_chars` in all;
     those that overlap the evaluation, as the artifact beside the directory tells them, are not among them."""
-    count, leave_out = 0, overlap.load(Path(directory).parent / overlap.OVERLAP).holds
+    count, leave_out = 0, overlap.load(Path(directory).parent / evaluation.OVERLAP).holds
     for path in sorted(Path(directory).glob("shard_*.parquet")):
         if path.name == HELD_OUT["fineweb-edu"]:
             continue

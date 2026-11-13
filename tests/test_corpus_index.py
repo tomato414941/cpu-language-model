@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from corpus_index import CorpusIndex, after, collect, processors
-from test_overlap import told
+from helpers import told
 
 BOS, VOCAB = 0, 6
 

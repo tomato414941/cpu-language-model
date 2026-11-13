@@ -5,16 +5,18 @@ import pytest
 import torch
 
 import olmes_measure
-import paloma
+from language_model_evaluation import paloma
+
+import evaluation
 from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
-from mixing import (CATEGORIES, as_one, components, corpus_index_predictions, evidence_mixer, gate_mixer,
-                    improvement, load_models, model_sets, online_mixer, only, predict_again, record,
-                    score_recording, side_by_side, temperature_predictions, ungated, ways)
-from olmes import answer_reader, evaluate, reserve
+from helpers import MEMBERS, fetched, members_files
+from mixing import (as_one, components, corpus_index_predictions, evidence_mixer, gate_mixer, load_models, model_sets,
+                    online_mixer, only, predict_again, record, score_recording, side_by_side,
+                    temperature_predictions, ungated, ways)
+from olmes import answer_reader, evaluate
 from parts import PARTS, Gate, Mixture, OnlineMixture, continuous_cache, continuous_caches
 from test_olmes import make_selection
-from test_paloma import members_files, prepared
 
 SUITES = {"test:bpb": "bpb"}
 
@@ -414,7 +416,7 @@ def test_a_recording_with_palomas_text_scores_what_is_read_as_reading_each_domai
     selection = make_selection(tmp_path)
     texts = members_files()
     texts["ptb/val/val.jsonl.gz"] = ["the cat sat on the mat and then the dog sat on the cat", "a mat"]
-    artifact = prepared(tmp_path, texts)  # beside the selection
+    artifact = fetched(tmp_path, texts)  # beside the selection
     mixture = small_mixture()
     token_bytes = torch.tensor([0] + [1] * 63)  # the tests' tokens are a byte each
     recording = record(mixture, encode, 0, selection, context=16, batch_tokens=40, suites=SUITES, sharpness=(5.0,),
@@ -426,17 +428,17 @@ def test_a_recording_with_palomas_text_scores_what_is_read_as_reading_each_domai
         nats, _ = answer_reader(mixture, 16, 0, batch_tokens=40)(rows)
         domains[alias.removeprefix("paloma:")] = paloma.bits_per_byte(sum(nats), sum(scored for _, scored in rows))
         assert recording["bytes"][alias].tolist() == [scored for _, scored in rows]
-    expected = paloma.categories(domains)
-    assert all(abs(got[category] - expected[category]) < 1e-5 for category in paloma.READ)
-    assert not set(paloma.READ) & set(even)  # the text has no questions to choose among
+    expected = evaluation.read(domains)
+    assert all(abs(got[category] - expected[category]) < 1e-5 for category in evaluation.READ)
+    assert not set(evaluation.READ) & set(even)  # the text has no questions to choose among
     alone, = score_recording(record(mixture, encode, 0, selection, context=16, batch_tokens=40, suites=SUITES,
                                     sharpness=(5.0,)), selection, gate_mixer, suites=SUITES)
-    assert abs(got["bpb"] - alone["bpb"]) < 1e-9 and not set(paloma.READ) & set(alone)  # the questions score the same
+    assert abs(got["bpb"] - alone["bpb"]) < 1e-9 and not set(evaluation.READ) & set(alone)  # the questions score the same
 
 
 def test_predicting_a_recording_with_text_again_reads_the_text_beside_the_selection(tmp_path):
     selection = make_selection(tmp_path)
-    artifact = prepared(tmp_path, members_files())
+    artifact = fetched(tmp_path, members_files())
     mixture = small_mixture()
     recording = record(mixture, encode, 0, selection, context=6, batch_tokens=40, suites=SUITES, text=artifact,
                        token_bytes=torch.tensor([0] + [1] * 63))
@@ -454,27 +456,20 @@ def test_predicting_a_recording_with_text_again_reads_the_text_beside_the_select
     assert with_index["news"] < without["news"]  # a corpus that holds the news' text predicts it
 
 
-def test_a_candidate_improves_on_the_standing_by_the_mean_of_the_categories_rates():
-    standing = {category: 2.0 for category in CATEGORIES}
-    candidate = dict(standing, web=1.0, code=2.2)  # one category half as many bits, one a tenth more
-    assert len(CATEGORIES) == 11
-    assert improvement(candidate, standing) == pytest.approx((0.5 - 0.1) / 11)
-    assert improvement(standing, standing) == 0
-
-
 def test_the_reserves_recording_is_scored_by_the_tasks_and_the_text_that_the_reserve_holds(tmp_path):
     whole = make_selection(tmp_path)
     requests, = tmp_path.glob("requests-*")
     selection = olmes_measure.select(requests, tmp_path, ["test:bpb", "test:rc"], per_task=1)
-    aside = reserve(requests, selection, tmp_path, per_task=1)
+    aside = olmes_measure.reserve(requests, selection, tmp_path, per_task=1)
     texts = members_files("test")
     texts["dolma-v1_5/test/test_books.jsonl.gz"] = []  # Paloma's test text has no books of Dolma's
-    text = paloma.sample(prepared(tmp_path / "paloma", texts, "test"), tmp_path)
+    text = paloma.part(fetched(tmp_path / "paloma", texts, "test"), tmp_path, MEMBERS,
+                       **evaluation.DEFINITION["paloma"]["part"])
     assert text.name.startswith("paloma-test-sample-")
     recording = record(small_mixture(), encode, 0, aside, context=16, batch_tokens=40, suites=SUITES, text=text,
                        token_bytes=torch.tensor([0] + [1] * 63))
     got, = score_recording(recording, aside, gate_mixer, suites=SUITES)
-    assert math.isfinite(got["bpb"]) and all(math.isfinite(got[category]) for category in paloma.READ)
+    assert math.isfinite(got["bpb"]) and all(math.isfinite(got[category]) for category in evaluation.READ)
     assert "paloma:dolma-v1_5/books" not in recording["windows"]
     assert len(recording["windows"]["qa:bpb"]) == 1  # the one question that the selection does not hold
     assert olmes_measure.read_selection(aside)[2]["qa:bpb"][0]["doc_id"] != \
