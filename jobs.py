@@ -34,7 +34,8 @@ data. The fifth records weights that the store holds (a point's scored weights, 
 The reserve (evaluation.RESERVE and evaluation.TEXT_RESERVE) is recorded when --reserve asks: a variant's last point
 on it as well, and stored weights on it instead of the selection. With --reserve-recording a run that measures corpus
 indexes keeps their predictions of the reserve's positions too, unscored, so that no corpus index is built again for
-a milestone. Nothing here scores the reserve.
+a milestone. The reserve is scored by one thing alone: a configuration that --reserve asks for, of recordings and
+predictions of the reserve, which is a milestone's check of what the selection has chosen.
 
 `job-runner run DIRECTORY` carries a run, given the store's key (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and
 AWS_ENDPOINT_URL), the Hetzner Cloud token (HCLOUD_TOKEN, which job-runner takes from its own .env, the one its
@@ -150,15 +151,16 @@ def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES):
 
 
 # Several models' stored recordings side by side, and again with stored predictions beside them.
-CONFIGURATION = ("mkdir -p results && .venv/bin/python -u mixing.py models {models}{beside} "
+CONFIGURATION = ("mkdir -p results && .venv/bin/python -u mixing.py models {models}{beside}{reserve} "
                  "--rows results/configuration-rows.json --scores results/configuration-scores.json "
                  "> results/configuration.txt")
 
 
-def configuration_steps(models, beside=(), predictors=(), priors=(), merge=(1,)):
+def configuration_steps(models, beside=(), predictors=(), priors=(), merge=(1,), reserve=False):
     """One step that scores a configuration: the models' recordings (each LABEL=PATH) side by side, and with the
     saved predictions `beside` them (those of `predictors`, at each of `priors`; with `merge`, every so many in a
-    row read as one corpus index's, or so many for each corpus index in turn). The step reads every path."""
+    row read as one corpus index's, or so many for each corpus index in turn). With `reserve`, the recordings and
+    the predictions are of the reserve, and it is scored. The step reads every path."""
     extra = ""
     if beside:
         extra = " --beside " + shlex.join(beside)
@@ -168,7 +170,8 @@ def configuration_steps(models, beside=(), predictors=(), priors=(), merge=(1,))
     return [{"name": "configuration", "inputs": [entry.split("=", 1)[1] for entry in models] + list(beside),
              "outputs": ["results/configuration.txt", "results/configuration-rows.json",
                          "results/configuration-scores.json"],
-             "command": ["bash", "-c", CONFIGURATION.format(models=shlex.join(models), beside=extra)]}]
+             "command": ["bash", "-c", CONFIGURATION.format(models=shlex.join(models), beside=extra,
+                                                            reserve=" --reserve" if reserve else "")]}]
 
 
 PROCESSORS = 2  # those that a variant runs on when several run at once: as many as the line's machine has
@@ -310,7 +313,7 @@ def main():
                              "instead of running learn.py")
     parser.add_argument("--reserve", action="store_true",
                         help="record the reserve: each variant's last point on it as well, or the --weights on it "
-                             "instead of the selection")
+                             "instead of the selection; with --configuration, score the reserve from its recordings")
     parser.add_argument("--reserve-recording", nargs=3, metavar=("KEY", "SHA256", "BYTES"),
                         help="for --corpus-indexes: the store's key of a recording of the reserve, whose positions "
                              "the corpus indexes then predict too")
@@ -332,7 +335,7 @@ def main():
         if learn_args or args.variant or args.corpus_indexes:
             parser.error("--configuration scores stored files alone")
         steps, files = configuration_steps(args.configuration, args.beside, args.predictors, args.priors,
-                                           args.merge), stored
+                                           args.merge, args.reserve), stored
         missing = [path for path in steps[0]["inputs"] if path not in {file["path"] for file in files}]
         if missing:
             parser.error("no --file gives " + ", ".join(missing))

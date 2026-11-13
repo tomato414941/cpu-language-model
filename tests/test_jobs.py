@@ -207,6 +207,9 @@ def test_a_configuration_is_scored_from_the_stores_recordings_with_the_saved_pre
     assert "--beside in/web.pt in/web-2.pt --merge 2 --rows" in sliced["command"][2]
     uneven, = configuration_steps(["base=in/base.pt"], ["in/web.pt", "in/web-2.pt", "in/wiki.pt"], merge=[2, 1])
     assert "--beside in/web.pt in/web-2.pt in/wiki.pt --merge 2 1 --rows" in uneven["command"][2]
+    held, = configuration_steps(["base=in/base.pt"], ["in/web.pt"], reserve=True)   # a milestone's check
+    assert "models base=in/base.pt --beside in/web.pt --reserve --rows" in held["command"][2]
+    assert "--reserve" not in sliced["command"][2]
 
 
 def test_a_variant_that_names_its_data_directory_is_measured_with_it(machine):
