@@ -21,7 +21,7 @@ package = false
 
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }
-language-model-evaluation = { url = "https://github.com/tomato414941/olmes-measure/archive/192e588f488563d9a72ad1e139ef6ae2d5c62cb4.zip" }
+language-model-evaluation = { url = "https://github.com/tomato414941/language-model-evaluation/archive/192e588f488563d9a72ad1e139ef6ae2d5c62cb4.zip" }
 
 [[tool.uv.index]]
 name = "pytorch-cpu"

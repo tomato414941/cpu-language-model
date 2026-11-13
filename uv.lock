@@ -200,7 +200,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "language-model-evaluation", url = "https://github.com/tomato414941/olmes-measure/archive/192e588f488563d9a72ad1e139ef6ae2d5c62cb4.zip" },
+    { name = "language-model-evaluation", url = "https://github.com/tomato414941/language-model-evaluation/archive/192e588f488563d9a72ad1e139ef6ae2d5c62cb4.zip" },
     { name = "numpy", specifier = ">=2.0" },
     { name = "pyarrow", specifier = ">=21.0.0" },
     { name = "requests", specifier = ">=2.34.2" },
@@ -356,12 +356,12 @@ wheels = [
 [[package]]
 name = "language-model-evaluation"
 version = "0.2.0"
-source = { url = "https://github.com/tomato414941/olmes-measure/archive/192e588f488563d9a72ad1e139ef6ae2d5c62cb4.zip" }
+source = { url = "https://github.com/tomato414941/language-model-evaluation/archive/192e588f488563d9a72ad1e139ef6ae2d5c62cb4.zip" }
 dependencies = [
     { name = "numpy" },
     { name = "pyahocorasick" },
 ]
-sdist = { hash = "sha256:dc853725378d93edd564eeab8586a2ecc1c6cdb95ddd51277cdc76550df8ad3f" }
+sdist = { hash = "sha256:59a7362b2fbbad0c42085b55fe8f2f7a30de6511136c0286ee8830755ce06e99" }
 
 [package.metadata]
 requires-dist = [
