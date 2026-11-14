@@ -549,8 +549,8 @@ def test_caches_that_remember_a_documents_earlier_rows_predict_its_later_rows_be
     assert torch.equal(remembered["log_probs"][:, others], recording["log_probs"][:, others])
     long = sorted(recording["windows"]["paloma:wikitext_103/wikitext_103"].tolist())
     (_, first, n, _), *later = long[:6]
-    assert torch.allclose(remembered["log_probs"][first:first + n, cache], recording["log_probs"][first:first + n, cache],
-                          atol=1e-5)   # the first row has nothing before it
+    assert torch.allclose(remembered["log_probs"][first:first + n, cache],
+                          recording["log_probs"][first:first + n, cache], atol=1e-5)   # nothing is before the first row
     gained = sum(float(remembered["log_probs"][at:at + n, cache].sum() - recording["log_probs"][at:at + n, cache].sum())
                  for _, at, n, _ in later)
     assert gained > 0   # the story repeats: what the earlier rows saw follow is found again
