@@ -168,15 +168,20 @@ def predict_again(recording, predict, encode, bos, selection, batch_tokens=4096,
 # how a corpus index predicts for a recording: (lowest order, discount, whether it starts from the model's
 # probabilities)
 CORPUS_INDEX_SETTINGS = [(1, 0.5, False), (1, 0.75, False), (1, 0.9, False), (2, 0.75, False), (2, 0.75, True)]
+# Counted exactly, each with its prior where the others have a discount (CorpusIndex's exact).
+EXACT_SETTINGS = [(1, 256.0, False), (1, 1024.0, False), (1, 256.0, True)]
 
 
 def corpus_index_predictions(recording, corpus_index, encode, bos, selection, settings=CORPUS_INDEX_SETTINGS,
                              suites=SUITES):
     """A corpus index's predictions at a recording's positions under each setting, and its features there: names,
-    (N, S) and (N, 2). It predicts in large batches, whose rows the corpus index splits among its threads."""
+    (N, S) and (N, 2). It predicts in large batches, whose rows the corpus index splits among its threads. A corpus
+    index that counts exactly names its settings so."""
     predict = lambda inputs, targets, model: torch.cat(corpus_index.predictions(inputs, targets, settings, model), -1)
     values = predict_again(recording, predict, encode, bos, selection, batch_tokens=1 << 16, suites=suites)
-    names = [f"{'model+' if based else ''}corpus index {lowest} {discount:g}" for lowest, discount, based in settings]
+    exact = "exact " if getattr(corpus_index, "exact", False) else ""
+    names = [f"{'model+' if based else ''}{exact}corpus index {lowest} {discount:g}"
+             for lowest, discount, based in settings]
     return dict(names=names, log_probs=values[:, :len(settings)].clone(), features=values[:, len(settings):].clone())
 
 
@@ -687,6 +692,9 @@ def main():
     parser.add_argument("--orders", type=int, default=16, help="the longest order at which a corpus index predicts")
     parser.add_argument("--samples", type=int, default=256,
                         help="the most occurrences a corpus index counts per order")
+    parser.add_argument("--exact", action="store_true",
+                        help="for corpus-index: also predict counting exactly, at each setting of EXACT_SETTINGS "
+                             "(named 'exact corpus index LOWEST PRIOR')")
     args = parser.parse_args()
     selection = args.selection or os.path.join(args.data, evaluation.RESERVE if args.reserve else SELECTION)
     named = os.path.basename(os.path.normpath(selection))
@@ -776,8 +784,15 @@ def main():
             start = time.time()
             corpus_index = open_corpus_index(entry, tokenizer.vocab, tokenizer.bos, orders=args.orders,
                                              samples=args.samples)
-            torch.save(corpus_index_predictions(recording, corpus_index, tokenizer.encode, tokenizer.bos, selection),
-                       predictions_path(entry))
+            predictions = corpus_index_predictions(recording, corpus_index, tokenizer.encode, tokenizer.bos, selection)
+            if args.exact:
+                exact = open_corpus_index(entry, tokenizer.vocab, tokenizer.bos, orders=args.orders, exact=True,
+                                          discount=EXACT_SETTINGS[0][1])
+                more = corpus_index_predictions(recording, exact, tokenizer.encode, tokenizer.bos, selection,
+                                                EXACT_SETTINGS)
+                predictions = dict(predictions, names=predictions["names"] + more["names"],
+                                   log_probs=torch.cat([predictions["log_probs"], more["log_probs"]], 1))
+            torch.save(predictions, predictions_path(entry))
             print(f"predicted {predictions_path(entry)} in {time.time() - start:.0f} s", flush=True)
         return
 

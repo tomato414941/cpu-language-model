@@ -11,9 +11,9 @@ import evaluation
 from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
 from helpers import MEMBERS, fetched, members_files
-from mixing import (as_one, components, corpus_index_predictions, dynamic_recording, evidence_mixer, gate_mixer,
-                    load_models, model_sets, online_mixer, only, predict_again, record, remembering_recording,
-                    score_recording, side_by_side, temperature_predictions, ungated, ways)
+from mixing import (EXACT_SETTINGS, as_one, components, corpus_index_predictions, dynamic_recording, evidence_mixer,
+                    gate_mixer, load_models, model_sets, online_mixer, only, predict_again, record,
+                    remembering_recording, score_recording, side_by_side, temperature_predictions, ungated, ways)
 from olmes import answer_reader, evaluate
 from parts import PARTS, Gate, Mixture, OnlineMixture, continuous_cache, continuous_caches, remembering_caches
 from test_olmes import make_selection
@@ -203,6 +203,18 @@ def test_a_corpus_index_corrects_the_recorded_model_only_where_its_corpus_holds_
     informed = corpus_index_predictions(recording, answered_corpus_index(), encode, 0, selection, suites=SUITES)
     for column in corrected:  # a corpus that holds the questions with their answers
         assert informed["log_probs"][:, column].sum() > model.sum() + 1
+
+
+def test_a_corpus_index_that_counts_exactly_names_its_settings_so_and_corrects_the_model_where_it_knows(tmp_path):
+    selection = make_selection(tmp_path)
+    recording = record(small_mixture(), encode, 0, selection, context=6, batch_tokens=40, suites=SUITES)
+    model = recording["log_probs"][:, 0]
+    exact = answered_corpus_index()
+    exact.exact = True
+    informed = corpus_index_predictions(recording, exact, encode, 0, selection, EXACT_SETTINGS, suites=SUITES)
+    assert informed["names"] == ["exact corpus index 1 256", "exact corpus index 1 1024",
+                                 "model+exact corpus index 1 256"]
+    assert informed["log_probs"][:, 2].sum() > model.sum() + 1   # the model, corrected by a corpus that holds answers
 
 
 def test_models_side_by_side_are_predictors_of_their_own_beside_the_first_ones_parts(tmp_path):

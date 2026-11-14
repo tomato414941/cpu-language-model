@@ -8,6 +8,11 @@
 //   p_k(w) = (max(c_k(w) - d_k, 0) + d_k t_k p_{k-1}(w)) / m_k,
 // with m_k the occurrences counted, c_k(w) those followed by w, t_k the distinct tokens that followed and d_k the
 // order's discount (at most 1). An order with more than `samples` occurrences counts that many of them, evenly spaced.
+// Counted exactly instead, a target's prediction needs no samples: the occurrences followed by the target are those of
+// the target and then the context read backwards, one interval found as the context's is, and the orders interpolate
+// with a prior (a Dirichlet's) where the discounts were:
+//   p_k(w) = (c_k(w) + a_k p_{k-1}(w)) / (m_k + a_k),
+// with m_k all of the context's occurrences but one at the corpus's end, where nothing followed.
 // Contexts never reach back past a document's BOS (the BOS itself may start one).
 #include <math.h>
 #include <stdint.h>
@@ -54,7 +59,7 @@ static void narrow(const uint16_t *text, const int32_t *suffixes, int64_t n, int
 static void predict(const uint16_t *text, const int32_t *suffixes, int64_t n, const int64_t *first, int vocab,
                     const int64_t *x, const int64_t *y, int B, int T, int64_t bos, int orders, int samples,
                     int settings, const int32_t *lowest, const float *discounts, const float *base, double *counted,
-                    double *passed, float *out, float *features) {
+                    double *passed, float *out, float *features, int exact, int64_t last) {
     uint16_t *count = calloc((size_t)vocab, sizeof *count), *seen = malloc((size_t)vocab * sizeof *seen);
     double *own = malloc((size_t)settings * sizeof *own), *rest = malloc((size_t)settings * sizeof *rest);
     int least = orders + 1;
@@ -72,7 +77,7 @@ static void predict(const uint16_t *text, const int32_t *suffixes, int64_t n, co
             for (int s = 0; s < settings; s++) own[s] = 0.0, rest[s] = 1.0;
             if (dist)
                 for (int w = 0; w < vocab; w++) dist[w] = base ? expf(base[at * vocab + w]) : 1.0f / vocab;
-            int64_t lo = 0, hi = n, occurrences = 0;
+            int64_t lo = 0, hi = n, occurrences = 0, target_lo = 0, target_hi = 0;
             int longest = 0;
             for (int k = 1; k <= orders && t - k + 1 >= start; k++) {
                 int64_t token = row[t - k + 1];
@@ -86,7 +91,22 @@ static void predict(const uint16_t *text, const int32_t *suffixes, int64_t n, co
                 if (lo >= hi) break;
                 longest = k;
                 occurrences = hi - lo;
+                if (exact && target >= 0) {  // the target, then the context read backwards: those it followed
+                    if (k == 1) target_lo = first[target], target_hi = first[target + 1];
+                    if (target_lo < target_hi) narrow(text, suffixes, n, k, (int)token, &target_lo, &target_hi);
+                }
                 if (k < least) continue;
+                if (exact) {
+                    if (target < 0) continue;
+                    double m = (double)(occurrences - (lo <= last && last < hi)), c = (double)(target_hi - target_lo);
+                    for (int s = 0; s < settings; s++) {
+                        if (k < lowest[s]) continue;
+                        double a = discounts[s * (orders + 1) + k];
+                        own[s] = (c + a * own[s]) / (m + a);
+                        rest[s] *= a / (m + a);
+                    }
+                    continue;
+                }
                 int64_t take = occurrences <= samples ? occurrences : samples;
                 int types = 0, total = 0;
                 for (int64_t j = 0; j < take; j++) {
@@ -135,7 +155,18 @@ void corpus_index_shares(const uint16_t *text, const int32_t *suffixes, int64_t 
                          int settings, const int32_t *lowest, const float *discounts, double *counted,
                          double *passed, float *features) {
     predict(text, suffixes, n, first, vocab, x, y, B, T, bos, orders, samples, settings, lowest, discounts, NULL,
-            counted, passed, NULL, features);
+            counted, passed, NULL, features, 0, -1);
+}
+
+// The targets' shares counted exactly, each setting with its priors (priors[s*(orders+1) + k], above zero) where
+// corpus_index_shares has discounts. last: the rank of the suffix that starts at the reversed text's position 0, the
+// corpus's last token, which nothing followed.
+void corpus_index_exact_shares(const uint16_t *text, const int32_t *suffixes, int64_t n, int64_t last,
+                               const int64_t *first, int vocab, const int64_t *x, const int64_t *y, int B, int T,
+                               int64_t bos, int orders, int settings, const int32_t *lowest, const float *priors,
+                               double *counted, double *passed, float *features) {
+    predict(text, suffixes, n, first, vocab, x, y, B, T, bos, orders, 1, settings, lowest, priors, NULL, counted,
+            passed, NULL, features, 1, last);
 }
 
 void corpus_index_distributions(const uint16_t *text, const int32_t *suffixes, int64_t n, const int64_t *first,
@@ -143,5 +174,5 @@ void corpus_index_distributions(const uint16_t *text, const int32_t *suffixes, i
                                 int lowest, const float *discounts, const float *base, float *out, float *features) {
     int32_t low = lowest;
     predict(text, suffixes, n, first, vocab, x, NULL, B, T, bos, orders, samples, 1, &low, discounts, base, NULL,
-            NULL, out, features);
+            NULL, out, features, 0, -1);
 }

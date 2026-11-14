@@ -66,6 +66,9 @@ _native.corpus_index_shares.argtypes = [_pointer, _pointer, _int64, _pointer, _i
                                         _int64, _int, _int, _int, _pointer, _pointer, _pointer, _pointer, _pointer]
 _native.corpus_index_distributions.argtypes = [_pointer, _pointer, _int64, _pointer, _int, _pointer, _int, _int,
                                                _int64, _int, _int, _int, _pointer, _pointer, _pointer, _pointer]
+_native.corpus_index_exact_shares.argtypes = [_pointer, _pointer, _int64, _int64, _pointer, _int, _pointer, _pointer,
+                                              _int, _int, _int64, _int, _int, _pointer, _pointer, _pointer, _pointer,
+                                              _pointer]
 
 
 def corpus_index_sort(text, suffixes):
@@ -91,6 +94,23 @@ def corpus_index_shares(text, suffixes, first, vocab, x, y, bos, orders, samples
                             x.data_ptr(), y.data_ptr(), x.shape[0], x.shape[1], bos, orders, samples, len(lowest),
                             lowest.data_ptr(), discounts.data_ptr(), counted.data_ptr(), passed.data_ptr(),
                             features.data_ptr())
+    return counted, passed, features
+
+
+def corpus_index_exact_shares(text, suffixes, last, first, vocab, x, y, bos, orders, lowest, priors):
+    """corpus_index_shares counted exactly, with no samples: each setting interpolates its orders with priors (orders
+    + 1 of them, the first unused) where the other has discounts. `last` is the rank of the suffix that starts at the
+    reversed text's first position, the corpus's last token, which nothing followed."""
+    x, y = _tokens(x), _tokens(y)
+    lowest = torch.as_tensor(lowest, dtype=torch.int32).contiguous()
+    priors = torch.as_tensor(priors, dtype=torch.float32).contiguous().view(len(lowest), orders + 1)
+    counted = torch.empty(*x.shape, len(lowest), dtype=torch.float64)
+    passed = torch.empty(*x.shape, len(lowest), dtype=torch.float64)
+    features = torch.empty(*x.shape, 2, dtype=torch.float32)
+    _native.corpus_index_exact_shares(text.ctypes.data, suffixes.ctypes.data, len(text), last, first.ctypes.data,
+                                      vocab, x.data_ptr(), y.data_ptr(), x.shape[0], x.shape[1], bos, orders,
+                                      len(lowest), lowest.data_ptr(), priors.data_ptr(), counted.data_ptr(),
+                                      passed.data_ptr(), features.data_ptr())
     return counted, passed, features
 
 

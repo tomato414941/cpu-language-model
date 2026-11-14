@@ -27,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 
-from native import corpus_index_distributions, corpus_index_shares, corpus_index_sort
+from native import corpus_index_distributions, corpus_index_exact_shares, corpus_index_shares, corpus_index_sort
 from stream import source
 from tokenizer import Tokenizer
 
@@ -55,14 +55,19 @@ class IndexPredictions:
 
 class CorpusIndex(IndexPredictions):
     """A part that predicts from a corpus index. It reads the orders from `lowest` up, each with the same `discount`,
-    and counts at most `samples` occurrences per order. A batch's rows are split among `threads` threads."""
+    and counts at most `samples` occurrences per order; or, `exact`, counts the targets' occurrences exactly and
+    interpolates the orders with a prior, given where the discount is (native/corpus_index.c), which needs no samples
+    and only predicts targets. A batch's rows are split among `threads` threads."""
 
-    def __init__(self, text, suffixes, vocab, bos, lowest=1, orders=16, samples=256, discount=0.75, threads=1):
+    def __init__(self, text, suffixes, vocab, bos, lowest=1, orders=16, samples=256, discount=0.75, threads=1,
+                 exact=False):
         if not 0 < samples < 1 << 16:
             raise ValueError("samples must fit a 16-bit count")
+        if exact and not discount > 0:
+            raise ValueError("counted exactly, the orders' prior must be above zero")
         self.text, self.suffixes, self.vocab, self.bos = text, suffixes, vocab, bos
         self.lowest, self.orders, self.samples, self.discount = lowest, orders, samples, discount
-        self.threads = threads
+        self.threads, self.exact, self._last = threads, exact, None
         counts = np.zeros(vocab, dtype=np.int64)
         for at in range(0, len(text), 1 << 24):  # in blocks: bincount widens its input to 64 bits
             block = np.bincount(text[at:at + (1 << 24)], minlength=vocab)
@@ -96,13 +101,36 @@ class CorpusIndex(IndexPredictions):
         """What the corpus's counts give each target themselves and what they leave to the prediction's start, as
         logarithms (both (B, T, len(settings)), float64), and the features, (B, T, 2). A setting is (lowest order,
         discount). The shares depend on the corpus alone, so they can be looked up ahead of, or away from, any
-        model."""
+        model. Counted exactly, a setting's second number is its prior."""
+        lowest = [lowest for lowest, _ in settings]
+        each = [[discount] * (self.orders + 1) for _, discount in settings]
+        if self.exact:
+            if not all(discount > 0 for _, discount in settings):
+                raise ValueError("counted exactly, the orders' prior must be above zero")
+            last = self.last()
+            return self._rows(lambda x, y: corpus_index_exact_shares(
+                self.text, self.suffixes, last, self.first, self.vocab, x, y, self.bos, self.orders, lowest, each),
+                x, y)
         return self._rows(lambda x, y: corpus_index_shares(
-            self.text, self.suffixes, self.first, self.vocab, x, y, self.bos, self.orders, self.samples,
-            [lowest for lowest, _ in settings], [[discount] * (self.orders + 1) for _, discount in settings]), x, y)
+            self.text, self.suffixes, self.first, self.vocab, x, y, self.bos, self.orders, self.samples, lowest,
+            each), x, y)
+
+    def last(self):
+        """The rank of the suffix that starts at the reversed text's first position: the corpus's last token, which
+        nothing followed (-1 for an empty corpus)."""
+        if self._last is None:
+            self._last = -1
+            for at in range(0, len(self.suffixes), 1 << 24):
+                found = np.flatnonzero(self.suffixes[at:at + (1 << 24)] == 0)
+                if len(found):
+                    self._last = at + int(found[0])
+                    break
+        return self._last
 
     def log_probs(self, x, base=None):
         """log p(w | the tokens up to t) for every w, (B, T, V), and the features; `base` is (B, T, V)."""
+        if self.exact:
+            raise ValueError("counted exactly, a corpus index predicts targets alone")
         return self._rows(lambda x, base: corpus_index_distributions(
             self.text, self.suffixes, self.first, self.vocab, x, self.bos, self.orders, self.samples, self.lowest,
             [self.discount] * (self.orders + 1), base), x, base)

@@ -84,7 +84,7 @@ MEASURE = ("mkdir -p results && for source in {sources}; do these=; for slice in
            "these=\"$these runs/corpus-index-$source-{size}m$slice\"; done; "
            ".venv/bin/python -u corpus_index.py $these --take $source:{size}e6 || exit 1; "
            "for corpus_index in $these; do "
-           ".venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index{reserve} "
+           ".venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index{exact}{reserve} "
            "&& cat $corpus_index/corpus_index.json >> {scores} && rm -f $corpus_index/*.bin || exit 1; "
            "done; done{alone} "
            "&& .venv/bin/python -u mixing.py score point --corpus-indexes {corpus_indexes} --together "
@@ -127,13 +127,15 @@ def learn_steps(name, learn_args):
             {"name": "results", "command": ["bash", "-c", RESULTS.format(out=out)], "outputs": ["results"]}]
 
 
-def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES):
+def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES, exact=False):
     """For each size in millions of tokens, measure on the recording a corpus index of that size of each source, and
     bring back the scores and each corpus index's predictions of the recording's positions. With `slices`, each
     source has that many corpus indexes of the size, one after another in its documents, every one a predictor of
     its own; side by side they are scored at 0.05 and at 0.1 for each source's slices together. With `reserve`, each
-    corpus index predicts the positions of the reserve's recording too, and those predictions come back unscored."""
-    also = " && .venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index --reserve" \
+    corpus index predicts the positions of the reserve's recording too, and those predictions come back unscored.
+    With `exact`, the predictions also hold those of counting exactly (mixing.py corpus-index --exact)."""
+    counting = " --exact" if exact else ""
+    also = f" && .venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index --reserve{counting}" \
         if reserve else ""
     steps = []
     marks = [""] + [f"-{slice}" for slice in range(2, slices + 1)]
@@ -147,7 +149,7 @@ def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES):
                       "outputs": [scores, predictions],
                       "command": ["bash", "-c", MEASURE.format(
                           sources=" ".join(sources), size=size, scores=scores, predictions=predictions,
-                          corpus_indexes=corpus_indexes, priors=priors, alone=alone, reserve=also,
+                          corpus_indexes=corpus_indexes, priors=priors, alone=alone, reserve=also, exact=counting,
                           slices=" ".join(f"'{mark}'" for mark in marks))]})
     return steps
 
@@ -313,6 +315,8 @@ def main():
     parser.add_argument("--index-sources", nargs="+", default=list(INDEX_SOURCES), metavar="SOURCE",
                         help="for --corpus-indexes: the sources to index, each by itself (default: "
                              + " ".join(INDEX_SOURCES) + ")")
+    parser.add_argument("--exact", action="store_true",
+                        help="for --corpus-indexes: the predictions also hold those of counting exactly")
     parser.add_argument("--slices", type=int, default=1,
                         help="for --corpus-indexes: so many corpus indexes of each size for each source, one after "
                              "another in its documents (a corpus index holds at most 2^31 tokens)")
@@ -403,7 +407,7 @@ def main():
             parser.error("--corpus-indexes needs --recording, and takes no arguments of learn.py")
         key, sha256, size = args.recording
         steps = corpus_index_steps(args.corpus_indexes, args.slices, bool(args.reserve_recording),
-                                   args.index_sources)
+                                   args.index_sources, args.exact)
         files = [dict(path=RECORDING, key=key, sha256=sha256, bytes=int(size))]
         if args.reserve_recording:
             key, sha256, size = args.reserve_recording

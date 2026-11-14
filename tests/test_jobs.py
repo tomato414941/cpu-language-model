@@ -83,6 +83,9 @@ def test_a_run_of_sliced_corpus_indexes_builds_each_sources_one_after_another_an
                         "runs/corpus-index-cosmopedia-v2-800m-2 --take cosmopedia-v2:800e6")
     assert len(calls) == 16 and calls[-1].count("runs/corpus-index-") == 10   # side by side alone, not each alone
     assert calls[-1].endswith("--priors 0.025 0.05")
+    exact, = corpus_index_steps([800], slices=2, reserve=True, exact=True)
+    assert "--corpus-indexes $corpus_index --exact && " in exact["command"][2]
+    assert "--corpus-indexes $corpus_index --reserve --exact " in exact["command"][2]
     four, = corpus_index_steps([1600], slices=4)
     assert four["command"][2].count("runs/corpus-index-") == 21 and "--priors 0.0125 0.025 " in four["command"][2]
     assert len(list((tmp_path / "results" / "corpus-indexes-800m").iterdir())) == 10

@@ -73,6 +73,40 @@ def test_its_probabilities_are_those_of_counting_the_corpus_by_hand(lowest):
             assert features[line, t].tolist() == pytest.approx([math.log1p(longest), math.log1p(occurrences)])
 
 
+def exactly_by_hand(tokens, row, t, target, lowest, orders, prior, p=1 / VOCAB):
+    """by_hand, counted exactly: each order's counts with the prior, (c + prior * p) / (m + prior)."""
+    start = max(i for i in range(t + 1) if row[i] == BOS or i == 0)
+    for k in range(1, min(orders, t - start + 1) + 1):
+        context = row[t - k + 1:t + 1]
+        places = [i for i in range(len(tokens) - k + 1) if tokens[i:i + k] == context]
+        if not places:
+            break
+        followers = [tokens[i + k] for i in places if i + k < len(tokens)]
+        if k >= lowest:
+            p = (followers.count(target) + prior * p) / (len(followers) + prior)
+    return p
+
+
+@pytest.mark.parametrize("lowest", [1, 3])
+def test_counted_exactly_its_probabilities_are_those_of_counting_every_occurrence_by_hand(lowest):
+    tokens = corpus()
+    corpus_index = CorpusIndex.of(tokens, VOCAB, BOS, lowest=lowest, orders=8, discount=0.5, exact=True, samples=2)
+    x, y = rows()
+    x[1, 30:] = torch.tensor(tokens[-10:])   # a context that ends the corpus, where nothing followed
+    log_probs, features = corpus_index.target_log_probs(x, y)
+    counted, passed, _ = corpus_index.shares(x, y, [(lowest, 0.5)])
+    sampled = CorpusIndex.of(tokens, VOCAB, BOS, lowest=lowest, orders=8, samples=len(tokens))
+    assert torch.equal(features, sampled.target_log_probs(x, y)[1])
+    for line in range(x.shape[0]):
+        for t in range(x.shape[1]):
+            for start in (1 / VOCAB, 0.3):
+                p = exactly_by_hand(tokens, x[line].tolist(), t, int(y[line, t]), lowest, 8, 0.5, start)
+                shares = counted[line, t, 0].exp() + passed[line, t, 0].exp() * start
+                assert float(shares) == pytest.approx(p, rel=1e-6)
+            assert log_probs[line, t].exp() == pytest.approx(
+                exactly_by_hand(tokens, x[line].tolist(), t, int(y[line, t]), lowest, 8, 0.5), rel=1e-5)
+
+
 def test_its_shares_give_a_targets_probability_from_wherever_the_prediction_starts():
     tokens = corpus()
     corpus_index = CorpusIndex.of(tokens, VOCAB, BOS, orders=8, samples=len(tokens))
