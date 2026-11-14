@@ -52,6 +52,10 @@ class GPTConfig:
     state_keys: int = 256      # the keys of each of a state table's two groups: its rows are their pairs
     state_dims: int = 16       # the directions of a group
     state_gather: int = 1 << 15  # the states that training shows before the directions are fitted to them
+    memory_sub_keys: int = 0   # a product-key memory of memory_sub_keys squared rows (0: none)
+    memory_key_dim: int = 128  # the width of the memory's query, half of it for each set of sub-keys
+    memory_topk: int = 8       # the rows that each token reads
+    memory_layer: int = 1      # the block after which the memory adds what it read
 
 
 def norm(x):
@@ -180,8 +184,41 @@ class MLP(nn.Module):
 
 # the weights with sparse gradients that learn by RowAdagrad
 TABLES = ("ngrams.", "match_rows.", "state_tables.rows.")
-# every weight with sparse gradients: those, and the tables of token pairs, which learn by Adam in the optimizer
-SPARSE = (*TABLES, "pairs.")
+# every weight with sparse gradients: those, and the tables of token pairs and the memory's rows, which learn by
+# Adam in the optimizer
+SPARSE = (*TABLES, "pairs.", "memory.values.")
+
+
+class ProductKeyMemory(nn.Module):
+    """A large memory read through product keys (Lample et al. 2019; Berges et al. 2024): a token's query, made from
+    its hidden state, is split in two halves, each compared with its own `sub_keys` sub-keys; the best `topk` of each
+    half pair up into candidates among sub_keys squared rows, of which the best `topk` are read, weighted by the
+    softmax of their scores. A token reads `topk` rows whatever the memory's size, so the memory grows the model's
+    capacity without growing its compute much. The rows start at zero and their gradients are sparse."""
+
+    def __init__(self, n_embd, sub_keys, key_dim, topk):
+        super().__init__()
+        if key_dim % 2 or topk > sub_keys:
+            raise ValueError("the query's halves must be equal and the rows read no more than the sub-keys")
+        self.sub_keys, self.topk, self.half = sub_keys, topk, key_dim // 2
+        self.query = nn.Linear(n_embd, key_dim, bias=False)
+        self.keys_first = nn.Parameter(torch.empty(sub_keys, self.half))
+        self.keys_second = nn.Parameter(torch.empty(sub_keys, self.half))
+        self.values = nn.Embedding(sub_keys * sub_keys, n_embd, sparse=True)
+
+    def rows(self, x):
+        """The rows that each position reads and their weights: (N, topk) each, for x (..., n_embd)."""
+        query = norm(self.query(x.reshape(-1, x.size(-1))))
+        first, i1 = (query[:, :self.half] @ self.keys_first.T).topk(self.topk, -1)
+        second, i2 = (query[:, self.half:] @ self.keys_second.T).topk(self.topk, -1)
+        best, which = (first[:, :, None] + second[:, None, :]).flatten(1).topk(self.topk, -1)
+        rows = i1.gather(1, which // self.topk) * self.sub_keys + i2.gather(1, which % self.topk)
+        return rows, best.softmax(-1)
+
+    def forward(self, x):
+        rows, weights = self.rows(x)
+        read = F.embedding_bag(rows, self.values.weight, per_sample_weights=weights, mode="sum", sparse=True)
+        return read.view(x.shape)
 
 
 def current_names(weights):
@@ -318,6 +355,8 @@ class GPT(nn.Module):
                            if (len(self.ngrams) or config.match_table) and table_width != config.n_embd else None)
         self.state_tables = (StateTables(config.n_embd, config.state_heads, config.state_keys, config.state_dims,
                                          gather=config.state_gather) if config.state_heads else None)
+        self.memory = (ProductKeyMemory(config.n_embd, config.memory_sub_keys, config.memory_key_dim,
+                                        config.memory_topk) if config.memory_sub_keys else None)
         self.resid_lambdas = nn.Parameter(torch.ones(config.n_layer))
         self.x0_lambdas = nn.Parameter(torch.zeros(config.n_layer))
         self.head_dim = (config.attention_dim or config.n_embd) // config.n_head
@@ -357,6 +396,10 @@ class GPT(nn.Module):
             torch.nn.init.zeros_(self.match_rows.weight)
         if self.state_tables is not None:
             torch.nn.init.zeros_(self.state_tables.rows.weight)
+        if self.memory is not None:  # its rows at zero: a model that gains a memory predicts as it did
+            for weight in (self.memory.query.weight, self.memory.keys_first, self.memory.keys_second):
+                torch.nn.init.uniform_(weight, -s, s)
+            torch.nn.init.zeros_(self.memory.values.weight)
         if self.ngram_proj is not None:  # not zero, so that the tables, starting at zero, get gradients through it
             bound = 3 ** 0.5 * self.ngram_proj.in_features ** -0.5
             torch.nn.init.uniform_(self.ngram_proj.weight, -bound, bound)
@@ -378,6 +421,7 @@ class GPT(nn.Module):
                     + (self.pairs.weight.numel() if self.pairs is not None else 0)
                     + (self.match_rows.weight.numel() if self.match_rows is not None else 0)
                     + (self.state_tables.rows.weight.numel() if self.state_tables is not None else 0)
+                    + (self.memory.values.weight.numel() if self.memory is not None else 0)
                     + self.resid_lambdas.numel() + self.x0_lambdas.numel()
                     + sum(p.numel() for p in self.lm_head.parameters()) - self.lm_head.active_weight_count())
         attn = sum(12 * self.config.n_head * self.head_dim * min(window, sequence_len)
@@ -404,6 +448,8 @@ class GPT(nn.Module):
             dict(adam, params=list(self.transformer.wte.parameters()), lr=embedding_lr * scale),
             *([dict(adam, kind="sparse_adam", params=[self.pairs.weight], lr=embedding_lr * scale)]
               if self.pairs is not None else []),
+            *([dict(adam, kind="sparse_adam", params=[self.memory.values.weight], lr=embedding_lr * scale)]
+              if self.memory is not None else []),
             dict(adam, params=list(self.value_embeds.parameters()), lr=embedding_lr * scale),
             dict(adam, params=[self.resid_lambdas] + decays, lr=scalar_lr * 0.01),
             dict(adam, params=[self.x0_lambdas], lr=scalar_lr, betas=(0.96, 0.95)),
@@ -411,11 +457,14 @@ class GPT(nn.Module):
         matrices = [p for name, p in self.transformer.h.named_parameters() if not name.endswith("decay_logits")]
         if self.ngram_proj is not None:
             matrices.append(self.ngram_proj.weight)
+        if self.memory is not None:
+            matrices += [self.memory.query.weight, self.memory.keys_first, self.memory.keys_second]
         for shape in sorted({p.shape for p in matrices}):
             groups.append(dict(kind="muon", params=[p for p in matrices if p.shape == shape], lr=matrix_lr,
                                momentum=0.95, ns_steps=5, beta2=0.80, weight_decay=weight_decay,
                                equilibrate=equilibrate))
-        assert sum(len(group["params"]) for group in groups) == len(self.dense_parameters()) + (self.pairs is not None)
+        assert sum(len(group["params"]) for group in groups) == \
+            len(self.dense_parameters()) + (self.pairs is not None) + (self.memory is not None)
         optimizer = MuonAdamW(groups)
         for group in optimizer.param_groups:
             group["initial_lr"] = group["lr"]
@@ -444,6 +493,8 @@ class GPT(nn.Module):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
             ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
             x = block(x, ve, cos_sin, self.windows[i])
+            if self.memory is not None and i == self.config.memory_layer:
+                x = x + self.memory(norm(x))
         x = norm(x)
         return x if self.state_tables is None else x + self.state_tables(x)
 

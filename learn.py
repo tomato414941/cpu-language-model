@@ -290,7 +290,10 @@ def build(name, vocab, args, bos=0):
                              ngram_width=args.ngram_width if args.ngram_orders else 0,
                              match_table=args.match_table, match_bos=bos,
                              state_heads=args.state_heads, state_keys=args.state_keys, state_dims=args.state_dims,
-                             **architecture))
+                             memory_sub_keys=getattr(args, "memory_keys", 0),
+                             memory_key_dim=getattr(args, "memory_key_dim", 128),
+                             memory_topk=getattr(args, "memory_topk", 8),
+                             memory_layer=getattr(args, "memory_layer", 1), **architecture))
     # the original's own size knob: width = 64 * depth rounded up to heads of 128 (depth 8: width 512, 4 heads)
     width = -(-64 * args.depth // 128) * 128
     return OriginalGPT(OriginalConfig(sequence_len=EVAL_LENGTH, vocab_size=vocab, n_layer=args.depth,
@@ -344,6 +347,11 @@ def main():
                              "time, and the later points' hours with it")
     parser.add_argument("--average", type=float, default=0.998, help="decay per update of the weights' moving average")
     parser.add_argument("--checkpoint-minutes", type=float, default=30)
+    parser.add_argument("--memory-keys", type=int, default=0,
+                        help="a product-key memory of this many sub-keys a half, so of its square of rows (0: none)")
+    parser.add_argument("--memory-key-dim", type=int, default=128, help="the width of the memory's query")
+    parser.add_argument("--memory-topk", type=int, default=8, help="the memory's rows that each token reads")
+    parser.add_argument("--memory-layer", type=int, default=1, help="the block after which the memory adds its rows")
     parser.add_argument("--ngram-orders", type=int, nargs="*", default=[])
     parser.add_argument("--ngram-rows", type=int, default=1 << 19)
     parser.add_argument("--ngram-width", type=int, default=0,

@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from gpt import GPT, CausalGatedConv, GPTConfig, current_names, muon_step_fused, pair_rows
+from gpt import GPT, CausalGatedConv, GPTConfig, ProductKeyMemory, current_names, muon_step_fused, pair_rows
 
 HYBRID = dict(n_layer=4, attention_dim=24, mixers="CACA", mlp="swiglu")
 PAIRS = dict(HYBRID, mlp_hidden=16, conv_hidden=16, shared_decays=True, pair_buckets=(61, 67))
@@ -142,3 +142,35 @@ def test_muon_with_its_momentums_rows_at_one_norm_steps_the_same_whatever_the_si
 
     assert torch.allclose(stepped(gradient), stepped(scaled), atol=1e-5) == equilibrate
 
+
+
+def test_a_product_key_memory_reads_the_rows_whose_paired_sub_keys_score_best():
+    torch.manual_seed(0)
+    memory = ProductKeyMemory(16, sub_keys=8, key_dim=8, topk=3)
+    torch.nn.init.normal_(memory.keys_first)
+    torch.nn.init.normal_(memory.keys_second)
+    x = torch.randn(2, 5, 16)
+    rows, weights = memory.rows(x)
+    query = torch.nn.functional.rms_norm(memory.query(x.reshape(-1, 16)), (8,))
+    every = (query[:, :4] @ memory.keys_first.T)[:, :, None] + (query[:, 4:] @ memory.keys_second.T)[:, None, :]
+    best, expected = every.flatten(1).topk(3, -1)   # the best of all 64 rows, which the halves' best 3 each hold
+    assert torch.equal(rows, expected) and torch.allclose(weights, best.softmax(-1))
+
+
+def test_a_model_with_a_memory_at_zero_predicts_as_without_and_learns_only_the_rows_it_read():
+    settings = dict(n_layer=2, n_embd=32, pair_buckets=(61, 67), mixers="CA", mlp="swiglu", mlp_hidden=16,
+                    conv_hidden=16, attention_dim=24, shared_decays=True)
+    plain, remembering = tiny(**settings), tiny(**settings, memory_sub_keys=8, memory_key_dim=8, memory_topk=2,
+                                                memory_layer=0)
+    remembering.load_state_dict(plain.state_dict(), strict=False)
+    x = torch.randint(0, 64, (2, 12))
+    assert torch.allclose(plain(x), remembering(x), atol=1e-6)   # its rows start at zero
+    optimizer = remembering.setup_optimizer(unembedding_lr=0.004, embedding_lr=0.3, matrix_lr=0.02, weight_decay=0.0,
+                                            adam_betas=(0.8, 0.95), scalar_lr=0.5)
+    remembering(x[:, :-1], x[:, 1:]).backward()
+    read = remembering.memory.values.weight.grad.coalesce().indices()[0].unique()
+    assert 0 < len(read) < 64   # a few of its 64 rows
+    optimizer.step()
+    changed = (remembering.memory.values.weight != 0).any(-1).nonzero()[:, 0]
+    assert set(changed.tolist()) == set(read.tolist())   # only the rows that were read have learned
+    assert remembering.estimate_flops(12) < plain.estimate_flops(12) + 6 * 1000   # its rows cost no compute
