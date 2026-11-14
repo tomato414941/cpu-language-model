@@ -417,10 +417,10 @@ def test_models_read_from_their_files_are_scored_in_every_set_with_the_first_one
                           atol=1e-5)
     with pytest.raises(ValueError, match="groups of 2"):
         load_models([f"base={tmp_path / 'base'}.pt"], [tmp_path / "slice.pt"] * 3, None, [2])
-    # a size for each corpus index: three slices of one, then one that is whole and keeps its features
+    # a size for each corpus index: three slices of one, then one that is whole; each has the features of one index
     _, uneven = load_models([f"base={tmp_path / 'base'}.pt"], [tmp_path / "slice.pt"] * 4, ["corpus index 1 0.75"],
                             [3, 1])
-    assert len(uneven) == 2 and "features" not in uneven[0] and "features" in uneven[1]
+    assert len(uneven) == 2 and "features" in uneven[0] and torch.equal(uneven[1]["features"], index["features"])
     assert torch.allclose(uneven[0]["log_probs"], merged[0]["log_probs"], atol=1e-5)
     with pytest.raises(ValueError, match="groups of 3 2"):
         load_models([f"base={tmp_path / 'base'}.pt"], [tmp_path / "slice.pt"] * 4, None, [3, 2])
@@ -438,6 +438,13 @@ def test_slices_of_a_corpus_index_are_read_as_one_by_the_slice_whose_context_was
     assert one["log_probs"][:, 0].exp().tolist() == pytest.approx([0.8, 0.4, (30 * 0.6 + 10 * 0.2) / 40, 0.4])
     assert one["names"] == ["corpus index 1 0.75"]
     assert torch.allclose(as_one([first])["log_probs"], first["log_probs"])
+    # the features of one index of all their text: the longest order found, its context's occurrences in all
+    assert torch.expm1(one["features"].double()).round().tolist() == [[5, 10], [4, 1], [3, 40], [0, 0]]
+    # slices taken one at a time from a generator, and slices read as one read again with another: the same
+    third = slice_of([0.3, 0.3, 0.9, 0.1], orders=[5, 1, 4, 2], occurrences=[30, 2, 5, 7])
+    every = as_one(iter([first, second, third]))
+    assert every["log_probs"][:, 0].exp().tolist() == pytest.approx([(10 * 0.8 + 30 * 0.3) / 40, 0.4, 0.9, 0.1])
+    assert torch.allclose(as_one([one, third])["log_probs"], every["log_probs"])
 
 
 def test_saved_predictions_keep_only_the_named_predictors_and_a_scoring_gives_each_questions_log_likelihood(tmp_path):

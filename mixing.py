@@ -45,6 +45,7 @@ models: a corpus index's predictions do not depend on the model, so one file ser
 """
 import argparse
 import json
+import math
 import os
 import time
 
@@ -559,17 +560,30 @@ def only(predictions, predictors):
 
 def as_one(slices):
     """Several corpus indexes' saved predictions of the same positions, read as one corpus index's: at each position
-    the slices whose context was found longest predict, each in proportion to that context's occurrences in it. One
-    corpus index of all their text would add their counts at every order; this comes near it from predictions that
-    were made with one slice in memory at a time."""
-    orders = torch.stack([torch.expm1(slice["features"][:, 0].double()).round() for slice in slices])
-    weights = torch.stack([torch.expm1(slice["features"][:, 1].double()) for slice in slices])
-    weights = weights * (orders == orders.max(0).values)
-    weights = torch.where(weights.sum(0, keepdim=True) > 0, weights, torch.ones_like(weights))  # found nowhere
-    log_weights = (weights / weights.sum(0, keepdim=True)).log()
-    log_probs = torch.logsumexp(torch.stack([slice["log_probs"].double() for slice in slices])
-                                + log_weights[:, :, None], 0)
-    return dict(names=slices[0]["names"], log_probs=log_probs.float())
+    the slices whose context was found longest predict, each in proportion to that context's occurrences in it, and
+    where no slice found its context, all equally. One corpus index of all their text would add their counts at every
+    order; this comes near it from predictions that were made with one slice in memory at a time. The slices are
+    taken in turn, so that a few of them are held at once however many there are (they may come from a generator).
+    The features are those that one corpus index of all their text would give: the longest order whose context
+    occurs, and that context's occurrences in all of them."""
+    names = None
+    for predictions in slices:
+        order = torch.expm1(predictions["features"][:, 0].double()).round()
+        weight = torch.expm1(predictions["features"][:, 1].double())
+        log_probs = predictions["log_probs"].double()
+        weighed = log_probs + weight.log()[:, None]  # log(occurrences x probability); -inf without occurrences
+        if names is None:
+            names, longest, occurrences, found, every, count = (predictions["names"], order, weight, weighed,
+                                                                log_probs, 1)
+            continue
+        longer, same = (order > longest)[:, None], (order == longest)[:, None]
+        found = torch.where(longer, weighed, torch.where(same, torch.logaddexp(found, weighed), found))
+        occurrences = torch.where(longer[:, 0], weight, torch.where(same[:, 0], occurrences + weight, occurrences))
+        longest = torch.maximum(longest, order)
+        every, count = torch.logaddexp(every, log_probs), count + 1
+    log_probs = torch.where((occurrences > 0)[:, None], found - occurrences.log()[:, None], every - math.log(count))
+    return dict(names=names, log_probs=log_probs.float(),
+                features=torch.log1p(torch.stack([longest, occurrences], 1)).float())
 
 
 def load_models(entries, beside=(), predictors=None, merge=(1,)):
@@ -588,8 +602,8 @@ def load_models(entries, beside=(), predictors=None, merge=(1,)):
         raise ValueError(f"{len(beside)} files of saved predictions are not groups of {' '.join(map(str, merge))}")
     saved, start = [], 0
     for size in sizes:  # only what is scored stays in memory, slice by slice
-        slices = [only(torch.load(file, weights_only=False), predictors) for file in beside[start:start + size]]
-        saved.append(as_one(slices) if size > 1 else slices[0])
+        slices = (only(torch.load(file, weights_only=False), predictors) for file in beside[start:start + size])
+        saved.append(as_one(slices) if size > 1 else next(slices))
         start += size
     return recordings, saved
 
