@@ -10,6 +10,7 @@ infini-gram's.
     python corpus_index.py runs/later --take fineweb-edu:50e6:200000   # after the source's first 200,000 documents
     python corpus_index.py runs/next --take fineweb-edu:50e6 --after runs/corpus-index   # the documents after its
     python corpus_index.py runs/first runs/second --take fineweb-edu:50e6   # the second after the first's documents
+    python corpus_index.py runs/again --from-kept results/corpus-index-texts-1600m/corpus-index-pubmed-1600m
 
 indexes the first tokens of each source, whole documents in file order, each after a BOS: text.bin (the corpus
 reversed, uint16), suffixes.bin (its suffix array, int32) and corpus_index.json (what was taken). A corpus index that
@@ -21,6 +22,7 @@ import itertools
 import json
 import math
 import os
+import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -240,12 +242,37 @@ def build(directories, data, takes, skips=None):
         del text, suffixes  # before the next corpus is read, so that one corpus's arrays are held at a time
 
 
+def restore(directory, kept):
+    """A corpus index made again from one that was kept as its text alone (jobs.py --keep: text.bin.zst and
+    corpus_index.json in the directory `kept`): the text decompressed, its suffix array sorted again, and what it
+    took as the kept one says, without reading its sources."""
+    start = time.time()
+    os.makedirs(directory, exist_ok=True)
+    subprocess.run(["zstd", "-q", "-d", "-f", os.path.join(kept, "text.bin.zst"), "-o",
+                    os.path.join(directory, "text.bin")], check=True)
+    text = np.fromfile(os.path.join(directory, "text.bin"), dtype=np.uint16)
+    read = time.time()
+    suffix_array(text).tofile(os.path.join(directory, "suffixes.bin"))
+    with open(os.path.join(kept, "corpus_index.json")) as file:
+        record = json.load(file)
+    if record.get("tokens") != len(text):
+        raise ValueError(f"{kept} keeps {len(text)} tokens, but its record says {record.get('tokens')}")
+    record.update(restored_from=os.path.basename(os.path.normpath(kept)), read_seconds=round(read - start, 1),
+                  index_seconds=round(time.time() - read, 1))
+    with open(os.path.join(directory, "corpus_index.json"), "w") as file:
+        file.write(json.dumps(record, indent=2) + "\n")
+    print(json.dumps(record), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("directories", nargs="+", metavar="DIRECTORY",
                         help="where to keep the corpus index; with several, one in each, each of the documents "
                              "after the one before, the sources read once for them all")
-    parser.add_argument("--take", nargs="+", required=True, metavar="SOURCE:TOKENS[:DOCUMENTS]",
+    parser.add_argument("--from-kept", default=None, metavar="KEPT",
+                        help="make the corpus index again from the text that a job kept (jobs.py --keep: a directory "
+                             "holding text.bin.zst and corpus_index.json), instead of reading sources")
+    parser.add_argument("--take", nargs="+", metavar="SOURCE:TOKENS[:DOCUMENTS]",
                         help="how many tokens to index of each source, as fineweb-edu:50e6, and how many of its "
                              "first documents to skip before them, as fineweb-edu:50e6:200000")
     parser.add_argument("--after", default=None, metavar="DIRECTORY",
@@ -253,6 +280,13 @@ def main():
                              "skipped and took (several corpus indexes of one source, one after another)")
     parser.add_argument("--data", default="data")
     args = parser.parse_args()
+    if args.from_kept:
+        if args.take or args.after or len(args.directories) != 1:
+            parser.error("--from-kept makes one corpus index, and takes no --take or --after")
+        restore(args.directories[0], args.from_kept)
+        return
+    if not args.take:
+        parser.error("--take (or --from-kept) is needed")
     entries = [take.split(":") for take in args.take]
     takes = {entry[0]: int(float(entry[1])) for entry in entries}
     skips = after(args.after, takes) if args.after else {}

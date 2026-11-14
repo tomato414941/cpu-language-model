@@ -2,6 +2,8 @@ import itertools
 import json
 import math
 import os
+import shutil
+import subprocess
 
 import numpy as np
 import pyarrow as pa
@@ -257,6 +259,27 @@ def test_corpora_one_after_another_hold_what_collecting_after_the_documents_of_t
         skips = {name: taken[name].get("skipped", 0) + taken[name]["documents"] for name in takes}
     assert together[-1][1] == {"finemath-4plus": dict(documents=1, tokens=2, skipped=3),
                                "cosmopedia-v2": dict(documents=1, tokens=2, skipped=3)}
+
+
+@pytest.mark.skipif(shutil.which("zstd") is None, reason="zstd keeps the texts")
+def test_a_corpus_index_made_again_from_its_kept_text_predicts_as_it_did(tmp_path):
+    from corpus_index import restore, suffix_array
+    tokens = corpus()
+    text = np.ascontiguousarray(np.asarray(tokens, dtype=np.uint16)[::-1])
+    (tmp_path / "kept").mkdir()
+    subprocess.run(["zstd", "-q", "-", "-o", str(tmp_path / "kept" / "text.bin.zst")], input=text.tobytes(),
+                   check=True)
+    (tmp_path / "kept" / "corpus_index.json").write_text(json.dumps(dict(tokens=len(tokens), sources={"web": {}})))
+    restore(tmp_path / "again", tmp_path / "kept")
+    assert np.array_equal(np.fromfile(tmp_path / "again" / "suffixes.bin", dtype=np.int32), suffix_array(text))
+    record = json.loads((tmp_path / "again" / "corpus_index.json").read_text())
+    assert record["sources"] == {"web": {}} and record["restored_from"] == "kept"
+    x, y = rows()
+    again = CorpusIndex.load(tmp_path / "again", VOCAB, BOS).target_log_probs(x, y)[0]
+    assert torch.equal(again, CorpusIndex.of(tokens, VOCAB, BOS).target_log_probs(x, y)[0])
+    (tmp_path / "kept" / "corpus_index.json").write_text(json.dumps(dict(tokens=len(tokens) + 1)))
+    with pytest.raises(ValueError):
+        restore(tmp_path / "wrong", tmp_path / "kept")   # a text that is not the one its record took
 
 
 def test_processors_counts_those_that_the_process_is_kept_to():
