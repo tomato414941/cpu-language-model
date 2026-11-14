@@ -9,7 +9,7 @@ of the larger definition, which measures every question and all of the text, com
 
 The definition names its artifacts by what they hold; this line keeps them in its data directory:
 
-    python -m language_model_evaluation.definition make eleven-part-1 data REQUESTS_DIR   # HF_TOKEN for Paloma
+    python -m language_model_evaluation.definition make knowledge-en-part-1 data REQUESTS_DIR   # HF_TOKEN for Paloma
 
 SELECTION and TEXT are what every measurement reads. RESERVE and TEXT_RESERVE are kept aside: no ordinary decision
 looks at them, and they are read at milestones alone, to see whether what got better on the selection and the text got
@@ -18,7 +18,7 @@ questions or text, which no source hands out (stream.py).
 """
 from language_model_evaluation import definition
 
-NAME = "eleven-part-1"
+NAME = "knowledge-en-part-1"
 DEFINITION = definition.load(NAME)
 REQUESTS = DEFINITION["olmes"]["requests"]
 SELECTION = DEFINITION["olmes"]["selection"]

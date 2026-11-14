@@ -10,7 +10,7 @@ from olmes import SUITES
 
 
 def test_the_lines_definition_is_the_part_of_the_larger_one_and_names_what_the_data_directory_holds():
-    assert DEFINITION["within"] == "eleven-1" and DEFINITION["olmes"]["per_task"] == 100
+    assert DEFINITION["within"] == "knowledge-en-1" and DEFINITION["olmes"]["per_task"] == 100
     assert CATEGORIES == (*ANSWERED, *READ) and len(ANSWERED) == 5 and len(READ) == 6
     for artifact in (SELECTION, TEXT, OVERLAP):
         olmes_measure.check(os.path.join("data", artifact))
