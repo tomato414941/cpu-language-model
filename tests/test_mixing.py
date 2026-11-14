@@ -12,7 +12,7 @@ from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
 from helpers import MEMBERS, fetched, members_files
 from mixing import (EXACT_SETTINGS, as_one, components, corpus_index_predictions, dynamic_recording, evidence_mixer,
-                    gate_mixer, load_models, model_sets, online_mixer, only, predict_again, record,
+                    gate_mixer, load_candidates, load_models, model_sets, online_mixer, only, predict_again, record,
                     remembering_recording, score_recording, side_by_side, temperature_predictions, ungated, ways)
 from olmes import answer_reader, evaluate
 from parts import PARTS, Gate, Mixture, OnlineMixture, continuous_cache, continuous_caches, remembering_caches
@@ -355,6 +355,33 @@ def test_models_are_scored_again_with_saved_predictions_beside_them_which_take_t
     assert scores["base, with 2 beside at 0.05 each"] < scores["base"]   # predictions that give every target more
     with pytest.raises(ValueError, match="other positions"):
         list(model_sets(recordings, saved=[dict(names=["short"], log_probs=recording["log_probs"][:5, :1])]))
+
+
+def test_candidates_are_scored_each_added_to_the_saved_predictions_and_all_together(tmp_path):
+    selection = make_selection(tmp_path)
+    recording = record(small_mixture(), encode, 0, selection, context=16, batch_tokens=40, suites=SUITES)
+    saved = [predictions(recording, ["corpus index 1 0.75"], 0.2) for _ in range(2)]
+    torch.save(predictions(recording, ["corpus index 1 0.75", "model+corpus index 2 0.75"], -0.3), tmp_path / "news.pt")
+    torch.save(predictions(recording, ["corpus index 1 0.75"], 1.0), tmp_path / "books.pt")
+    candidates = load_candidates([tmp_path / "news.pt", tmp_path / "books.pt"], ["corpus index 1 0.75"])
+    assert [label for label, _ in candidates] == ["news", "books"]
+    listed = {name: (side, mixer, priors)
+              for name, side, mixer, priors in model_sets({"base": recording}, saved=saved, priors=[0.05, 0.4],
+                                                          candidates=candidates)}
+    assert list(listed) == ["base", "base, with 2 beside at 0.05 each", "base, with 2 beside and news at 0.05 each",
+                            "base, with 2 beside and books at 0.05 each", "base, with 2 beside and all 2 at 0.05 each",
+                            "base, with 2 beside at 0.4 each"]   # 3 or 4 at 0.4 would leave the model nothing
+    side, mixer, priors = listed["base, with 2 beside and news at 0.05 each"]
+    assert side["names"][-3:] == ["corpus index 1 0.75", "corpus index 1 0.75", "news"]
+    assert priors[-3:] == [0.05] * 3 and sum(priors) == pytest.approx(1.0)
+    scores = {name: score_recording(side, selection, mixer, suites=SUITES, prior=priors)[0]["bpb"]
+              for name, (side, mixer, priors) in listed.items()}
+    # predictions that give every target more help; ones that give it less do not
+    assert scores["base, with 2 beside and news at 0.05 each"] < scores["base, with 2 beside at 0.05 each"]
+    assert scores["base, with 2 beside and books at 0.05 each"] > scores["base, with 2 beside and news at 0.05 each"]
+    alone = [name for name, *_ in model_sets({"base": recording}, priors=[0.05], candidates=candidates)]
+    assert alone == ["base", "base, with news at 0.05 each", "base, with books at 0.05 each",
+                     "base, with all 2 at 0.05 each"]
 
 
 def test_models_read_from_their_files_are_scored_in_every_set_with_the_first_ones_parts_beside(tmp_path):

@@ -26,6 +26,7 @@ parts and the corpus indexes) without the model.
         --priors 0.05   # each set of models again, with the corpus indexes' saved predictions beside it
     python mixing.py models base=FILE --beside WEB.pt WEB-2.pt CODE.pt CODE-2.pt --merge 2   # slices read as one
     python mixing.py models base=FILE --beside WEB.pt WEB-2.pt WIKI.pt --merge 2 1   # two slices of one, another whole
+    python mixing.py models base=FILE --beside WEB.pt CODE.pt --added NEWS.pt BOOKS.pt   # what each adds to those
     python mixing.py temperatures POINT   # the model flattened and sharpened: POINT/beside-temperatures-SELECTION.pt
     python mixing.py dynamic POINT --rates 1e-4 3e-4   # learning while reading: POINT/mixing-dynamic-RATE-SELECTION.pt
     python mixing.py remember POINT --memory 8192   # caches that remember earlier rows: POINT/mixing-remember-*.pt
@@ -593,7 +594,15 @@ def load_models(entries, beside=(), predictors=None, merge=(1,)):
     return recordings, saved
 
 
-def model_sets(recordings, prior=0.7, mixers=False, saved=(), predictors=None, priors=(0.1,), plain=False):
+def load_candidates(files, predictors=None):
+    """Saved predictions to try one at a time beside what `models` scores, each with the predictors that
+    `predictors` names alone, as (its file's name without the extension, the predictions)."""
+    return [(os.path.splitext(os.path.basename(file))[0], only(torch.load(file, weights_only=False), predictors))
+            for file in files]
+
+
+def model_sets(recordings, prior=0.7, mixers=False, saved=(), predictors=None, priors=(0.1,), plain=False,
+               candidates=()):
     """The sets of models that `models` scores, each as (its name, the models' recordings side by side, the mixer, the
     prior weights): each model alone, the models after the first together, and all of them. The first recording's
     other predictors (its parts and continuous caches) stand beside every set, so that the sets differ in their
@@ -605,7 +614,12 @@ def model_sets(recordings, prior=0.7, mixers=False, saved=(), predictors=None, p
 
     With `saved` predictions of the same positions (each a dict of names and log_probs, as a corpus index's are),
     each set is scored again with those of them that `predictors` names (all, if it names none) beside it, each at
-    each of `priors`; the models and the other predictors share what that leaves, in the same proportions."""
+    each of `priors`; the models and the other predictors share what that leaves, in the same proportions.
+
+    With `candidates` ((label, predictions) of the same positions), each set is scored again with each candidate's
+    predictions added to the saved ones in turn, and with all of them, each at the same prior as the saved ones:
+    what each candidate adds to what is already beside the models. A row that would leave the models and the other
+    predictors nothing is left out."""
     labels = list(recordings)
     sets = [[label] for label in labels] + ([labels[1:], labels] if len(labels) > 2 else [labels])
     others = {"online 0.1": online_mixer(0.1), "online 1": online_mixer(1.0),
@@ -615,8 +629,12 @@ def model_sets(recordings, prior=0.7, mixers=False, saved=(), predictors=None, p
              for predictions in saved for column, name in enumerate(predictions["names"])]
     named = [name for name, _ in every if name in (predictors or ())]
     added = [(name, column) for name, column in every if not named or name in named]
+    # each candidate by its label, and by its predictors' names too when it has several
+    tried = [(label if len(predictions["names"]) == 1 else f"{label} {name}",
+              predictions["log_probs"][:, column:column + 1])
+             for label, predictions in candidates for column, name in enumerate(predictions["names"])]
     whole = recordings[labels[0]]
-    if any(len(column) != len(whole["log_probs"]) for _, column in added):
+    if any(len(column) != len(whole["log_probs"]) for _, column in added + tried):
         raise ValueError("the saved predictions are of other positions than the recordings")
     for chosen in dict.fromkeys(map(tuple, sets)):
         beside = side_by_side({label: recordings[label] for label in chosen}, whole)
@@ -628,12 +646,27 @@ def model_sets(recordings, prior=0.7, mixers=False, saved=(), predictors=None, p
         if mixers and len(chosen) > 1:
             for name, mixer in others.items():
                 yield f"{' + '.join(chosen)}, {name}", beside, mixer, shares(1.0)
-        if added:
+        if added or tried:
             wider = dict(beside, names=beside["names"] + [name for name, _ in added],
                          log_probs=torch.cat([beside["log_probs"], *(column for _, column in added)], 1))
+            additions = [(f"with {len(added)} beside", [])] if added else []
+            additions += [(f"with {len(added)} beside and {label}" if added else f"with {label}", [(label, column)])
+                          for label, column in tried]
+            if len(tried) > 1:
+                additions.append((f"with {len(added)} beside and all {len(tried)}" if added
+                                  else f"with all {len(tried)}", tried))
             for each in priors:
-                yield (f"{' + '.join(chosen)}, with {len(added)} beside at {each:g} each", wider, online_mixer(0.3),
-                       shares(1 - each * len(added)) + [each] * len(added))
+                for name, more in additions:
+                    count = len(added) + len(more)
+                    if each * count >= 1:  # nothing would be left for the models and the other predictors
+                        print(f"{' + '.join(chosen)}, {name} at {each:g} each: not scored, the prior weights sum to "
+                              f"{each * count:g}", flush=True)
+                        continue
+                    side = wider if not more else dict(
+                        wider, names=wider["names"] + [label for label, _ in more],
+                        log_probs=torch.cat([wider["log_probs"], *(column for _, column in more)], 1))
+                    yield (f"{' + '.join(chosen)}, {name} at {each:g} each", side, online_mixer(0.3),
+                           shares(1 - each * count) + [each] * count)
 
 
 def main():
@@ -674,6 +707,10 @@ def main():
                              "each at each of the prior weights; with --corpus-indexes and --together, beside the "
                              "corpus indexes too; for models, beside each set of models (corpus indexes' saved "
                              "predictions, for instance)")
+    parser.add_argument("--added", nargs="*", default=[], metavar="FILE",
+                        help="for models: score each set again with each of these saved predictions added to those "
+                             "of --beside in turn, and with all of them, each named by its file's name: what each "
+                             "adds to what is already there")
     parser.add_argument("--models-prior", type=float, default=0.7,
                         help="for models: the weight that the models share at a row's start, the rest being the "
                              "other predictors'")
@@ -720,8 +757,9 @@ def main():
 
     if args.action == "models":  # each set of models with the same other predictors, mixed from the same weights
         recordings, saved = load_models(args.point, args.beside, args.predictors, args.merge)
+        candidates = load_candidates(args.added, args.predictors)
         for name, beside, mixer, priors in model_sets(recordings, args.models_prior, args.mixers, saved,
-                                                      args.predictors, args.priors, args.plain):
+                                                      args.predictors, args.priors, args.plain, candidates):
             show(name, beside, mixer, priors)
         for file, kept in ((args.rows, rows), (args.scores, scores)):
             if file:
