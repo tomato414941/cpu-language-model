@@ -110,9 +110,18 @@ def test_kept_corpus_indexes_are_made_again_and_scored_side_by_side_at_each_numb
     scored = [call for call in calls if " score " in call]
     # each number of samples, its indexes side by side
     assert len(scored) == 2 and "--samples 32" in scored[1] and scored[1].count("runs/corpus-index-") == 2
+    assert not any("--reserve" in call for call in calls) and RESERVE_RECORDING not in step["inputs"]
     assert not list(tmp_path.glob("runs/*/*.bin"))
     assert (tmp_path / "results" / "kept-indexes.txt").read_text().count("== samples") == 2
     assert len(list((tmp_path / "results" / "kept-indexes").iterdir())) == 4
+    # with the reserve, each index predicts its positions too, once, and they are not scored
+    reserved, = kept_steps(names, samples=(256, 32), reserve=True)
+    assert reserved["inputs"][:2] == [RECORDING, RESERVE_RECORDING]
+    (tmp_path / "calls.txt").unlink()
+    subprocess.run(reserved["command"], cwd=tmp_path, check=True)
+    calls = (tmp_path / "calls.txt").read_text().splitlines()
+    assert calls[3] == "-u mixing.py corpus-index point --corpus-indexes runs/corpus-index-pubmed-1600m --reserve"
+    assert sum("--reserve" in call for call in calls) == 2 and len([c for c in calls if " score " in c]) == 2
 
 
 @pytest.mark.skipif(shutil.which("zstd") is None, reason="zstd compresses the kept texts")

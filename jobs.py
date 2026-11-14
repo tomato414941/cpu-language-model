@@ -184,7 +184,7 @@ KEPT = ("mkdir -p results && for name in {names}; do "
         ".venv/bin/python -u corpus_index.py runs/$name --from-kept kept/$name || exit 1; "
         "for samples in {samples}; do "
         ".venv/bin/python -u mixing.py corpus-index point --corpus-indexes runs/$name --samples $samples "
-        "|| exit 1; done; rm -f runs/$name/*.bin; done "
+        "|| exit 1; done; {reserve}rm -f runs/$name/*.bin; done "
         "&& for samples in {samples}; do echo \"== samples $samples\" >> {scores} "
         "&& .venv/bin/python -u mixing.py score point --corpus-indexes "
         "$(for name in {names}; do printf 'runs/%s ' $name; done) --samples $samples --together "
@@ -192,16 +192,20 @@ KEPT = ("mkdir -p results && for name in {names}; do "
         "&& mkdir -p {predictions} && mv point/corpus-index-*.pt {predictions}/")
 
 
-def kept_steps(names, samples=(256,), priors=(0.05,)):
+def kept_steps(names, samples=(256,), priors=(0.05,), reserve=False):
     """One step that makes the corpus indexes `names` again from their kept texts (kept/NAME/text.bin.zst and
     corpus_index.json among the job's files) and scores them side by side beside the recording at each number of
-    `samples`; the scores come back, and the predictions."""
+    `samples`; the scores come back, and the predictions. With `reserve`, each also predicts the positions of the
+    reserve's recording, and those predictions come back unscored."""
     scores, predictions = "results/kept-indexes.txt", "results/kept-indexes"
-    inputs = [RECORDING] + [f"kept/{name}/{file}" for name in names for file in ("text.bin.zst", "corpus_index.json")]
+    inputs = [RECORDING] + [RESERVE_RECORDING] * reserve + [f"kept/{name}/{file}" for name in names
+                                                            for file in ("text.bin.zst", "corpus_index.json")]
+    also = ".venv/bin/python -u mixing.py corpus-index point --corpus-indexes runs/$name --reserve || exit 1; " \
+        if reserve else ""
     return [{"name": "kept-indexes", "inputs": inputs, "outputs": [scores, predictions],
              "command": ["bash", "-c", KEPT.format(names=" ".join(names), samples=" ".join(map(str, samples)),
                                                    priors=" ".join(f"{prior:g}" for prior in priors),
-                                                   scores=scores, predictions=predictions)]}]
+                                                   scores=scores, predictions=predictions, reserve=also)]}]
 
 
 def kept_files(record, names):
@@ -497,9 +501,12 @@ def main():
         if not args.recording or not args.kept_record or learn_args:
             parser.error("--kept needs --recording and --kept-record, and takes no arguments of learn.py")
         key, sha256, size = args.recording
-        steps = kept_steps(args.kept, args.samples, args.priors)
+        steps = kept_steps(args.kept, args.samples, args.priors, bool(args.reserve_recording))
         files = [dict(path=RECORDING, key=key, sha256=sha256, bytes=int(size))] + kept_files(args.kept_record,
                                                                                             args.kept)
+        if args.reserve_recording:
+            key, sha256, size = args.reserve_recording
+            files.append(dict(path=RESERVE_RECORDING, key=key, sha256=sha256, bytes=int(size)))
         sources = () if args.sources is None else sources  # the texts are kept: no source is read
     elif args.corpus_indexes:
         if not args.recording or learn_args:
