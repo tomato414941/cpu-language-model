@@ -5,7 +5,8 @@ import subprocess
 import pytest
 
 from jobs import (EXACT_PREDICTORS, INDEX_SOURCES, KEEP, RECORDING, RESERVE_RECORDING, START, configuration_steps,
-                  corpus_index_steps, dynamic_steps, learn_steps, spec, variant_steps, weights_steps)
+                  corpus_index_steps, dynamic_steps, kept_files, kept_steps, learn_steps, spec, variant_steps,
+                  weights_steps)
 from evaluation import RESERVE, SELECTION
 from mixing import EXACT_SETTINGS
 
@@ -61,6 +62,43 @@ def test_a_run_of_corpus_indexes_measures_one_of_each_source_and_returns_the_sco
     kept = sorted(file.name for file in (tmp_path / "results" / "corpus-indexes-800m").iterdir())
     assert kept == sorted(f"corpus-index-corpus-index-{source}-800m-chosen.pt" for source in INDEX_SOURCES)
     assert not list((tmp_path / "point").iterdir())
+
+
+def test_kept_corpus_indexes_are_made_again_and_scored_side_by_side_at_each_number_of_samples(tmp_path):
+    import json
+    record = {"outputs": {
+        f"results/corpus-index-texts-1600m/{name}/{file}": dict(key=f"runs/k/outputs/{name}/{file}",
+                                                               sha256=name[-1] * 64, bytes=7, step="s", at=0)
+        for name in ("corpus-index-pubmed-1600m", "corpus-index-uspto-1600m")
+        for file in ("text.bin.zst", "corpus_index.json")}}
+    (tmp_path / "record.json").write_text(json.dumps(record))
+    names = ["corpus-index-pubmed-1600m", "corpus-index-uspto-1600m"]
+    files = kept_files(tmp_path / "record.json", names)
+    assert [entry["path"] for entry in files] == [f"kept/{name}/{file}" for name in names
+                                                  for file in ("text.bin.zst", "corpus_index.json")]
+    with pytest.raises(ValueError):
+        kept_files(tmp_path / "record.json", ["corpus-index-news-1600m"])   # a text that was not kept
+    step, = kept_steps(names, samples=(256, 32))
+    assert set(step["inputs"][1:]) == {entry["path"] for entry in files}
+    (tmp_path / ".venv" / "bin").mkdir(parents=True)
+    (tmp_path / "point").mkdir()
+    fake = tmp_path / ".venv" / "bin" / "python"
+    fake.write_text('#!/bin/sh\necho "$@" >> calls.txt\n'
+                    'case "$2" in corpus_index.py) mkdir -p "$3"; : > "$3/text.bin";; '
+                    'mixing.py) case "$3" in corpus-index) : > "point/corpus-index-$(basename "$6")-chosen.pt";; '
+                    'esac;; esac\n')
+    fake.chmod(0o755)
+    subprocess.run(step["command"], cwd=tmp_path, check=True)
+    calls = (tmp_path / "calls.txt").read_text().splitlines()
+    assert calls[0] == "-u corpus_index.py runs/corpus-index-pubmed-1600m --from-kept kept/corpus-index-pubmed-1600m"
+    assert calls[1] == ("-u mixing.py corpus-index point --corpus-indexes runs/corpus-index-pubmed-1600m-s256 "
+                        "--samples 256")
+    assert calls[2].endswith("runs/corpus-index-pubmed-1600m-s32 --samples 32")
+    scored = [call for call in calls if " score " in call]
+    assert len(scored) == 2 and scored[1].count("-s32") == 2   # each number of samples, its indexes side by side
+    assert not list(tmp_path.glob("runs/*/*.bin"))
+    assert (tmp_path / "results" / "kept-indexes.txt").read_text().count("== samples") == 2
+    assert len(list((tmp_path / "results" / "kept-indexes").iterdir())) == 4
 
 
 @pytest.mark.skipif(shutil.which("zstd") is None, reason="zstd compresses the kept texts")

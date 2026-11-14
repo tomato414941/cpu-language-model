@@ -169,6 +169,48 @@ def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES, ex
     return steps
 
 
+# Corpus indexes made again from kept texts (KEEP) instead of their sources, each predicting the recording's positions
+# at several numbers of samples (a link of its own for each, so that each has its own predictions), then scored
+# side by side at each number; the predictions take the time they print.
+KEPT = ("mkdir -p results && for name in {names}; do "
+        ".venv/bin/python -u corpus_index.py runs/$name --from-kept kept/$name || exit 1; "
+        "for samples in {samples}; do ln -sfn $name runs/$name-s$samples "
+        "&& .venv/bin/python -u mixing.py corpus-index point --corpus-indexes runs/$name-s$samples --samples $samples "
+        "|| exit 1; done; rm -f runs/$name/*.bin; done "
+        "&& for samples in {samples}; do echo \"== samples $samples\" >> {scores} "
+        "&& .venv/bin/python -u mixing.py score point --corpus-indexes "
+        "$(for name in {names}; do printf 'runs/%s-s%s ' $name $samples; done) --together "
+        "--predictors 'corpus index 1 0.75' --priors {priors} >> {scores} || exit 1; done "
+        "&& mkdir -p {predictions} && mv point/corpus-index-*.pt {predictions}/")
+
+
+def kept_steps(names, samples=(256,), priors=(0.05,)):
+    """One step that makes the corpus indexes `names` again from their kept texts (kept/NAME/text.bin.zst and
+    corpus_index.json among the job's files) and scores them side by side beside the recording at each number of
+    `samples`; the scores come back, and the predictions."""
+    scores, predictions = "results/kept-indexes.txt", "results/kept-indexes"
+    inputs = [RECORDING] + [f"kept/{name}/{file}" for name in names for file in ("text.bin.zst", "corpus_index.json")]
+    return [{"name": "kept-indexes", "inputs": inputs, "outputs": [scores, predictions],
+             "command": ["bash", "-c", KEPT.format(names=" ".join(names), samples=" ".join(map(str, samples)),
+                                                   priors=" ".join(f"{prior:g}" for prior in priors),
+                                                   scores=scores, predictions=predictions)]}]
+
+
+def kept_files(record, names):
+    """The job's files of the kept texts of corpus indexes `names`, from the record (record.json) of the job that kept
+    them (jobs.py --keep): each kept/NAME/text.bin.zst and kept/NAME/corpus_index.json, by its key, SHA-256 and size."""
+    outputs = json.loads(Path(record).read_text())["outputs"]
+    files = []
+    for name in names:
+        for file in ("text.bin.zst", "corpus_index.json"):
+            found = [entry for path, entry in outputs.items() if path.endswith(f"/{name}/{file}")]
+            if len(found) != 1:
+                raise ValueError(f"the record keeps {len(found)} files {name}/{file}")
+            files.append(dict(path=f"kept/{name}/{file}", key=found[0]["key"], sha256=found[0]["sha256"],
+                              bytes=found[0]["bytes"]))
+    return files
+
+
 # Several models' stored recordings side by side, and again with stored predictions beside them.
 CONFIGURATION = ("mkdir -p results && .venv/bin/python -u mixing.py models {models}{beside}{reserve} "
                  "--rows results/configuration-rows.json --scores results/configuration-scores.json "
@@ -330,6 +372,13 @@ def main():
     parser.add_argument("--index-sources", nargs="+", default=list(INDEX_SOURCES), metavar="SOURCE",
                         help="for --corpus-indexes: the sources to index, each by itself (default: "
                              + " ".join(INDEX_SOURCES) + ")")
+    parser.add_argument("--kept", nargs="+", default=None, metavar="NAME",
+                        help="make these corpus indexes again from the texts that a job kept (--keep), instead of "
+                             "reading sources, and score them beside --recording at each of --samples")
+    parser.add_argument("--kept-record", default=None, metavar="RECORD",
+                        help="for --kept: the record.json of the job that kept the texts")
+    parser.add_argument("--samples", type=int, nargs="+", default=[256],
+                        help="for --kept: the numbers of occurrences counted per order to compare")
     parser.add_argument("--keep", action="store_true",
                         help="for --corpus-indexes: bring back each corpus index's text, compressed, to index again")
     parser.add_argument("--exact", action="store_true",
@@ -419,6 +468,14 @@ def main():
         if missing:
             parser.error("no --file gives " + ", ".join(missing))
         sources = () if args.sources is None else sources  # nothing learns: no training data is read
+    elif args.kept:
+        if not args.recording or not args.kept_record or learn_args:
+            parser.error("--kept needs --recording and --kept-record, and takes no arguments of learn.py")
+        key, sha256, size = args.recording
+        steps = kept_steps(args.kept, args.samples, args.priors)
+        files = [dict(path=RECORDING, key=key, sha256=sha256, bytes=int(size))] + kept_files(args.kept_record,
+                                                                                            args.kept)
+        sources = () if args.sources is None else sources  # the texts are kept: no source is read
     elif args.corpus_indexes:
         if not args.recording or learn_args:
             parser.error("--corpus-indexes needs --recording, and takes no arguments of learn.py")
