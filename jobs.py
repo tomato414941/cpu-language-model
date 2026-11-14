@@ -170,16 +170,17 @@ def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES, ex
 
 
 # Corpus indexes made again from kept texts (KEEP) instead of their sources, each predicting the recording's positions
-# at several numbers of samples (a link of its own for each, so that each has its own predictions), then scored
-# side by side at each number; the predictions take the time they print.
+# at several numbers of samples, then scored side by side at each number; the predictions take the time they print.
+# mixing.py names a corpus index's predictions by its samples when they are not the default, and finds them again
+# by the same --samples.
 KEPT = ("mkdir -p results && for name in {names}; do "
         ".venv/bin/python -u corpus_index.py runs/$name --from-kept kept/$name || exit 1; "
-        "for samples in {samples}; do ln -sfn $name runs/$name-s$samples "
-        "&& .venv/bin/python -u mixing.py corpus-index point --corpus-indexes runs/$name-s$samples --samples $samples "
+        "for samples in {samples}; do "
+        ".venv/bin/python -u mixing.py corpus-index point --corpus-indexes runs/$name --samples $samples "
         "|| exit 1; done; rm -f runs/$name/*.bin; done "
         "&& for samples in {samples}; do echo \"== samples $samples\" >> {scores} "
         "&& .venv/bin/python -u mixing.py score point --corpus-indexes "
-        "$(for name in {names}; do printf 'runs/%s-s%s ' $name $samples; done) --together "
+        "$(for name in {names}; do printf 'runs/%s ' $name; done) --samples $samples --together "
         "--predictors 'corpus index 1 0.75' --priors {priors} >> {scores} || exit 1; done "
         "&& mkdir -p {predictions} && mv point/corpus-index-*.pt {predictions}/")
 

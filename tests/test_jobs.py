@@ -82,20 +82,34 @@ def test_kept_corpus_indexes_are_made_again_and_scored_side_by_side_at_each_numb
     assert set(step["inputs"][1:]) == {entry["path"] for entry in files}
     (tmp_path / ".venv" / "bin").mkdir(parents=True)
     (tmp_path / "point").mkdir()
+    # mixing.py as it names predictions: by the corpus index, and by its samples when they are not the default;
+    # scoring fails when a corpus index's predictions at its samples are missing
     fake = tmp_path / ".venv" / "bin" / "python"
     fake.write_text('#!/bin/sh\necho "$@" >> calls.txt\n'
-                    'case "$2" in corpus_index.py) mkdir -p "$3"; : > "$3/text.bin";; '
-                    'mixing.py) case "$3" in corpus-index) : > "point/corpus-index-$(basename "$6")-chosen.pt";; '
-                    'esac;; esac\n')
+                    'case "$2" in\n'
+                    'corpus_index.py) mkdir -p "$3"; : > "$3/text.bin";;\n'
+                    'mixing.py) action=$3; shift 4; entries=""; samples=256\n'
+                    '  while [ $# -gt 0 ]; do case "$1" in\n'
+                    '    --corpus-indexes) shift; while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do '
+                    'entries="$entries $1"; shift; done;;\n'
+                    '    --samples) samples=$2; shift 2;;\n'
+                    '    *) shift;;\n'
+                    '  esac; done\n'
+                    '  suffix=""; [ "$samples" = 256 ] || suffix="-samples$samples"\n'
+                    '  for entry in $entries; do file="point/corpus-index-$(basename "$entry")$suffix-chosen.pt"\n'
+                    '    case "$action" in corpus-index) : > "$file";; score) [ -f "$file" ] || exit 1;; esac\n'
+                    '  done;;\n'
+                    'esac\n')
     fake.chmod(0o755)
     subprocess.run(step["command"], cwd=tmp_path, check=True)
     calls = (tmp_path / "calls.txt").read_text().splitlines()
     assert calls[0] == "-u corpus_index.py runs/corpus-index-pubmed-1600m --from-kept kept/corpus-index-pubmed-1600m"
-    assert calls[1] == ("-u mixing.py corpus-index point --corpus-indexes runs/corpus-index-pubmed-1600m-s256 "
+    assert calls[1] == ("-u mixing.py corpus-index point --corpus-indexes runs/corpus-index-pubmed-1600m "
                         "--samples 256")
-    assert calls[2].endswith("runs/corpus-index-pubmed-1600m-s32 --samples 32")
+    assert calls[2].endswith("runs/corpus-index-pubmed-1600m --samples 32")
     scored = [call for call in calls if " score " in call]
-    assert len(scored) == 2 and scored[1].count("-s32") == 2   # each number of samples, its indexes side by side
+    # each number of samples, its indexes side by side
+    assert len(scored) == 2 and "--samples 32" in scored[1] and scored[1].count("runs/corpus-index-") == 2
     assert not list(tmp_path.glob("runs/*/*.bin"))
     assert (tmp_path / "results" / "kept-indexes.txt").read_text().count("== samples") == 2
     assert len(list((tmp_path / "results" / "kept-indexes").iterdir())) == 4

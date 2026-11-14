@@ -524,6 +524,10 @@ def ways(recording, priors=(0.1,), saved=(), indexed=(), together=False, predict
         side = beside(recording, [f"{label} {predictor}" for label, _ in indexed], columns)
         for prior in priors:
             weights = [0.1] * caches + [prior] * len(columns)
+            if sum(weights) >= 1:  # nothing would be left for the model
+                print(f"together: {predictor} at {prior:g} each: not scored, the prior weights sum to "
+                      f"{sum(weights):g}", flush=True)
+                continue
             yield f"together: {predictor} at {prior:g} each", side, online_mixer(0.3), weights
             for name, column in chosen:
                 yield (f"together and {name} at {prior:g}", beside(side, [name], [column]), online_mixer(0.3),

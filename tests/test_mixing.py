@@ -264,6 +264,20 @@ def test_saved_predictions_are_scored_beside_the_recording_and_beside_the_corpus
         assert math.isfinite(got["bpb"])
 
 
+def test_many_corpus_indexes_together_are_scored_only_at_priors_that_leave_some_weight_to_the_model(tmp_path):
+    selection = make_selection(tmp_path)
+    recording = record(small_mixture(), encode, 0, selection, context=16, batch_tokens=40, suites=SUITES,
+                       sharpness=(5.0,))
+    indexed = [(f"slice {number}", predictions(recording, ["corpus index 1 0.75"], 0.2)) for number in range(20)]
+    listed = {name: (beside, mixer, prior)
+              for name, beside, mixer, prior in ways(recording, [0.05, 0.01], indexed=indexed, together=True)}
+    assert "together: corpus index 1 0.75 at 0.01 each" in listed   # 0.1 + 20 x 0.01
+    assert not any("at 0.05" in name for name in listed)            # 0.1 + 20 x 0.05 leaves the model nothing
+    for beside, mixer, prior in listed.values():
+        got, = score_recording(beside, selection, mixer, suites=SUITES, prior=prior)
+        assert math.isfinite(got["bpb"])
+
+
 def test_corpus_indexes_apart_are_each_scored_alone_and_beside_the_recording(tmp_path):
     selection = make_selection(tmp_path)
     recording = record(small_mixture(), encode, 0, selection, context=16, batch_tokens=40, suites=SUITES)
