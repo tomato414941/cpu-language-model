@@ -169,7 +169,7 @@ def predict_again(recording, predict, encode, bos, selection, batch_tokens=4096,
 # probabilities)
 CORPUS_INDEX_SETTINGS = [(1, 0.5, False), (1, 0.75, False), (1, 0.9, False), (2, 0.75, False), (2, 0.75, True)]
 # Counted exactly, each with its prior where the others have a discount (CorpusIndex's exact).
-EXACT_SETTINGS = [(1, 256.0, False), (1, 1024.0, False), (1, 256.0, True)]
+EXACT_SETTINGS = [(1, 256.0, False), (1, 1024.0, False), (1, 4096.0, False), (1, 256.0, True)]
 
 
 def corpus_index_predictions(recording, corpus_index, encode, bos, selection, settings=CORPUS_INDEX_SETTINGS,

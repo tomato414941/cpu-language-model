@@ -78,8 +78,11 @@ RESERVE_RECORDING = f"point/mixing-{RESERVE}.pt"  # and a recording of the reser
 # With several slices, a source has as many corpus indexes of the size, each of the documents after the one before,
 # built together from one reading of the source and kept on disk until each has predicted; they are then scored side
 # by side alone, not each by itself.
+# The predictions of counting exactly, as mixing.py's EXACT_SETTINGS names them.
+EXACT_PREDICTORS = ("exact corpus index 1 256", "exact corpus index 1 1024", "exact corpus index 1 4096",
+                    "model+exact corpus index 1 256")
 ALONE = (" && .venv/bin/python -u mixing.py score point --corpus-indexes {corpus_indexes} "
-         "--predictors 'corpus index 1 0.75' >> {scores}")
+         "--predictors 'corpus index 1 0.75'{more} >> {scores}")
 MEASURE = ("mkdir -p results && for source in {sources}; do these=; for slice in {slices}; do "
            "these=\"$these runs/corpus-index-$source-{size}m$slice\"; done; "
            ".venv/bin/python -u corpus_index.py $these --take $source:{size}e6 || exit 1; "
@@ -88,7 +91,7 @@ MEASURE = ("mkdir -p results && for source in {sources}; do these=; for slice in
            "&& cat $corpus_index/corpus_index.json >> {scores} && rm -f $corpus_index/*.bin || exit 1; "
            "done; done{alone} "
            "&& .venv/bin/python -u mixing.py score point --corpus-indexes {corpus_indexes} --together "
-           "--predictors 'corpus index 1 0.75' 'model+corpus index 2 0.75' --priors {priors} >> {scores} "
+           "--predictors 'corpus index 1 0.75' 'model+corpus index 2 0.75'{more} --priors {priors} >> {scores} "
            "&& mkdir -p {predictions} && mv point/corpus-index-*.pt {predictions}/")
 
 
@@ -137,6 +140,7 @@ def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES, ex
     counting = " --exact" if exact else ""
     also = f" && .venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index --reserve{counting}" \
         if reserve else ""
+    more = "".join(f" '{name}'" for name in EXACT_PREDICTORS) if exact else ""
     steps = []
     marks = [""] + [f"-{slice}" for slice in range(2, slices + 1)]
     for size in sizes:
@@ -144,13 +148,13 @@ def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES, ex
         corpus_indexes = " ".join(f"runs/corpus-index-{source}-{size}m{mark}" for source in sources
                                   for mark in marks)
         priors = "0.05" if slices == 1 else f"{0.05 / slices:g} {0.1 / slices:g}"
-        alone = ALONE.format(corpus_indexes=corpus_indexes, scores=scores) if slices == 1 else ""
+        alone = ALONE.format(corpus_indexes=corpus_indexes, scores=scores, more=more) if slices == 1 else ""
         steps.append({"name": f"corpus-indexes-{size}m", "inputs": [RECORDING] + [RESERVE_RECORDING] * reserve,
                       "outputs": [scores, predictions],
                       "command": ["bash", "-c", MEASURE.format(
                           sources=" ".join(sources), size=size, scores=scores, predictions=predictions,
                           corpus_indexes=corpus_indexes, priors=priors, alone=alone, reserve=also, exact=counting,
-                          slices=" ".join(f"'{mark}'" for mark in marks))]})
+                          more=more, slices=" ".join(f"'{mark}'" for mark in marks))]})
     return steps
 
 

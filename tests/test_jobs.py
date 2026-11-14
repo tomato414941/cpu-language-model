@@ -3,9 +3,10 @@ import subprocess
 
 import pytest
 
-from jobs import (INDEX_SOURCES, RECORDING, RESERVE_RECORDING, START, configuration_steps, corpus_index_steps,
-                  dynamic_steps, learn_steps, spec, variant_steps, weights_steps)
+from jobs import (EXACT_PREDICTORS, INDEX_SOURCES, RECORDING, RESERVE_RECORDING, START, configuration_steps,
+                  corpus_index_steps, dynamic_steps, learn_steps, spec, variant_steps, weights_steps)
 from evaluation import RESERVE, SELECTION
+from mixing import EXACT_SETTINGS
 
 
 def test_a_run_rents_the_lines_machine_type_and_runs_learn_with_its_arguments_into_runs_of_its_name():
@@ -86,6 +87,10 @@ def test_a_run_of_sliced_corpus_indexes_builds_each_sources_one_after_another_an
     exact, = corpus_index_steps([800], slices=2, reserve=True, exact=True)
     assert "--corpus-indexes $corpus_index --exact && " in exact["command"][2]
     assert "--corpus-indexes $corpus_index --reserve --exact " in exact["command"][2]
+    assert "'model+corpus index 2 0.75' 'exact corpus index 1 256' " in exact["command"][2]
+    names = [f"{'model+' if based else ''}exact corpus index {lowest} {prior:g}" for lowest, prior, based
+             in EXACT_SETTINGS]
+    assert list(EXACT_PREDICTORS) == names   # the job scores the predictions that mixing.py names
     four, = corpus_index_steps([1600], slices=4)
     assert four["command"][2].count("runs/corpus-index-") == 21 and "--priors 0.0125 0.025 " in four["command"][2]
     assert len(list((tmp_path / "results" / "corpus-indexes-800m").iterdir())) == 10

@@ -213,8 +213,8 @@ def test_a_corpus_index_that_counts_exactly_names_its_settings_so_and_corrects_t
     exact.exact = True
     informed = corpus_index_predictions(recording, exact, encode, 0, selection, EXACT_SETTINGS, suites=SUITES)
     assert informed["names"] == ["exact corpus index 1 256", "exact corpus index 1 1024",
-                                 "model+exact corpus index 1 256"]
-    assert informed["log_probs"][:, 2].sum() > model.sum() + 1   # the model, corrected by a corpus that holds answers
+                                 "exact corpus index 1 4096", "model+exact corpus index 1 256"]
+    assert informed["log_probs"][:, 3].sum() > model.sum() + 1   # the model, corrected by a corpus that holds answers
 
 
 def test_models_side_by_side_are_predictors_of_their_own_beside_the_first_ones_parts(tmp_path):
