@@ -26,6 +26,7 @@ parts and the corpus indexes) without the model.
         --priors 0.05   # each set of models again, with the corpus indexes' saved predictions beside it
     python mixing.py models base=FILE --beside WEB.pt WEB-2.pt CODE.pt CODE-2.pt --merge 2   # slices read as one
     python mixing.py models base=FILE --beside WEB.pt WEB-2.pt WIKI.pt --merge 2 1   # two slices of one, another whole
+    python mixing.py models base=FILE --beside WEB.pt WEB-2.pt WIKI.pt --merge 2 -1   # the two slices, WIKI left out
     python mixing.py models base=FILE --beside WEB.pt CODE.pt --added NEWS.pt BOOKS.pt   # what each adds to those
     python mixing.py temperatures POINT   # the model flattened and sharpened: POINT/beside-temperatures-SELECTION.pt
     python mixing.py dynamic POINT --rates 1e-4 3e-4   # learning while reading: POINT/mixing-dynamic-RATE-SELECTION.pt
@@ -591,20 +592,22 @@ def load_models(entries, beside=(), predictors=None, merge=(1,)):
     first whole and of the later ones only what is read of them (their windows and their model's predictions), and
     the saved predictions of the files `beside`, with the predictors that `predictors` names alone. With `merge`,
     files in a row are slices of one corpus index and are read as one (as_one): every so many of them, or, when it
-    gives several sizes, so many for each corpus index in turn."""
+    gives several sizes, so many for each corpus index in turn; a negative size leaves so many files out, so that
+    one list of files serves groupings of different parts of it."""
     recordings = {}
     for label, file in (entry.split("=", 1) for entry in entries):
         recording = torch.load(file, weights_only=False)
         recordings[label] = recording if not recordings else dict(
             windows=recording["windows"], log_probs=recording["log_probs"][:, :1].clone())
-    sizes = list(merge) if len(merge) > 1 else list(merge) * (len(beside) // merge[0])
-    if sum(sizes) != len(beside):
+    sizes = list(merge) if len(merge) > 1 or merge[0] < 1 else list(merge) * (len(beside) // merge[0])
+    if 0 in sizes or sum(map(abs, sizes)) != len(beside):
         raise ValueError(f"{len(beside)} files of saved predictions are not groups of {' '.join(map(str, merge))}")
     saved, start = [], 0
     for size in sizes:  # only what is scored stays in memory, slice by slice
-        slices = (only(torch.load(file, weights_only=False), predictors) for file in beside[start:start + size])
-        saved.append(as_one(slices) if size > 1 else next(slices))
-        start += size
+        if size > 0:
+            slices = (only(torch.load(file, weights_only=False), predictors) for file in beside[start:start + size])
+            saved.append(as_one(slices) if size > 1 else next(slices))
+        start += abs(size)
     return recordings, saved
 
 
@@ -735,7 +738,8 @@ def main():
     parser.add_argument("--merge", type=int, nargs="+", default=[1], metavar="SLICES",
                         help="for models: every so many files of --beside in a row are the predictions of slices of "
                              "one corpus index, and are read as one: at each position the slices whose context was "
-                             "found longest predict; several numbers give each corpus index's slices in turn")
+                             "found longest predict; several numbers give each corpus index's slices in turn, "
+                             "and a negative one leaves so many files out")
     parser.add_argument("--rows", default=None, metavar="FILE",
                         help="for models: keep each set's questions' log-likelihoods of their answers in this JSON "
                              "file ({set: {task: [nats]}}), to see where a gain comes from")

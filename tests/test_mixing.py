@@ -424,6 +424,15 @@ def test_models_read_from_their_files_are_scored_in_every_set_with_the_first_one
     assert torch.allclose(uneven[0]["log_probs"], merged[0]["log_probs"], atol=1e-5)
     with pytest.raises(ValueError, match="groups of 3 2"):
         load_models([f"base={tmp_path / 'base'}.pt"], [tmp_path / "slice.pt"] * 4, None, [3, 2])
+    # a negative size leaves so many files out: two slices as one, another file left out, then one whole
+    torch.save(dict(index, log_probs=index["log_probs"] - 5.0), tmp_path / "other.pt")
+    _, parted = load_models([f"base={tmp_path / 'base'}.pt"],
+                            [tmp_path / "slice.pt", tmp_path / "slice.pt", tmp_path / "other.pt", tmp_path / "slice.pt"],
+                            ["corpus index 1 0.75"], [2, -1, 1])
+    assert len(parted) == 2 and torch.allclose(parted[0]["log_probs"], merged[0]["log_probs"], atol=1e-5)
+    assert torch.equal(parted[1]["log_probs"], uneven[1]["log_probs"])
+    with pytest.raises(ValueError, match="groups of 2 -1"):
+        load_models([f"base={tmp_path / 'base'}.pt"], [tmp_path / "slice.pt"] * 4, None, [2, -1])
 
 
 def test_slices_of_a_corpus_index_are_read_as_one_by_the_slice_whose_context_was_found_longest():

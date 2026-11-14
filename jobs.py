@@ -87,7 +87,8 @@ ALONE = (" && .venv/bin/python -u mixing.py score point --corpus-indexes {corpus
 # Each source may come as SOURCE:DOCUMENTS, to begin after so many of its documents.
 MEASURE = ("mkdir -p results && for take in {sources}; do source=${{take%%:*}}; these=; for slice in {slices}; do "
            "these=\"$these runs/corpus-index-$source-{size}m$slice\"; done; "
-           ".venv/bin/python -u corpus_index.py $these --take $source:{size}e6${{take#$source}} || exit 1; "
+           ".venv/bin/python -u corpus_index.py $these "
+           "--take $(for part in ${{source//+/ }}; do echo $part:{size}e6${{take#$source}}; done) || exit 1; "
            "for corpus_index in $these; do "
            ".venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index{exact}{reserve} "
            "&& cat $corpus_index/corpus_index.json >> {scores}{keep} && rm -f $corpus_index/*.bin || exit 1; "
@@ -149,7 +150,8 @@ def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES, ex
     With `exact`, the predictions also hold those of counting exactly (mixing.py corpus-index --exact). With `keep`,
     each corpus index's text comes back too, compressed (KEEP), so that it can be indexed again without reading its
     sources. With `skip` ({source: documents}), a source begins after so many of its documents, where earlier
-    slices of it ended, and its slices are numbered from `first` on, after theirs."""
+    slices of it ended, and its slices are numbered from `first` on, after theirs. A source may be several joined by
+    '+': one corpus index of so many tokens of each of them (fineweb-edu+cosmopedia-v2), with no skip."""
     skip = skip or {}
     counting = " --exact" if exact else ""
     also = f" && .venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index --reserve{counting}" \
@@ -385,7 +387,8 @@ def main():
                         help="measure corpus indexes of so many million tokens of each source, instead of running "
                              "learn.py")
     parser.add_argument("--index-sources", nargs="+", default=list(INDEX_SOURCES), metavar="SOURCE",
-                        help="for --corpus-indexes: the sources to index, each by itself (default: "
+                        help="for --corpus-indexes: the sources to index, each by itself, or several joined by + "
+                             "in one corpus index of the size's tokens of each (default: "
                              + " ".join(INDEX_SOURCES) + ")")
     parser.add_argument("--kept", nargs="+", default=None, metavar="NAME",
                         help="make these corpus indexes again from the texts that a job kept (--keep), instead of "
@@ -432,7 +435,8 @@ def main():
                         help="for --configuration: the prior weights to score each saved prediction at")
     parser.add_argument("--merge", type=int, nargs="+", action="append", default=None, metavar="SLICES",
                         help="for --configuration: every so many of --beside in a row are slices of one corpus "
-                             "index, read as one; several numbers give each corpus index's slices in turn; given "
+                             "index, read as one; several numbers give each corpus index's slices in turn, and "
+                             "a negative one leaves so many out; given "
                              "again, the configuration is scored again under each grouping, in a step of its own "
                              "(results/configuration-2.txt, ...)")
     parser.add_argument("--weights", nargs="+", metavar="NAME=PATH",
@@ -513,9 +517,9 @@ def main():
             parser.error("--corpus-indexes needs --recording, and takes no arguments of learn.py")
         key, sha256, size = args.recording
         skip = {source: int(float(documents)) for source, documents in (entry.split(":") for entry in args.skip)}
-        unknown = sorted(set(skip) - set(args.index_sources))
+        unknown = sorted(set(skip) - {source for source in args.index_sources if "+" not in source})
         if unknown:
-            parser.error(f"--skip names sources that are not indexed: {' '.join(unknown)}")
+            parser.error(f"--skip names sources that are not indexed by themselves: {' '.join(unknown)}")
         steps = corpus_index_steps(args.corpus_indexes, args.slices, bool(args.reserve_recording),
                                    args.index_sources, args.exact, args.keep, skip, args.first_slice)
         files = [dict(path=RECORDING, key=key, sha256=sha256, bytes=int(size))]
