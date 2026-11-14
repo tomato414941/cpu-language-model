@@ -56,6 +56,7 @@ class GPTConfig:
     memory_key_dim: int = 128  # the width of the memory's query, half of it for each set of sub-keys
     memory_topk: int = 8       # the rows that each token reads
     memory_layer: int = 1      # the block after which the memory adds what it read
+    index_suggestions: bool = False  # a table of what a corpus index suggests next (model.suggest), added to the input
 
 
 def norm(x):
@@ -130,6 +131,20 @@ def match_rows(idx, bos, minlen, vocab):
     return torch.where(found, predicted * MATCH_LENGTHS + longer, torch.zeros_like(predicted)), found
 
 
+SUGGESTION_LENGTHS, SUGGESTION_SHARES = 5, 4  # a suggestion table's rows for each token
+
+
+def suggestion_rows(predicted, length, share):
+    """The suggestion table's row at each position, and whether there is one: among the rows of the token that the
+    corpus index suggests (corpus_index.CorpusIndex.suggest), the one of the length of the context it matched (1, 2,
+    up to 4, up to 8, more) and of the token's share of what followed there (in quarters)."""
+    longer = length.clamp(min=1, max=1 << (SUGGESTION_LENGTHS - 1)).float().log2().ceil().long()
+    quarter = (share * SUGGESTION_SHARES).long().clamp(max=SUGGESTION_SHARES - 1)
+    found = predicted >= 0
+    rows = (predicted * SUGGESTION_LENGTHS + longer) * SUGGESTION_SHARES + quarter
+    return torch.where(found, rows, torch.zeros_like(rows)), found
+
+
 def has_ve(layer_idx, n_layer):
     """Whether a layer has value embeddings (alternating, the last always included)."""
     return layer_idx % 2 == (n_layer - 1) % 2
@@ -183,7 +198,7 @@ class MLP(nn.Module):
 
 
 # the weights with sparse gradients that learn by RowAdagrad
-TABLES = ("ngrams.", "match_rows.", "state_tables.rows.")
+TABLES = ("ngrams.", "match_rows.", "state_tables.rows.", "suggested.")
 # every weight with sparse gradients: those, and the tables of token pairs and the memory's rows, which learn by
 # Adam in the optimizer
 SPARSE = (*TABLES, "pairs.", "memory.values.")
@@ -351,8 +366,16 @@ class GPT(nn.Module):
         # to the input beside the n-gram tables' rows: the model is shown what the document itself suggests next.
         self.match_rows = (nn.Embedding(config.vocab_size * MATCH_LENGTHS, table_width, sparse=True)
                            if config.match_table else None)
-        self.ngram_proj = (nn.Linear(table_width, config.n_embd, bias=False)
-                           if (len(self.ngrams) or config.match_table) and table_width != config.n_embd else None)
+        # A table of what a corpus index suggests next (the token that most often followed the longest context it
+        # holds), by the context's length and the token's share: the model is shown what a far larger text than it
+        # learns from suggests, and learns when to follow it. What suggests is set from outside (model.suggest, a
+        # function of the tokens), as a corpus index is no part of the weights.
+        self.suggested = (nn.Embedding(config.vocab_size * SUGGESTION_LENGTHS * SUGGESTION_SHARES, table_width,
+                                       sparse=True) if config.index_suggestions else None)
+        self.suggest = None
+        tabled = len(self.ngrams) or config.match_table or config.index_suggestions
+        self.ngram_proj = nn.Linear(table_width, config.n_embd, bias=False) \
+            if tabled and table_width != config.n_embd else None
         self.state_tables = (StateTables(config.n_embd, config.state_heads, config.state_keys, config.state_dims,
                                          gather=config.state_gather) if config.state_heads else None)
         self.memory = (ProductKeyMemory(config.n_embd, config.memory_sub_keys, config.memory_key_dim,
@@ -394,6 +417,8 @@ class GPT(nn.Module):
             torch.nn.init.zeros_(self.pairs.weight)
         if self.match_rows is not None:
             torch.nn.init.zeros_(self.match_rows.weight)
+        if self.suggested is not None:  # at zero: a model that gains the suggestions predicts as it did
+            torch.nn.init.zeros_(self.suggested.weight)
         if self.state_tables is not None:
             torch.nn.init.zeros_(self.state_tables.rows.weight)
         if self.memory is not None:  # its rows at zero: a model that gains a memory predicts as it did
@@ -420,6 +445,7 @@ class GPT(nn.Module):
                     + sum(table.weight.numel() for table in self.ngrams)
                     + (self.pairs.weight.numel() if self.pairs is not None else 0)
                     + (self.match_rows.weight.numel() if self.match_rows is not None else 0)
+                    + (self.suggested.weight.numel() if self.suggested is not None else 0)
                     + (self.state_tables.rows.weight.numel() if self.state_tables is not None else 0)
                     + (self.memory.values.weight.numel() if self.memory is not None else 0)
                     + self.resid_lambdas.numel() + self.x0_lambdas.numel()
@@ -484,6 +510,11 @@ class GPT(nn.Module):
         if self.match_rows is not None:
             rows, found = match_rows(idx, self.config.match_bos, self.config.match_table, self.config.vocab_size)
             added.append(self.match_rows(rows) * found[..., None])
+        if self.suggested is not None:
+            if self.suggest is None:
+                raise RuntimeError("a model that reads a corpus index's suggestions needs one (model.suggest)")
+            rows, found = suggestion_rows(*self.suggest(idx))
+            added.append(self.suggested(rows) * found[..., None])
         if self.ngram_proj is not None:
             added = [self.ngram_proj(sum(added))]
         for rows in added:

@@ -158,6 +158,57 @@ void corpus_index_shares(const uint16_t *text, const int32_t *suffixes, int64_t 
             counted, passed, NULL, features, 0, -1);
 }
 
+// What the corpus suggests at each position of x (B*T), for a model to read beside the tokens: the longest order
+// whose context occurs (length, 0 if none), the token that most often followed that context among at most `samples`
+// of its occurrences evenly spaced (predicted, -1 if none) and its share of them (share). The context never reaches
+// back past a document's BOS.
+void corpus_index_suggest(const uint16_t *text, const int32_t *suffixes, int64_t n, const int64_t *first, int vocab,
+                          const int64_t *x, int B, int T, int64_t bos, int orders, int samples, int64_t *predicted,
+                          int32_t *length, float *share) {
+    uint16_t *count = calloc((size_t)vocab, sizeof *count), *seen = malloc((size_t)vocab * sizeof *seen);
+    for (int b = 0; b < B; b++) {
+        const int64_t *row = x + (int64_t)b * T;
+        int start = 0;
+        for (int t = 0; t < T; t++) {
+            if (row[t] == bos) start = t;
+            int64_t at = (int64_t)b * T + t, lo = 0, hi = n, best_lo = 0, best_hi = 0;
+            int longest = 0;
+            for (int k = 1; k <= orders && t - k + 1 >= start; k++) {
+                int64_t token = row[t - k + 1];
+                if (token < 0 || token >= vocab) break;
+                if (k == 1) {
+                    lo = first[token];
+                    hi = first[token + 1];
+                } else {
+                    narrow(text, suffixes, n, k - 1, (int)token, &lo, &hi);
+                }
+                if (lo >= hi) break;
+                longest = k, best_lo = lo, best_hi = hi;
+            }
+            predicted[at] = -1, length[at] = longest, share[at] = 0.0f;
+            if (!longest) continue;
+            int64_t occurrences = best_hi - best_lo, take = occurrences <= samples ? occurrences : samples;
+            int types = 0, total = 0;
+            for (int64_t j = 0; j < take; j++) {
+                int64_t i = take == occurrences ? best_lo + j : best_lo + (2 * j + 1) * occurrences / (2 * take);
+                int64_t position = suffixes[i];
+                if (position == 0) continue;  // the corpus ends here: nothing followed
+                uint16_t w = text[position - 1];
+                if (!count[w]++) seen[types++] = w;
+                total++;
+            }
+            int best = -1, most = 0;
+            for (int j = 0; j < types; j++) {
+                if (count[seen[j]] > most) most = count[seen[j]], best = seen[j];
+                count[seen[j]] = 0;
+            }
+            if (total) predicted[at] = best, share[at] = (float)most / (float)total;
+        }
+    }
+    free(count);
+    free(seen);
+}
+
 // The targets' shares counted exactly, each setting with its priors (priors[s*(orders+1) + k], above zero) where
 // corpus_index_shares has discounts. last: the rank of the suffix that starts at the reversed text's position 0, the
 // corpus's last token, which nothing followed.

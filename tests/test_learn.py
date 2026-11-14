@@ -145,6 +145,36 @@ def test_a_point_gives_back_the_weights_it_scored(tmp_path, shared):
     assert torch.equal(saved["part_states"]["match"]["hits"], part.hits)
 
 
+def test_a_point_that_reads_suggestions_opens_the_corpus_index_it_learned_with(tmp_path, monkeypatch):
+    import types
+
+    import numpy as np
+
+    import score
+    from corpus_index import suffix_array
+    torch.manual_seed(0)
+    text = np.ascontiguousarray(np.asarray([0] + list(range(1, 30)) * 3, dtype=np.uint16)[::-1])
+    (tmp_path / "index").mkdir()
+    text.tofile(tmp_path / "index" / "text.bin")
+    suffix_array(text).tofile(tmp_path / "index" / "suffixes.bin")
+    model = GPT(GPTConfig(sequence_len=64, vocab_size=64, n_layer=2, n_embd=32, short_window=8, train_length=16,
+                          head_group=16, index_suggestions=True))
+    model.init_weights()
+    with torch.no_grad():
+        model.suggested.weight.normal_()   # a table that has learned
+    model.suggest = CorpusIndex.load(tmp_path / "index", 64, 0).suggest
+    (tmp_path / "point").mkdir()
+    save_scored(tmp_path / "point", model, [], Gate(32, []), shared=False, kind="ours", hours=1.0, cooldown=0.0,
+                index_suggestions=str(tmp_path / "index"))
+    monkeypatch.setattr(score.Tokenizer, "load", lambda path: types.SimpleNamespace(vocab=64, bos=0))
+    _, loaded, _, _, _ = score.load_point(tmp_path / "point")
+    x = torch.tensor([[0] + list(range(1, 30))])
+    assert torch.allclose(loaded(x), model(x), atol=1e-6)
+    (tmp_path / "index" / "suffixes.bin").unlink()
+    with pytest.raises(FileNotFoundError):
+        score.load_point(tmp_path / "point")   # the corpus index it learned with is gone
+
+
 def test_the_later_hybrids_recipe_builds_a_model_of_the_loops_size():
     settings = dict(width=256, layers=4, window_pattern=None, long_window=0, ngram_orders=[], ngram_rows=0,
                     ngram_width=0, match_table=0, state_heads=0, state_keys=256, state_dims=16)

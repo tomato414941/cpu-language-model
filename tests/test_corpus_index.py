@@ -107,6 +107,30 @@ def test_counted_exactly_its_probabilities_are_those_of_counting_every_occurrenc
                 exactly_by_hand(tokens, x[line].tolist(), t, int(y[line, t]), lowest, 8, 0.5), rel=1e-5)
 
 
+def test_it_suggests_what_most_often_followed_the_longest_context_it_holds():
+    tokens = corpus()
+    corpus_index = CorpusIndex.of(tokens, VOCAB, BOS, orders=8, samples=len(tokens))
+    x, _ = rows()
+    predicted, length, share = corpus_index.suggest(x)
+    for line in range(x.shape[0]):
+        row = x[line].tolist()
+        for t in range(x.shape[1]):
+            _, longest, _ = by_hand(tokens, row, t, 0, 1, 8, 0.5)
+            assert length[line, t] == longest
+            if not longest:
+                assert predicted[line, t] == -1
+                continue
+            context = row[t - longest + 1:t + 1]
+            followers = [tokens[i + longest] for i in range(len(tokens) - longest)
+                         if tokens[i:i + longest] == context]
+            if not followers:   # only at the corpus's end, where nothing followed
+                assert predicted[line, t] == -1
+                continue
+            most = max(followers.count(token) for token in set(followers))
+            assert followers.count(int(predicted[line, t])) == most
+            assert share[line, t] == pytest.approx(most / len(followers))
+
+
 def test_its_shares_give_a_targets_probability_from_wherever_the_prediction_starts():
     tokens = corpus()
     corpus_index = CorpusIndex.of(tokens, VOCAB, BOS, orders=8, samples=len(tokens))

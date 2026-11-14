@@ -21,6 +21,7 @@ import time
 
 import olmes_measure
 
+from corpus_index import suggester
 from corpus_index_server import open_corpus_index
 from gpt import GPT, GPTConfig
 from learn import EVAL_LENGTH, load_scored, score, score_rc
@@ -42,7 +43,8 @@ def load_point(point, data="data", names=None, corpus_indexes=()):
     """A measured point's scored weights as (saved, model, parts, gate, tokenizer), with the parts `names` (all of the
     point's by default; [] for the model alone), their states and the gate's weights. The point's parts that are
     corpus indexes are taken from `corpus_indexes` (point_parts). The model is set to predict, not to learn: what it
-    reads moves nothing in it."""
+    reads moves nothing in it. A model that reads a corpus index's suggestions opens the corpus index that it learned
+    with, where the point's run kept it."""
     saved = load_scored(point)
     config = dict(saved["config"])
     if saved["kind"] != "original":
@@ -54,6 +56,8 @@ def load_point(point, data="data", names=None, corpus_indexes=()):
     model.load_state_dict(saved["model"])
     model.eval()
     tokenizer = Tokenizer.load(os.path.join(data, "tokenizer"))
+    if config.get("index_suggestions"):
+        model.suggest = suggester(saved["index_suggestions"], tokenizer.vocab, tokenizer.bos)
     names = saved["parts"] if names is None else [name for name in saved["parts"] if name in names]
     parts = point_parts(names, tokenizer.vocab, tokenizer.bos, corpus_indexes)
     for part in parts:

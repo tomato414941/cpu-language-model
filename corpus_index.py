@@ -27,7 +27,8 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 
-from native import corpus_index_distributions, corpus_index_exact_shares, corpus_index_shares, corpus_index_sort
+from native import (corpus_index_distributions, corpus_index_exact_shares, corpus_index_shares, corpus_index_sort,
+                    corpus_index_suggest)
 from stream import source
 from tokenizer import Tokenizer
 
@@ -115,6 +116,13 @@ class CorpusIndex(IndexPredictions):
             self.text, self.suffixes, self.first, self.vocab, x, y, self.bos, self.orders, self.samples, lowest,
             each), x, y)
 
+    def suggest(self, x):
+        """What the corpus suggests at each position of x (B, T), for a model to read (GPT's index suggestions): the
+        token that most often followed the longest context it holds, among `samples` of that context's occurrences,
+        (-1 if none), the context's length and the token's share; each (B, T)."""
+        return self._rows(lambda x: corpus_index_suggest(self.text, self.suffixes, self.first, self.vocab, x, self.bos,
+                                                         self.orders, self.samples), x)
+
     def last(self):
         """The rank of the suffix that starts at the reversed text's first position: the corpus's last token, which
         nothing followed (-1 for an empty corpus)."""
@@ -134,6 +142,14 @@ class CorpusIndex(IndexPredictions):
         return self._rows(lambda x, base: corpus_index_distributions(
             self.text, self.suffixes, self.first, self.vocab, x, self.bos, self.orders, self.samples, self.lowest,
             [self.discount] * (self.orders + 1), base), x, base)
+
+
+def suggester(directory, vocab, bos, samples=32):
+    """What a model that reads a corpus index's suggestions calls (GPT.suggest): CorpusIndex.suggest of the corpus
+    index kept in `directory`, its rows split among the processors this process may run on."""
+    if not os.path.exists(os.path.join(directory, "suffixes.bin")):
+        raise FileNotFoundError(f"no corpus index in {directory}, whose suggestions the model reads")
+    return CorpusIndex.load(directory, vocab, bos, threads=processors(), samples=samples).suggest
 
 
 def from_shares(counted, passed, vocab, based, base=None):

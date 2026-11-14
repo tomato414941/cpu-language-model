@@ -66,6 +66,8 @@ _native.corpus_index_shares.argtypes = [_pointer, _pointer, _int64, _pointer, _i
                                         _int64, _int, _int, _int, _pointer, _pointer, _pointer, _pointer, _pointer]
 _native.corpus_index_distributions.argtypes = [_pointer, _pointer, _int64, _pointer, _int, _pointer, _int, _int,
                                                _int64, _int, _int, _int, _pointer, _pointer, _pointer, _pointer]
+_native.corpus_index_suggest.argtypes = [_pointer, _pointer, _int64, _pointer, _int, _pointer, _int, _int, _int64,
+                                         _int, _int, _pointer, _pointer, _pointer]
 _native.corpus_index_exact_shares.argtypes = [_pointer, _pointer, _int64, _int64, _pointer, _int, _pointer, _pointer,
                                               _int, _int, _int64, _int, _int, _pointer, _pointer, _pointer, _pointer,
                                               _pointer]
@@ -95,6 +97,19 @@ def corpus_index_shares(text, suffixes, first, vocab, x, y, bos, orders, samples
                             lowest.data_ptr(), discounts.data_ptr(), counted.data_ptr(), passed.data_ptr(),
                             features.data_ptr())
     return counted, passed, features
+
+
+def corpus_index_suggest(text, suffixes, first, vocab, x, bos, orders, samples):
+    """What the corpus suggests at each position of x (B, T): the token that most often followed the longest context
+    that it holds (-1 if none), that context's length (0 if none) and the token's share of the occurrences counted."""
+    x = _tokens(x)
+    predicted = torch.empty(x.shape, dtype=torch.int64)
+    length = torch.empty(x.shape, dtype=torch.int32)
+    share = torch.empty(x.shape, dtype=torch.float32)
+    _native.corpus_index_suggest(text.ctypes.data, suffixes.ctypes.data, len(text), first.ctypes.data, vocab,
+                                 x.data_ptr(), x.shape[0], x.shape[1], bos, orders, samples, predicted.data_ptr(),
+                                 length.data_ptr(), share.data_ptr())
+    return predicted, length, share
 
 
 def corpus_index_exact_shares(text, suffixes, last, first, vocab, x, y, bos, orders, lowest, priors):

@@ -104,6 +104,45 @@ def test_a_match_table_starts_silent_and_learns_to_show_the_model_what_a_repeat_
     assert model(x[:, :-1], x[:, 1:]).item() < first   # the table alone has learned: no other weight moved
 
 
+def test_a_suggestions_row_names_the_suggested_token_the_length_of_its_context_and_its_share():
+    from gpt import SUGGESTION_LENGTHS, SUGGESTION_SHARES, suggestion_rows
+    predicted = torch.tensor([[7, 7, 7, -1, 7]])
+    length = torch.tensor([[1, 2, 6, 0, 16]], dtype=torch.int32)
+    share = torch.tensor([[0.1, 0.5, 0.74, 0.0, 1.0]])
+    rows, found = suggestion_rows(predicted, length, share)
+    assert found.tolist() == [[True, True, True, False, True]]
+    per_token = SUGGESTION_LENGTHS * SUGGESTION_SHARES
+    assert rows[0, 0] == 7 * per_token + 0 * SUGGESTION_SHARES + 0   # one token of context, under a quarter
+    assert rows[0, 1] == 7 * per_token + 1 * SUGGESTION_SHARES + 2   # two tokens, half
+    assert rows[0, 2] == 7 * per_token + 3 * SUGGESTION_SHARES + 2   # up to eight tokens, under three quarters
+    assert rows[0, 4] == 7 * per_token + 4 * SUGGESTION_SHARES + 3   # more than eight, all of them
+
+
+def test_a_suggestion_table_starts_silent_and_learns_to_follow_what_the_corpus_index_suggests():
+    from corpus_index import CorpusIndex
+    torch.manual_seed(0)
+    period = torch.randint(1, 64, (11,)).tolist()
+    corpus = CorpusIndex.of([0] + period * 4, 64, 0, samples=8)   # a corpus in which the period repeats
+    plain = GPT(GPTConfig(**CONFIG))
+    plain.init_weights()
+    model = GPT(GPTConfig(**CONFIG, index_suggestions=True))
+    model.init_weights()
+    missing, unexpected = model.load_state_dict(plain.state_dict(), strict=False)
+    assert missing == ["suggested.weight"] and not unexpected
+    x = torch.tensor([[0] + period * 4])[:, :40]
+    with pytest.raises(RuntimeError):
+        model(x)   # no corpus index to suggest
+    model.suggest = corpus.suggest
+    assert torch.allclose(model(x), plain(x), atol=1e-6)
+    table = RowAdagrad(model.suggested.weight, 0.1)
+    first = model(x[:, :-1], x[:, 1:]).item()
+    for _ in range(30):
+        model(x[:, :-1], x[:, 1:]).backward()
+        table.step()
+        model.zero_grad(set_to_none=True)
+    assert model(x[:, :-1], x[:, 1:]).item() < first   # the table alone has learned: no other weight moved
+
+
 def test_a_model_given_more_rows_of_its_tables_predicts_as_before_and_its_ngrams_can_then_come_apart():
     torch.manual_seed(0)
     small = GPT(GPTConfig(**CONFIG, ngram_orders=(2, 3), ngram_rows=128))
