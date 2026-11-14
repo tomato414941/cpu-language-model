@@ -11,8 +11,8 @@ import evaluation
 from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
 from helpers import MEMBERS, fetched, members_files
-from mixing import (as_one, components, corpus_index_predictions, evidence_mixer, gate_mixer, load_models, model_sets,
-                    online_mixer, only, predict_again, record, score_recording, side_by_side,
+from mixing import (as_one, components, corpus_index_predictions, dynamic_recording, evidence_mixer, gate_mixer,
+                    load_models, model_sets, online_mixer, only, predict_again, record, score_recording, side_by_side,
                     temperature_predictions, ungated, ways)
 from olmes import answer_reader, evaluate
 from parts import PARTS, Gate, Mixture, OnlineMixture, continuous_cache, continuous_caches
@@ -483,3 +483,38 @@ def test_the_reserves_recording_is_scored_by_the_tasks_and_the_text_that_the_res
     assert olmes_measure.read_selection(aside)[2]["qa:bpb"][0]["doc_id"] != \
         olmes_measure.read_selection(selection)[2]["qa:bpb"][0]["doc_id"]
     assert whole != aside
+
+
+def test_a_model_that_learns_while_it_reads_predicts_a_long_documents_later_rows_better_and_changes_nothing_else(
+        tmp_path):
+    selection = make_selection(tmp_path)
+    texts = members_files()
+    story = "the old lighthouse keeper counted seven gulls on the grey rocks every morning. "
+    texts["wikitext_103/val/val.jsonl.gz"] = [story * 4, "a short one"]   # a document of several rows, one of a row
+    artifact = fetched(tmp_path, texts)
+    mixture = small_mixture()
+    recording = record(mixture, encode, 0, selection, context=16, batch_tokens=40, suites=SUITES, sharpness=(5.0,),
+                       text=artifact, token_bytes=torch.tensor([0] + [1] * 63))
+    before = [parameter.detach().clone() for parameter in mixture.model.parameters()]
+    still = dynamic_recording(recording, mixture.model, encode, 0, selection, rate=0.0)
+    assert torch.allclose(still["log_probs"], recording["log_probs"], atol=1e-5)   # learning nothing changes nothing
+    learned = dynamic_recording(recording, mixture.model, encode, 0, selection, rate=0.03)
+    assert all(torch.equal(a, b) for a, b in zip(before, mixture.model.parameters()))   # the model is given back
+    assert torch.equal(learned["log_probs"][:, 1:], recording["log_probs"][:, 1:])   # the other predictors stay
+    long = sorted(recording["windows"]["paloma:wikitext_103/wikitext_103"].tolist())   # in the order of its rows
+    first, *later = [(offset, length) for _, offset, length, _ in long if length == 16][:6]
+    for values in (recording, learned):   # the first row is read before anything is learned
+        assert torch.equal(values["log_probs"][first[0]:first[0] + first[1], 0],
+                           recording["log_probs"][first[0]:first[0] + first[1], 0])
+    gained = sum(float(learned["log_probs"][at:at + n, 0].sum() - recording["log_probs"][at:at + n, 0].sum())
+                 for at, n in later)
+    assert gained > 0   # the story repeats: the later rows are predicted better once the earlier ones are learned
+    questions = torch.cat([torch.arange(offset, offset + length) for alias, kept in recording["windows"].items()
+                           if not alias.startswith("paloma:") for _, offset, length, _ in kept.tolist()])
+    assert torch.equal(learned["log_probs"][questions], recording["log_probs"][questions])
+    _, at, n, _ = long[-1]   # "a short one": a document of one row, from which a row at a time learns nothing
+    assert torch.equal(learned["log_probs"][at:at + n, 0], recording["log_probs"][at:at + n, 0])
+    pieces = dynamic_recording(recording, mixture.model, encode, 0, selection, rate=0.03, chunk=4)
+    assert torch.allclose(pieces["log_probs"][at:at + 4, 0], recording["log_probs"][at:at + 4, 0], atol=1e-5)
+    assert not torch.allclose(pieces["log_probs"][at + 4:at + n, 0], recording["log_probs"][at + 4:at + n, 0],
+                              atol=1e-5)   # in pieces of four positions, it learns from its own first four

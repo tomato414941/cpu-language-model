@@ -191,6 +191,30 @@ WEIGHTS = ("mkdir -p runs/{name}/points/stored results/{name} && cp {path} runs/
            "&& cp runs/{name}/points/stored/mixing-*.pt results/{name}/ && rm -rf runs/{name}")
 
 
+DYNAMIC = ("mkdir -p runs/{name}/points/stored results/{name} && cp {weights} runs/{name}/points/stored/scored.pt "
+           "&& cp {recording} runs/{name}/points/stored/mixing-{selection}.pt "
+           "&& .venv/bin/python -u mixing.py dynamic runs/{name}/points/stored --rates {rates}{chunk} "
+           "&& .venv/bin/python -u mixing.py models {models} --plain --scores results/{name}/dynamic-scores.json "
+           "> results/{name}/dynamic.txt "
+           "&& cp runs/{name}/points/stored/mixing-dynamic-*.pt results/{name}/ && rm -rf runs/{name}")
+
+
+def dynamic_steps(name, weights, recording, rates, chunk=None):
+    """One step that scores stored weights while they learn from what they read (mixing.py dynamic): from the point's
+    scored weights and its recording (paths of --files), a recording at each of the learning `rates` (after each
+    row, or after every `chunk` positions of one), scored beside the recording that they came from; the scores and
+    the new recordings come back."""
+    pieces = "" if chunk is None else f"-chunk{chunk}"
+    stored = f"runs/{name}/points/stored"
+    models = [f"static={stored}/mixing-{SELECTION}.pt"] + [
+        f"dynamic-{rate:g}{pieces}={stored}/mixing-dynamic-{rate:g}{pieces}-{SELECTION}.pt" for rate in rates]
+    return [{"name": name, "inputs": [weights, recording], "outputs": [f"results/{name}"],
+             "command": ["bash", "-c", DYNAMIC.format(
+                 name=name, weights=shlex.quote(weights), recording=shlex.quote(recording), selection=SELECTION,
+                 rates=" ".join(f"{rate:g}" for rate in rates), chunk="" if chunk is None else f" --chunk {chunk}",
+                 models=" ".join(models))]}]
+
+
 def weights_steps(weights, reserve=False):
     """One step for each of the stored weights, a (name, path): record them on the selection, or with `reserve` on
     the reserve instead, and bring the recording back."""
@@ -311,6 +335,14 @@ def main():
     parser.add_argument("--weights", nargs="+", metavar="NAME=PATH",
                         help="record these stored weights again (each a --file's PATH, a point's scored weights), "
                              "instead of running learn.py")
+    parser.add_argument("--dynamic", nargs=3, metavar=("NAME", "WEIGHTS", "RECORDING"),
+                        help="score stored weights while they learn from what they read: a point's scored weights "
+                             "and its recording (each a --file's PATH), at each of --rates, instead of running "
+                             "learn.py")
+    parser.add_argument("--rates", type=float, nargs="+", default=[1e-4, 3e-4, 1e-3],
+                        help="for --dynamic: the learning rates")
+    parser.add_argument("--chunk", type=int, default=None,
+                        help="for --dynamic: learn after every so many positions of a row (default: after each row)")
     parser.add_argument("--reserve", action="store_true",
                         help="record the reserve: each variant's last point on it as well, or the --weights on it "
                              "instead of the selection; with --configuration, score the reserve from its recordings")
@@ -340,6 +372,14 @@ def main():
         if missing:
             parser.error("no --file gives " + ", ".join(missing))
         sources = () if args.sources is None else sources  # nothing learns: no training data is read
+    elif args.dynamic:
+        if learn_args or args.variant or args.corpus_indexes or args.weights:
+            parser.error("--dynamic scores stored files alone")
+        steps, files = dynamic_steps(*args.dynamic, args.rates, args.chunk), stored
+        missing = [path for path in steps[0]["inputs"] if path not in {file["path"] for file in files}]
+        if missing:
+            parser.error("no --file gives " + ", ".join(missing))
+        sources = () if args.sources is None else sources  # nothing learns from the training data
     elif args.weights:
         if learn_args or args.variant or args.corpus_indexes:
             parser.error("--weights records stored files alone")

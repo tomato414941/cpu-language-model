@@ -27,6 +27,12 @@ parts and the corpus indexes) without the model.
     python mixing.py models base=FILE --beside WEB.pt WEB-2.pt CODE.pt CODE-2.pt --merge 2   # slices read as one
     python mixing.py models base=FILE --beside WEB.pt WEB-2.pt WIKI.pt --merge 2 1   # two slices of one, another whole
     python mixing.py temperatures POINT   # the model flattened and sharpened: POINT/beside-temperatures-SELECTION.pt
+    python mixing.py dynamic POINT --rates 1e-4 3e-4   # learning while reading: POINT/mixing-dynamic-RATE-SELECTION.pt
+
+`dynamic` is dynamic evaluation (Krause et al.): the model learns from Paloma's text while it reads it, each document
+from the model as it was, so that the later rows of a long document are predicted by a model fitted to the earlier
+ones (the rows are read apart, each without the text before it). Its recording is the point's, with the model's
+predictions of what learning could change made again; `models` scores it beside the recording that it came from.
 
 Other predictors keep their predictions of a recording's positions in the same form (part_predictions), and
 `score --beside` mixes those files' predictions in, each at a prior weight: beside the recording's predictors, or with
@@ -50,6 +56,7 @@ import evaluation
 from evaluation import ANSWERED, READ, SELECTION, TEXT, answered, improvement
 from evaluation import read as read_categories
 from olmes import SUITES
+from gpt import SPARSE
 from parts import continuous_caches, part_outputs
 from tokenizer import Tokenizer
 
@@ -182,6 +189,61 @@ def temperature_predictions(recording, model, temperatures, encode, bos, selecti
 
     values = predict_again(recording, predict, encode, bos, selection, **kwargs)
     return dict(names=[f"model at temperature {temperature:g}" for temperature in temperatures], log_probs=values)
+
+
+def dynamic_recording(recording, model, encode, bos, selection, rate, chunk=None):
+    """A recording as `recording`, with the model's predictions of Paloma's text made again while the model learns
+    from what it reads (dynamic evaluation). Each document is read from its start with the model's own weights, a
+    piece of `chunk` positions at a time (a row at a time if `chunk` is None), each piece predicted and then learned
+    from (an Adam step at `rate` on the model's dense weights; its sparse tables stay), so that the rest of the
+    document is predicted by a model fitted to what came before it; each document starts again from the model as it
+    was. Nothing is learned from what has not been predicted. The questions, and a document read in one piece, keep
+    the recording's values, which nothing learned could change."""
+    text = os.path.join(os.path.dirname(os.path.normpath(selection)), recording["text"])
+    column = recording["log_probs"][:, 0].clone()
+    named = list(model.named_parameters())
+    dense = [parameter for name, parameter in named if not name.startswith(SPARSE)]
+    flags = [parameter.requires_grad for _, parameter in named]
+    kept = [parameter.detach().clone() for parameter in dense]
+    for name, parameter in named:
+        parameter.requires_grad_(not name.startswith(SPARSE))
+    try:
+        for alias, rows in text_rows(text, encode, bos, recording["context"]):
+            windows = {index: (offset, length, first)
+                       for index, offset, length, first in recording["windows"][alias].tolist()}
+            starts = [index for index, (tokens, _) in enumerate(rows) if tokens[0] == bos] + [len(rows)]
+            for begin, end in zip(starts, starts[1:]):  # a document's rows, its first one opened by BOS
+                pieces = [(index, at, min(at + (chunk or windows[index][1]), windows[index][1]))
+                          for index in range(begin, end) for at in range(windows[index][2], windows[index][1],
+                                                                         chunk or windows[index][1])]
+                if len(pieces) < 2:
+                    continue
+                with torch.no_grad():
+                    for parameter, value in zip(dense, kept):
+                        parameter.copy_(value)
+                optimizer = torch.optim.Adam(dense, lr=rate)
+                for step, (index, start, stop) in enumerate(pieces):
+                    offset = windows[index][0]
+                    tokens = torch.as_tensor(rows[index][0])
+                    wanted = torch.full((1, stop), -1, dtype=torch.long)
+                    wanted[0, start:stop] = tokens[start + 1:stop + 1]
+                    with torch.enable_grad():
+                        losses = model(tokens[None, :stop], wanted, reduction="none").view(stop)[start:stop]
+                    column[offset + start:offset + stop] = -losses.detach().float()
+                    if step < len(pieces) - 1:  # the last piece teaches nothing that is read after it
+                        optimizer.zero_grad(set_to_none=True)
+                        losses.mean().backward()
+                        optimizer.step()
+    finally:
+        with torch.no_grad():
+            for parameter, value in zip(dense, kept):
+                parameter.copy_(value)
+        for (_, parameter), flag in zip(named, flags):
+            parameter.requires_grad_(flag)
+            parameter.grad = None
+    log_probs = recording["log_probs"].clone()
+    log_probs[:, 0] = column
+    return dict(recording, log_probs=log_probs)
 
 
 def recording_of(point, data="data", selection=None):
@@ -523,11 +585,16 @@ def model_sets(recordings, prior=0.7, mixers=False, saved=(), predictors=None, p
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("action", choices=["record", "corpus-index", "temperatures", "score", "models"])
+    parser.add_argument("action", choices=["record", "corpus-index", "temperatures", "dynamic", "score", "models"])
     parser.add_argument("point", nargs="+", help="the point; for models, the recordings to compare, as LABEL=FILE")
     parser.add_argument("--temperatures", type=float, nargs="+", default=[0.8, 0.9, 1.1, 1.25],
                         help="for temperatures: predict with the model's distribution at each of these")
     parser.add_argument("--selection", default=None, help=f"default: data/{SELECTION}")
+    parser.add_argument("--rates", type=float, nargs="+", default=[1e-4, 3e-4, 1e-3],
+                        help="for dynamic: the learning rates at which the model learns while it reads, a recording "
+                             "for each")
+    parser.add_argument("--chunk", type=int, default=None,
+                        help="for dynamic: learn after every so many positions of a row (default: after each row)")
     parser.add_argument("--reserve", action="store_true",
                         help="read the questions and the text that are kept aside instead (evaluation.RESERVE "
                              "and evaluation.TEXT_RESERVE in the data directory): at milestones alone")
@@ -633,6 +700,17 @@ def main():
         torch.save(temperature_predictions(recording, model, args.temperatures, tokenizer.encode, tokenizer.bos,
                                            selection), saved)
         print(f"predicted {saved}", flush=True)
+        return
+    if args.action == "dynamic":
+        from score import load_point
+        _, model, _, _, tokenizer = load_point(args.point, args.data, names=[])
+        for rate in args.rates:
+            start = time.time()
+            pieces = "" if args.chunk is None else f"-chunk{args.chunk}"
+            saved = os.path.join(args.point, f"mixing-dynamic-{rate:g}{pieces}-{named}.pt")
+            torch.save(dynamic_recording(recording, model, tokenizer.encode, tokenizer.bos, selection, rate,
+                                         args.chunk), saved)
+            print(f"recorded {saved} in {time.time() - start:.0f} s", flush=True)
         return
     if args.action == "corpus-index":
         tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))

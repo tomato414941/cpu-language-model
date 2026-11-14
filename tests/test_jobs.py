@@ -4,7 +4,7 @@ import subprocess
 import pytest
 
 from jobs import (INDEX_SOURCES, RECORDING, RESERVE_RECORDING, START, configuration_steps, corpus_index_steps,
-                  learn_steps, spec, variant_steps, weights_steps)
+                  dynamic_steps, learn_steps, spec, variant_steps, weights_steps)
 from evaluation import RESERVE, SELECTION
 
 
@@ -261,3 +261,29 @@ def test_stored_weights_are_recorded_again_on_the_selection_or_on_the_reserve(ma
     assert not (directory / "runs" / "base").exists()
     again, = weights_steps([("base", "in/base.pt")])
     assert "--reserve" not in again["command"][2]
+
+
+def test_stored_weights_are_scored_while_they_learn_from_what_they_read_beside_their_own_recording(machine):
+    directory, environment = machine
+    (directory / "in").mkdir()
+    (directory / "in" / "scored.pt").write_text("weights")
+    (directory / "in" / "recording.pt").write_text("recording")
+    step, = dynamic_steps("base", "in/scored.pt", "in/recording.pt", [1e-4, 3e-4], chunk=512)
+    assert (step["inputs"], step["outputs"]) == (["in/scored.pt", "in/recording.pt"], ["results/base"])
+    stored = "runs/base/points/stored"
+    (directory / stored).mkdir(parents=True)
+    for rate in ("0.0001", "0.0003"):   # what mixing.py dynamic leaves, which the fake python does not
+        (directory / stored / f"mixing-dynamic-{rate}-chunk512-{SELECTION}.pt").write_text("recording")
+    subprocess.run(step["command"], cwd=directory, env=environment, check=True)
+    assert (directory / "calls.txt").read_text().splitlines() == [
+        f"-u mixing.py dynamic {stored} --rates 0.0001 0.0003 --chunk 512",
+        f"-u mixing.py models static={stored}/mixing-{SELECTION}.pt "
+        f"dynamic-0.0001-chunk512={stored}/mixing-dynamic-0.0001-chunk512-{SELECTION}.pt "
+        f"dynamic-0.0003-chunk512={stored}/mixing-dynamic-0.0003-chunk512-{SELECTION}.pt "
+        "--plain --scores results/base/dynamic-scores.json"]
+    assert sorted(file.name for file in (directory / "results" / "base").iterdir()) == [
+        "dynamic.txt", f"mixing-dynamic-0.0001-chunk512-{SELECTION}.pt",
+        f"mixing-dynamic-0.0003-chunk512-{SELECTION}.pt"]
+    assert not (directory / "runs" / "base").exists()
+    whole, = dynamic_steps("base", "in/scored.pt", "in/recording.pt", [1e-3])
+    assert "--chunk" not in whole["command"][2] and "dynamic-0.001=" in whole["command"][2]
