@@ -67,17 +67,21 @@ def test_a_run_of_sliced_corpus_indexes_builds_each_sources_one_after_another_an
     (tmp_path / "point").mkdir()
     fake = tmp_path / ".venv" / "bin" / "python"
     fake.write_text('#!/bin/sh\necho "$@" >> calls.txt\n'
-                    'case "$2" in corpus_index.py) mkdir -p "$3"; echo "{}" > "$3/corpus_index.json";; '
+                    'case "$2" in corpus_index.py) shift 2; for directory in "$@"; do '
+                    '[ "$directory" = --take ] && break; mkdir -p "$directory"; '
+                    'echo "{}" > "$directory/corpus_index.json"; done;; '
                     'mixing.py) case "$3" in corpus-index) : > "point/corpus-index-$(basename "$6")-chosen.pt";; '
                     'esac;; esac\n')
     fake.chmod(0o755)
     subprocess.run(step["command"], cwd=tmp_path, check=True)
     calls = (tmp_path / "calls.txt").read_text().splitlines()
-    assert calls[0] == "-u corpus_index.py runs/corpus-index-fineweb-edu-800m --take fineweb-edu:800e6"
-    assert calls[2] == ("-u corpus_index.py runs/corpus-index-fineweb-edu-800m-2 --take fineweb-edu:800e6 "
-                        "--after runs/corpus-index-fineweb-edu-800m")
-    assert calls[4] == "-u corpus_index.py runs/corpus-index-cosmopedia-v2-800m --take cosmopedia-v2:800e6"
-    assert len(calls) == 21 and calls[-1].count("runs/corpus-index-") == 10   # side by side alone, not each alone
+    assert calls[0] == ("-u corpus_index.py runs/corpus-index-fineweb-edu-800m runs/corpus-index-fineweb-edu-800m-2 "
+                        "--take fineweb-edu:800e6")   # both slices from one reading of the source
+    assert calls[1:3] == ["-u mixing.py corpus-index point --corpus-indexes runs/corpus-index-fineweb-edu-800m",
+                          "-u mixing.py corpus-index point --corpus-indexes runs/corpus-index-fineweb-edu-800m-2"]
+    assert calls[3] == ("-u corpus_index.py runs/corpus-index-cosmopedia-v2-800m "
+                        "runs/corpus-index-cosmopedia-v2-800m-2 --take cosmopedia-v2:800e6")
+    assert len(calls) == 16 and calls[-1].count("runs/corpus-index-") == 10   # side by side alone, not each alone
     assert calls[-1].endswith("--priors 0.025 0.05")
     four, = corpus_index_steps([1600], slices=4)
     assert four["command"][2].count("runs/corpus-index-") == 21 and "--priors 0.0125 0.025 " in four["command"][2]

@@ -1,3 +1,4 @@
+import itertools
 import json
 import math
 import os
@@ -8,7 +9,7 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 
-from corpus_index import CorpusIndex, after, collect, processors
+from corpus_index import CorpusIndex, after, collect, corpora, processors
 from helpers import told
 
 BOS, VOCAB = 0, 6
@@ -177,6 +178,27 @@ def test_a_corpus_index_built_after_another_takes_the_documents_that_follow_it(t
     assert skips == {"finemath-4plus": 3}   # those it skipped and those it took; a source it does not hold: none
     text, taken = collect(tmp_path / "data", {"finemath-4plus": 100}, Words(), batch=2, skips=skips)
     assert text[::-1].tolist() == [BOS, 6, 6] and taken == {"finemath-4plus": dict(documents=1, tokens=3, skipped=3)}
+
+
+def test_corpora_one_after_another_hold_what_collecting_after_the_documents_of_those_before_would(
+        tmp_path, monkeypatch):
+    held = "7 7 7 7 7 7 7 7 7 7 7 7 7"
+    told(tmp_path, monkeypatch, paragraphs=[held])
+    for name, texts in (("finemath-4plus", ["1 2 3", held, "4 5", "1 1 1 1", "2"]),
+                        ("cosmopedia-v2", ["2 2", "3", "4 4", "5"])):
+        (tmp_path / name).mkdir()
+        pq.write_table(pa.table({"text": texts}), tmp_path / name / "train-0.parquet")
+    takes = {"finemath-4plus": 5, "cosmopedia-v2": 3}
+    together = list(itertools.islice(corpora(tmp_path, takes, Words(), batch=2), 4))
+    assert [text[::-1].tolist() for text, _ in together] == [
+        [BOS, 1, 2, 3, BOS, 2, 2], [BOS, 4, 5, BOS, 3], [BOS, 1, 1, 1, 1, BOS, 4, 4], [BOS, 2, BOS, 5]]
+    skips = {}
+    for text, taken in together:
+        alone, taken_alone = collect(tmp_path, takes, Words(), batch=2, skips=skips)
+        assert text.tolist() == alone.tolist() and taken == taken_alone
+        skips = {name: taken[name].get("skipped", 0) + taken[name]["documents"] for name in takes}
+    assert together[-1][1] == {"finemath-4plus": dict(documents=1, tokens=2, skipped=3),
+                               "cosmopedia-v2": dict(documents=1, tokens=2, skipped=3)}
 
 
 def test_processors_counts_those_that_the_process_is_kept_to():

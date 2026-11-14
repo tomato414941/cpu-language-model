@@ -9,6 +9,7 @@ infini-gram's.
     python corpus_index.py runs/corpus-index --take fineweb-edu:50e6 finemath-4plus:25e6 common-pile:25e6
     python corpus_index.py runs/later --take fineweb-edu:50e6:200000   # after the source's first 200,000 documents
     python corpus_index.py runs/next --take fineweb-edu:50e6 --after runs/corpus-index   # the documents after its
+    python corpus_index.py runs/first runs/second --take fineweb-edu:50e6   # the second after the first's documents
 
 indexes the first tokens of each source, whole documents in file order, each after a BOS: text.bin (the corpus
 reversed, uint16), suffixes.bin (its suffix array, int32) and corpus_index.json (what was taken). A corpus index that
@@ -127,25 +128,38 @@ def collect(data, takes, tokenizer, batch=1024, skips=None):
     """The first documents of each source in file order, after the first `skips[source]` of them, each after a BOS,
     for as long as they fit the source's count of tokens in `takes` ({source: tokens}). Returns the corpus reversed
     (uint16) and what was taken of each source."""
-    text = np.empty(int(sum(takes.values())), dtype=np.uint16)
-    end, taken = len(text), {}
-    for name, count in takes.items():
-        documents, used, read = source(data, name, workers=processors()), 0, 0
-        skipped = (skips or {}).get(name, 0)
-        texts = itertools.islice(documents.once(), skipped, None)
-        full = False
-        while not full:
-            chunk = [text_ for _, text_ in zip(range(batch), texts)]
-            if not chunk:
-                break
-            for tokens in tokenizer.encode(chunk, bos=True):
+    return next(corpora(data, takes, tokenizer, batch, skips))
+
+
+def corpora(data, takes, tokenizer, batch=1024, skips=None):
+    """Corpora one after another in the sources' documents, as many as are asked for: the first is collect's, and
+    each next one goes on from the document that did not fit the one before, as a corpus collected after it (`after`)
+    would, but without reading again the documents before it."""
+    passed, readers, waiting = dict(skips or {}), {}, {}
+    while True:
+        text = np.empty(int(sum(takes.values())), dtype=np.uint16)
+        end, taken = len(text), {}
+        for name, count in takes.items():
+            skipped, used, read = passed.get(name, 0), 0, 0
+            if name not in readers:
+                readers[name] = tokens_of(data, name, tokenizer, batch, skipped)
+            for tokens in itertools.chain([waiting.pop(name)] if name in waiting else [], readers[name]):
                 if used + len(tokens) > count:
-                    full = True
+                    waiting[name] = tokens
                     break
                 text[end - len(tokens):end] = tokens[::-1]
                 end, used, read = end - len(tokens), used + len(tokens), read + 1
-        taken[name] = dict(documents=read, tokens=used, **({"skipped": skipped} if skipped else {}))
-    return np.ascontiguousarray(text[end:]), taken
+            passed[name] = skipped + read
+            taken[name] = dict(documents=read, tokens=used, **({"skipped": skipped} if skipped else {}))
+        yield np.ascontiguousarray(text[end:]), taken
+
+
+def tokens_of(data, name, tokenizer, batch, skipped):
+    """The tokens of a source's documents in file order, each after a BOS, after the first `skipped` of them, read
+    and encoded `batch` documents at a time."""
+    texts = itertools.islice(source(data, name, workers=processors()).once(), skipped, None)
+    while chunk := list(itertools.islice(texts, batch)):
+        yield from tokenizer.encode(chunk, bos=True)
 
 
 def processors():
@@ -161,26 +175,32 @@ def after(directory, takes):
     return {name: taken[name].get("skipped", 0) + taken[name]["documents"] for name in takes if name in taken}
 
 
-def build(directory, data, takes, skips=None):
-    start = time.time()
+def build(directories, data, takes, skips=None):
+    """A corpus index in each directory, each of the documents after the one before (corpora)."""
     tokenizer = Tokenizer.load(os.path.join(data, "tokenizer"))
     tokenizer.threads = processors()
-    text, taken = collect(data, takes, tokenizer, skips=skips)
-    read = time.time()
-    suffixes = suffix_array(text)
-    os.makedirs(directory, exist_ok=True)
-    text.tofile(os.path.join(directory, "text.bin"))
-    suffixes.tofile(os.path.join(directory, "suffixes.bin"))
-    record = dict(tokens=len(text), sources=taken, read_seconds=round(read - start, 1),
-                  index_seconds=round(time.time() - read, 1))
-    with open(os.path.join(directory, "corpus_index.json"), "w") as file:
-        file.write(json.dumps(record, indent=2) + "\n")
-    print(json.dumps(record), flush=True)
+    texts = corpora(data, takes, tokenizer, skips=skips)
+    for directory in directories:
+        start = time.time()
+        text, taken = next(texts)
+        read = time.time()
+        suffixes = suffix_array(text)
+        os.makedirs(directory, exist_ok=True)
+        text.tofile(os.path.join(directory, "text.bin"))
+        suffixes.tofile(os.path.join(directory, "suffixes.bin"))
+        record = dict(tokens=len(text), sources=taken, read_seconds=round(read - start, 1),
+                      index_seconds=round(time.time() - read, 1))
+        with open(os.path.join(directory, "corpus_index.json"), "w") as file:
+            file.write(json.dumps(record, indent=2) + "\n")
+        print(json.dumps(record), flush=True)
+        del text, suffixes  # before the next corpus is read, so that one corpus's arrays are held at a time
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("directory")
+    parser.add_argument("directories", nargs="+", metavar="DIRECTORY",
+                        help="where to keep the corpus index; with several, one in each, each of the documents "
+                             "after the one before, the sources read once for them all")
     parser.add_argument("--take", nargs="+", required=True, metavar="SOURCE:TOKENS[:DOCUMENTS]",
                         help="how many tokens to index of each source, as fineweb-edu:50e6, and how many of its "
                              "first documents to skip before them, as fineweb-edu:50e6:200000")
@@ -193,7 +213,7 @@ def main():
     takes = {entry[0]: int(float(entry[1])) for entry in entries}
     skips = after(args.after, takes) if args.after else {}
     skips.update({entry[0]: int(float(entry[2])) for entry in entries if len(entry) > 2})
-    build(args.directory, args.data, takes, skips)
+    build(args.directories, args.data, takes, skips)
 
 
 if __name__ == "__main__":

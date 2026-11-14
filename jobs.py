@@ -75,16 +75,18 @@ RESERVE_RECORDING = f"point/mixing-{RESERVE}.pt"  # and a recording of the reser
 # Build a corpus index of each source and predict the recording's positions with it; then score the predictions, each
 # corpus index alone and all of them side by side. The scores come back, and each corpus index's predictions, which
 # can stand beside any models' recordings of the same positions later (mixing.py models --corpus-indexes).
-# With several slices, a source has as many corpus indexes of the size, each of the documents after the one before;
-# they are then scored side by side alone, not each by itself.
+# With several slices, a source has as many corpus indexes of the size, each of the documents after the one before,
+# built together from one reading of the source and kept on disk until each has predicted; they are then scored side
+# by side alone, not each by itself.
 ALONE = (" && .venv/bin/python -u mixing.py score point --corpus-indexes {corpus_indexes} "
          "--predictors 'corpus index 1 0.75' >> {scores}")
-MEASURE = ("mkdir -p results && for source in {sources}; do before=; for slice in {slices}; do "
-           "corpus_index=runs/corpus-index-$source-{size}m$slice; "
-           ".venv/bin/python -u corpus_index.py $corpus_index --take $source:{size}e6 $before "
-           "&& .venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index{reserve} "
+MEASURE = ("mkdir -p results && for source in {sources}; do these=; for slice in {slices}; do "
+           "these=\"$these runs/corpus-index-$source-{size}m$slice\"; done; "
+           ".venv/bin/python -u corpus_index.py $these --take $source:{size}e6 || exit 1; "
+           "for corpus_index in $these; do "
+           ".venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index{reserve} "
            "&& cat $corpus_index/corpus_index.json >> {scores} && rm -f $corpus_index/*.bin || exit 1; "
-           "before=\"--after $corpus_index\"; done; done{alone} "
+           "done; done{alone} "
            "&& .venv/bin/python -u mixing.py score point --corpus-indexes {corpus_indexes} --together "
            "--predictors 'corpus index 1 0.75' 'model+corpus index 2 0.75' --priors {priors} >> {scores} "
            "&& mkdir -p {predictions} && mv point/corpus-index-*.pt {predictions}/")
