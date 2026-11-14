@@ -88,7 +88,7 @@ MEASURE = ("mkdir -p results && for source in {sources}; do these=; for slice in
            ".venv/bin/python -u corpus_index.py $these --take $source:{size}e6 || exit 1; "
            "for corpus_index in $these; do "
            ".venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index{exact}{reserve} "
-           "&& cat $corpus_index/corpus_index.json >> {scores} && rm -f $corpus_index/*.bin || exit 1; "
+           "&& cat $corpus_index/corpus_index.json >> {scores}{keep} && rm -f $corpus_index/*.bin || exit 1; "
            "done; done{alone} "
            "&& .venv/bin/python -u mixing.py score point --corpus-indexes {corpus_indexes} --together "
            "--predictors 'corpus index 1 0.75' 'model+corpus index 2 0.75'{more} --priors {priors} >> {scores} "
@@ -130,13 +130,22 @@ def learn_steps(name, learn_args):
             {"name": "results", "command": ["bash", "-c", RESULTS.format(out=out)], "outputs": ["results"]}]
 
 
-def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES, exact=False):
+# What a corpus index keeps when it is kept (keep=True): its text, compressed, and what it took; the suffix array is
+# sorted again from the text when it is needed (corpus_index.py), so it is not kept.
+KEEP = (" && mkdir -p {texts}/$(basename $corpus_index) && zstd -q -3 -T0 $corpus_index/text.bin "
+        "-o {texts}/$(basename $corpus_index)/text.bin.zst && cp $corpus_index/corpus_index.json "
+        "{texts}/$(basename $corpus_index)/")
+
+
+def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES, exact=False, keep=False):
     """For each size in millions of tokens, measure on the recording a corpus index of that size of each source, and
     bring back the scores and each corpus index's predictions of the recording's positions. With `slices`, each
     source has that many corpus indexes of the size, one after another in its documents, every one a predictor of
     its own; side by side they are scored at 0.05 and at 0.1 for each source's slices together. With `reserve`, each
     corpus index predicts the positions of the reserve's recording too, and those predictions come back unscored.
-    With `exact`, the predictions also hold those of counting exactly (mixing.py corpus-index --exact)."""
+    With `exact`, the predictions also hold those of counting exactly (mixing.py corpus-index --exact). With `keep`,
+    each corpus index's text comes back too, compressed (KEEP), so that it can be indexed again without reading its
+    sources."""
     counting = " --exact" if exact else ""
     also = f" && .venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index --reserve{counting}" \
         if reserve else ""
@@ -149,12 +158,14 @@ def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES, ex
                                   for mark in marks)
         priors = "0.05" if slices == 1 else f"{0.05 / slices:g} {0.1 / slices:g}"
         alone = ALONE.format(corpus_indexes=corpus_indexes, scores=scores, more=more) if slices == 1 else ""
+        texts = f"results/corpus-index-texts-{size}m"
         steps.append({"name": f"corpus-indexes-{size}m", "inputs": [RECORDING] + [RESERVE_RECORDING] * reserve,
-                      "outputs": [scores, predictions],
+                      "outputs": [scores, predictions] + [texts] * keep,
                       "command": ["bash", "-c", MEASURE.format(
                           sources=" ".join(sources), size=size, scores=scores, predictions=predictions,
                           corpus_indexes=corpus_indexes, priors=priors, alone=alone, reserve=also, exact=counting,
-                          more=more, slices=" ".join(f"'{mark}'" for mark in marks))]})
+                          more=more, keep=KEEP.format(texts=texts) if keep else "",
+                          slices=" ".join(f"'{mark}'" for mark in marks))]})
     return steps
 
 
@@ -319,6 +330,8 @@ def main():
     parser.add_argument("--index-sources", nargs="+", default=list(INDEX_SOURCES), metavar="SOURCE",
                         help="for --corpus-indexes: the sources to index, each by itself (default: "
                              + " ".join(INDEX_SOURCES) + ")")
+    parser.add_argument("--keep", action="store_true",
+                        help="for --corpus-indexes: bring back each corpus index's text, compressed, to index again")
     parser.add_argument("--exact", action="store_true",
                         help="for --corpus-indexes: the predictions also hold those of counting exactly")
     parser.add_argument("--slices", type=int, default=1,
@@ -411,7 +424,7 @@ def main():
             parser.error("--corpus-indexes needs --recording, and takes no arguments of learn.py")
         key, sha256, size = args.recording
         steps = corpus_index_steps(args.corpus_indexes, args.slices, bool(args.reserve_recording),
-                                   args.index_sources, args.exact)
+                                   args.index_sources, args.exact, args.keep)
         files = [dict(path=RECORDING, key=key, sha256=sha256, bytes=int(size))]
         if args.reserve_recording:
             key, sha256, size = args.reserve_recording

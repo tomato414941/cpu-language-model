@@ -1,9 +1,10 @@
 import os
+import shutil
 import subprocess
 
 import pytest
 
-from jobs import (EXACT_PREDICTORS, INDEX_SOURCES, RECORDING, RESERVE_RECORDING, START, configuration_steps,
+from jobs import (EXACT_PREDICTORS, INDEX_SOURCES, KEEP, RECORDING, RESERVE_RECORDING, START, configuration_steps,
                   corpus_index_steps, dynamic_steps, learn_steps, spec, variant_steps, weights_steps)
 from evaluation import RESERVE, SELECTION
 from mixing import EXACT_SETTINGS
@@ -60,6 +61,23 @@ def test_a_run_of_corpus_indexes_measures_one_of_each_source_and_returns_the_sco
     kept = sorted(file.name for file in (tmp_path / "results" / "corpus-indexes-800m").iterdir())
     assert kept == sorted(f"corpus-index-corpus-index-{source}-800m-chosen.pt" for source in INDEX_SOURCES)
     assert not list((tmp_path / "point").iterdir())
+
+
+@pytest.mark.skipif(shutil.which("zstd") is None, reason="zstd compresses the kept texts")
+def test_a_kept_corpus_index_brings_back_its_text_compressed_and_what_it_took(tmp_path):
+    step, = corpus_index_steps([800], sources=("fineweb-edu",), keep=True)
+    assert step["outputs"][-1] == "results/corpus-index-texts-800m"
+    assert KEEP.format(texts="results/corpus-index-texts-800m") in step["command"][2]
+    corpus_index = tmp_path / "runs" / "corpus-index-fineweb-edu-800m"
+    corpus_index.mkdir(parents=True)
+    (corpus_index / "text.bin").write_bytes(bytes(range(16)))
+    (corpus_index / "corpus_index.json").write_text('{"tokens": 8}')
+    keep = KEEP.format(texts="results/corpus-index-texts-800m")
+    subprocess.run(["bash", "-c", f"corpus_index=runs/corpus-index-fineweb-edu-800m; true{keep}"], cwd=tmp_path,
+                   check=True)
+    kept = tmp_path / "results" / "corpus-index-texts-800m" / "corpus-index-fineweb-edu-800m"
+    text = subprocess.run(["zstd", "-dc", str(kept / "text.bin.zst")], capture_output=True, check=True).stdout
+    assert text == bytes(range(16)) and (kept / "corpus_index.json").read_text() == '{"tokens": 8}'
 
 
 def test_a_run_of_sliced_corpus_indexes_builds_each_sources_one_after_another_and_scores_all_side_by_side(tmp_path):
