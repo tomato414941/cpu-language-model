@@ -3,6 +3,7 @@ and deletes the server.
 
     python jobs.py runs-remote/NAME -- --model hybrid --ngram-orders 2 3 --until 2 --cooldown 0.1
     python jobs.py runs-remote/NAME --corpus-indexes 200 400 800 --recording KEY SHA256 BYTES --server-type cx53
+    python jobs.py runs-remote/NAME --corpus-indexes 1600 --slices 4 --first-slice 5 --skip fineweb-edu:5385440 ...
     python jobs.py runs-remote/NAME --start KEY SHA256 BYTES --variant base "--until 26 ..." --variant wide "..."
     python jobs.py runs-remote/NAME --server-type cpx42 --at-once --compare --variant base "..." --variant wide "..."
     python jobs.py runs-remote/NAME ... --compare base prose code --compare base web wiki code   # two comparisons
@@ -83,9 +84,10 @@ EXACT_PREDICTORS = ("exact corpus index 1 256", "exact corpus index 1 1024", "ex
                     "model+exact corpus index 1 256")
 ALONE = (" && .venv/bin/python -u mixing.py score point --corpus-indexes {corpus_indexes} "
          "--predictors 'corpus index 1 0.75'{more} >> {scores}")
-MEASURE = ("mkdir -p results && for source in {sources}; do these=; for slice in {slices}; do "
+# Each source may come as SOURCE:DOCUMENTS, to begin after so many of its documents.
+MEASURE = ("mkdir -p results && for take in {sources}; do source=${{take%%:*}}; these=; for slice in {slices}; do "
            "these=\"$these runs/corpus-index-$source-{size}m$slice\"; done; "
-           ".venv/bin/python -u corpus_index.py $these --take $source:{size}e6 || exit 1; "
+           ".venv/bin/python -u corpus_index.py $these --take $source:{size}e6${{take#$source}} || exit 1; "
            "for corpus_index in $these; do "
            ".venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index{exact}{reserve} "
            "&& cat $corpus_index/corpus_index.json >> {scores}{keep} && rm -f $corpus_index/*.bin || exit 1; "
@@ -137,7 +139,8 @@ KEEP = (" && mkdir -p {texts}/$(basename $corpus_index) && zstd -q -3 -T0 $corpu
         "{texts}/$(basename $corpus_index)/")
 
 
-def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES, exact=False, keep=False):
+def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES, exact=False, keep=False, skip=None,
+                       first=1):
     """For each size in millions of tokens, measure on the recording a corpus index of that size of each source, and
     bring back the scores and each corpus index's predictions of the recording's positions. With `slices`, each
     source has that many corpus indexes of the size, one after another in its documents, every one a predictor of
@@ -145,13 +148,15 @@ def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES, ex
     corpus index predicts the positions of the reserve's recording too, and those predictions come back unscored.
     With `exact`, the predictions also hold those of counting exactly (mixing.py corpus-index --exact). With `keep`,
     each corpus index's text comes back too, compressed (KEEP), so that it can be indexed again without reading its
-    sources."""
+    sources. With `skip` ({source: documents}), a source begins after so many of its documents, where earlier
+    slices of it ended, and its slices are numbered from `first` on, after theirs."""
+    skip = skip or {}
     counting = " --exact" if exact else ""
     also = f" && .venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index --reserve{counting}" \
         if reserve else ""
     more = "".join(f" '{name}'" for name in EXACT_PREDICTORS) if exact else ""
     steps = []
-    marks = [""] + [f"-{slice}" for slice in range(2, slices + 1)]
+    marks = ["" if slice == 1 else f"-{slice}" for slice in range(first, first + slices)]
     for size in sizes:
         scores, predictions = f"results/corpus-indexes-{size}m.txt", f"results/corpus-indexes-{size}m"
         corpus_indexes = " ".join(f"runs/corpus-index-{source}-{size}m{mark}" for source in sources
@@ -162,7 +167,9 @@ def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES, ex
         steps.append({"name": f"corpus-indexes-{size}m", "inputs": [RECORDING] + [RESERVE_RECORDING] * reserve,
                       "outputs": [scores, predictions] + [texts] * keep,
                       "command": ["bash", "-c", MEASURE.format(
-                          sources=" ".join(sources), size=size, scores=scores, predictions=predictions,
+                          sources=" ".join(f"{source}:{skip[source]}" if skip.get(source) else source
+                                           for source in sources),
+                          size=size, scores=scores, predictions=predictions,
                           corpus_indexes=corpus_indexes, priors=priors, alone=alone, reserve=also, exact=counting,
                           more=more, keep=KEEP.format(texts=texts) if keep else "",
                           slices=" ".join(f"'{mark}'" for mark in marks))]})
@@ -390,6 +397,12 @@ def main():
     parser.add_argument("--slices", type=int, default=1,
                         help="for --corpus-indexes: so many corpus indexes of each size for each source, one after "
                              "another in its documents (a corpus index holds at most 2^31 tokens)")
+    parser.add_argument("--skip", nargs="+", default=[], metavar="SOURCE:DOCUMENTS",
+                        help="for --corpus-indexes: begin a source after so many of its documents, where the slices "
+                             "that an earlier job built ended (the skipped and taken documents of their last "
+                             "corpus_index.json)")
+    parser.add_argument("--first-slice", type=int, default=1,
+                        help="for --corpus-indexes: number the slices from this one on, after an earlier job's")
     parser.add_argument("--recording", nargs=3, metavar=("KEY", "SHA256", "BYTES"),
                         help="the store's key of the point's recording that the corpus indexes are measured on")
     parser.add_argument("--variant", nargs=2, action="append", metavar=("NAME", "ARGUMENTS"),
@@ -487,8 +500,12 @@ def main():
         if not args.recording or learn_args:
             parser.error("--corpus-indexes needs --recording, and takes no arguments of learn.py")
         key, sha256, size = args.recording
+        skip = {source: int(float(documents)) for source, documents in (entry.split(":") for entry in args.skip)}
+        unknown = sorted(set(skip) - set(args.index_sources))
+        if unknown:
+            parser.error(f"--skip names sources that are not indexed: {' '.join(unknown)}")
         steps = corpus_index_steps(args.corpus_indexes, args.slices, bool(args.reserve_recording),
-                                   args.index_sources, args.exact, args.keep)
+                                   args.index_sources, args.exact, args.keep, skip, args.first_slice)
         files = [dict(path=RECORDING, key=key, sha256=sha256, bytes=int(size))]
         if args.reserve_recording:
             key, sha256, size = args.reserve_recording

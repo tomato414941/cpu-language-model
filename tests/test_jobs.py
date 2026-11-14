@@ -166,6 +166,35 @@ def test_a_run_of_sliced_corpus_indexes_builds_each_sources_one_after_another_an
     assert len(list((tmp_path / "results" / "corpus-indexes-800m").iterdir())) == 10
 
 
+def test_sliced_corpus_indexes_go_on_after_the_documents_that_earlier_slices_took_and_are_numbered_after_them(
+        tmp_path):
+    step, = corpus_index_steps([800], slices=2, sources=("fineweb-edu", "cosmopedia-v2"),
+                               skip={"fineweb-edu": 5385440, "cosmopedia-v2": 7108264}, first=5)
+    (tmp_path / ".venv" / "bin").mkdir(parents=True)
+    (tmp_path / "point").mkdir()
+    fake = tmp_path / ".venv" / "bin" / "python"
+    fake.write_text('#!/bin/sh\necho "$@" >> calls.txt\n'
+                    'case "$2" in corpus_index.py) shift 2; for directory in "$@"; do '
+                    '[ "$directory" = --take ] && break; mkdir -p "$directory"; '
+                    'echo "{}" > "$directory/corpus_index.json"; done;; '
+                    'mixing.py) case "$3" in corpus-index) : > "point/corpus-index-$(basename "$6")-chosen.pt";; '
+                    'esac;; esac\n')
+    fake.chmod(0o755)
+    subprocess.run(step["command"], cwd=tmp_path, check=True)
+    calls = (tmp_path / "calls.txt").read_text().splitlines()
+    assert calls[0] == ("-u corpus_index.py runs/corpus-index-fineweb-edu-800m-5 runs/corpus-index-fineweb-edu-800m-6 "
+                        "--take fineweb-edu:800e6:5385440")
+    assert calls[1:3] == ["-u mixing.py corpus-index point --corpus-indexes runs/corpus-index-fineweb-edu-800m-5",
+                          "-u mixing.py corpus-index point --corpus-indexes runs/corpus-index-fineweb-edu-800m-6"]
+    assert calls[3] == ("-u corpus_index.py runs/corpus-index-cosmopedia-v2-800m-5 "
+                        "runs/corpus-index-cosmopedia-v2-800m-6 --take cosmopedia-v2:800e6:7108264")
+    assert sorted(path.name for path in (tmp_path / "results" / "corpus-indexes-800m").iterdir()) == [
+        f"corpus-index-corpus-index-{source}-800m-{slice}-chosen.pt"
+        for source in ("cosmopedia-v2", "fineweb-edu") for slice in (5, 6)]
+    unskipped, = corpus_index_steps([800], sources=("fineweb-edu",), skip={"cosmopedia-v2": 7108264})
+    assert "for take in fineweb-edu; " in unskipped["command"][2]   # a source without a skip begins at its start
+
+
 def test_a_variant_learns_on_from_the_stored_checkpoint_and_its_last_point_is_measured(tmp_path):
     step, = variant_steps([("wide", ["--until", "26", "--corpus-indexes", "runs/later", "--points-only"])],
                           started=True)
@@ -331,7 +360,7 @@ def test_the_reserve_is_recorded_only_when_asked_and_corpus_indexes_then_predict
 def test_a_run_of_corpus_indexes_indexes_the_sources_that_it_is_given():
     step, = corpus_index_steps([400], sources=["wikipedia", "pes2o"])
     command = step["command"][2]
-    assert "for source in wikipedia pes2o;" in command and "fineweb-edu" not in command
+    assert "for take in wikipedia pes2o;" in command and "fineweb-edu" not in command
     assert command.count("runs/corpus-index-wikipedia-400m") == command.count("runs/corpus-index-pes2o-400m") == 2
 
 
