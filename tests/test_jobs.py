@@ -318,6 +318,13 @@ def test_a_configuration_is_scored_from_the_stores_recordings_with_the_saved_pre
     assert "--beside in/web.pt in/web-2.pt --merge 2 --rows" in sliced["command"][2]
     uneven, = configuration_steps(["base=in/base.pt"], ["in/web.pt", "in/web-2.pt", "in/wiki.pt"], merge=[2, 1])
     assert "--beside in/web.pt in/web-2.pt in/wiki.pt --merge 2 1 --rows" in uneven["command"][2]
+    # another grouping of the same files in a step of its own, with results of its own
+    grouped, = configuration_steps(["base=in/base.pt"], ["in/web.pt", "in/web-2.pt", "in/wiki.pt"], merge=[3],
+                                   name="configuration-2")
+    assert (grouped["name"], grouped["outputs"]) == ("configuration-2", [
+        "results/configuration-2.txt", "results/configuration-2-rows.json", "results/configuration-2-scores.json"])
+    assert grouped["command"][2].endswith("--merge 3 --rows results/configuration-2-rows.json "
+                                          "--scores results/configuration-2-scores.json > results/configuration-2.txt")
     held, = configuration_steps(["base=in/base.pt"], ["in/web.pt"], reserve=True)   # a milestone's check
     assert "models base=in/base.pt --beside in/web.pt --reserve --rows" in held["command"][2]
     assert "--reserve" not in sliced["command"][2]

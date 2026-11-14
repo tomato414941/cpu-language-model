@@ -221,16 +221,17 @@ def kept_files(record, names):
 
 # Several models' stored recordings side by side, and again with stored predictions beside them.
 CONFIGURATION = ("mkdir -p results && .venv/bin/python -u mixing.py models {models}{beside}{reserve} "
-                 "--rows results/configuration-rows.json --scores results/configuration-scores.json "
-                 "> results/configuration.txt")
+                 "--rows results/{name}-rows.json --scores results/{name}-scores.json > results/{name}.txt")
 
 
-def configuration_steps(models, beside=(), predictors=(), priors=(), merge=(1,), reserve=False, added=()):
+def configuration_steps(models, beside=(), predictors=(), priors=(), merge=(1,), reserve=False, added=(),
+                        name="configuration"):
     """One step that scores a configuration: the models' recordings (each LABEL=PATH) side by side, and with the
     saved predictions `beside` them (those of `predictors`, at each of `priors`; with `merge`, every so many in a
     row read as one corpus index's, or so many for each corpus index in turn). With `added`, also with each of those
     saved predictions added to them in turn, and with all of them: what each adds to the configuration. With
-    `reserve`, the recordings and the predictions are of the reserve, and it is scored. The step reads every path."""
+    `reserve`, the recordings and the predictions are of the reserve, and it is scored. The step reads every path;
+    `name` names it and its results (results/NAME.txt), so that one job may score several groupings of `beside`."""
     extra = ""
     if beside or added:
         extra = " --beside " + shlex.join(beside) if beside else ""
@@ -238,11 +239,10 @@ def configuration_steps(models, beside=(), predictors=(), priors=(), merge=(1,),
         extra += " --predictors " + shlex.join(predictors) if predictors else ""
         extra += " --priors " + " ".join(f"{prior:g}" for prior in priors) if priors else ""
         extra += " --merge " + " ".join(map(str, merge)) if list(merge) != [1] else ""
-    return [{"name": "configuration",
+    return [{"name": name,
              "inputs": [entry.split("=", 1)[1] for entry in models] + list(beside) + list(added),
-             "outputs": ["results/configuration.txt", "results/configuration-rows.json",
-                         "results/configuration-scores.json"],
-             "command": ["bash", "-c", CONFIGURATION.format(models=shlex.join(models), beside=extra,
+             "outputs": [f"results/{name}.txt", f"results/{name}-rows.json", f"results/{name}-scores.json"],
+             "command": ["bash", "-c", CONFIGURATION.format(models=shlex.join(models), beside=extra, name=name,
                                                             reserve=" --reserve" if reserve else "")]}]
 
 
@@ -426,9 +426,11 @@ def main():
                         help="for --configuration: the saved predictions' predictors to score")
     parser.add_argument("--priors", type=float, nargs="+", default=[0.05],
                         help="for --configuration: the prior weights to score each saved prediction at")
-    parser.add_argument("--merge", type=int, nargs="+", default=[1], metavar="SLICES",
+    parser.add_argument("--merge", type=int, nargs="+", action="append", default=None, metavar="SLICES",
                         help="for --configuration: every so many of --beside in a row are slices of one corpus "
-                             "index, read as one; several numbers give each corpus index's slices in turn")
+                             "index, read as one; several numbers give each corpus index's slices in turn; given "
+                             "again, the configuration is scored again under each grouping, in a step of its own "
+                             "(results/configuration-2.txt, ...)")
     parser.add_argument("--weights", nargs="+", metavar="NAME=PATH",
                         help="record these stored weights again (each a --file's PATH, a point's scored weights), "
                              "instead of running learn.py")
@@ -466,8 +468,11 @@ def main():
     if args.configuration:
         if learn_args or args.variant or args.corpus_indexes:
             parser.error("--configuration scores stored files alone")
-        steps, files = configuration_steps(args.configuration, args.beside, args.predictors, args.priors,
-                                           args.merge, args.reserve, args.added), stored
+        files = stored
+        steps = [step for number, merge in enumerate(args.merge or [[1]], 1)
+                 for step in configuration_steps(args.configuration, args.beside, args.predictors, args.priors, merge,
+                                                 args.reserve, args.added,
+                                                 "configuration" if number == 1 else f"configuration-{number}")]
         missing = [path for path in steps[0]["inputs"] if path not in {file["path"] for file in files}]
         if missing:
             parser.error("no --file gives " + ", ".join(missing))
