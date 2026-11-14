@@ -28,11 +28,14 @@ parts and the corpus indexes) without the model.
     python mixing.py models base=FILE --beside WEB.pt WEB-2.pt WIKI.pt --merge 2 1   # two slices of one, another whole
     python mixing.py temperatures POINT   # the model flattened and sharpened: POINT/beside-temperatures-SELECTION.pt
     python mixing.py dynamic POINT --rates 1e-4 3e-4   # learning while reading: POINT/mixing-dynamic-RATE-SELECTION.pt
+    python mixing.py remember POINT --memory 8192   # caches that remember earlier rows: POINT/mixing-remember-*.pt
 
 `dynamic` is dynamic evaluation (Krause et al.): the model learns from Paloma's text while it reads it, each document
 from the model as it was, so that the later rows of a long document are predicted by a model fitted to the earlier
 ones (the rows are read apart, each without the text before it). Its recording is the point's, with the model's
 predictions of what learning could change made again; `models` scores it beside the recording that it came from.
+`remember` carries a document across its rows without learning: the continuous caches of a row remember the hidden
+states of the document's earlier rows.
 
 Other predictors keep their predictions of a recording's positions in the same form (part_predictions), and
 `score --beside` mixes those files' predictions in, each at a prior weight: beside the recording's predictors, or with
@@ -47,6 +50,7 @@ import time
 import numpy as np
 import olmes_measure
 import torch
+import torch.nn.functional as F
 from language_model_evaluation.paloma import ALIAS, bits_per_byte
 from language_model_evaluation.paloma import rows as text_rows
 
@@ -57,7 +61,7 @@ from evaluation import ANSWERED, READ, SELECTION, TEXT, answered, improvement
 from evaluation import read as read_categories
 from olmes import SUITES
 from gpt import SPARSE
-from parts import continuous_caches, part_outputs
+from parts import continuous_caches, part_outputs, remembering_caches
 from tokenizer import Tokenizer
 
 
@@ -211,11 +215,10 @@ def dynamic_recording(recording, model, encode, bos, selection, rate, chunk=None
         for alias, rows in text_rows(text, encode, bos, recording["context"]):
             windows = {index: (offset, length, first)
                        for index, offset, length, first in recording["windows"][alias].tolist()}
-            starts = [index for index, (tokens, _) in enumerate(rows) if tokens[0] == bos] + [len(rows)]
-            for begin, end in zip(starts, starts[1:]):  # a document's rows, its first one opened by BOS
+            for document in documents_of(rows, bos):
                 pieces = [(index, at, min(at + (chunk or windows[index][1]), windows[index][1]))
-                          for index in range(begin, end) for at in range(windows[index][2], windows[index][1],
-                                                                         chunk or windows[index][1])]
+                          for index in document for at in range(windows[index][2], windows[index][1],
+                                                                chunk or windows[index][1])]
                 if len(pieces) < 2:
                     continue
                 with torch.no_grad():
@@ -243,6 +246,46 @@ def dynamic_recording(recording, model, encode, bos, selection, rate, chunk=None
             parameter.grad = None
     log_probs = recording["log_probs"].clone()
     log_probs[:, 0] = column
+    return dict(recording, log_probs=log_probs)
+
+
+def documents_of(rows, bos):
+    """The rows of each document of a domain's rows, which follow one another, each document's first one opened by
+    BOS: [range of row indices]."""
+    starts = [index for index, (tokens, _) in enumerate(rows) if tokens[0] == bos] + [len(rows)]
+    return [range(begin, end) for begin, end in zip(starts, starts[1:])]
+
+
+@torch.no_grad()
+def remembering_recording(recording, model, encode, bos, selection, memory=8192):
+    """A recording as `recording`, with its continuous caches of Paloma's text made again so that they remember the
+    rows of the same document read before (the rows are read apart, each without the text before it): a row's cache
+    weighs, beside the row's own earlier positions, the last `memory` positions of the document before the row (their
+    final hidden states and the tokens that followed them). The model's predictions stay, and so do the questions and
+    a document read in one row."""
+    text = os.path.join(os.path.dirname(os.path.normpath(selection)), recording["text"])
+    columns = [at for at, name in enumerate(recording["names"]) if name.startswith("continuous cache ")]
+    sharpness = [float(recording["names"][at].removeprefix("continuous cache ")) for at in columns]
+    log_probs = recording["log_probs"].clone()
+    vocab = model.config.vocab_size
+    for alias, rows in text_rows(text, encode, bos, recording["context"]):
+        windows = {index: (offset, length, first)
+                   for index, offset, length, first in recording["windows"][alias].tolist()}
+        for document in documents_of(rows, bos):
+            if len(document) < 2:
+                continue
+            kept, remembered = torch.zeros(0, model.config.n_embd), torch.zeros(0, dtype=torch.long)
+            for index in document:
+                offset, length, first = windows[index]
+                tokens = torch.as_tensor(rows[index][0])
+                inputs, following = tokens[None, :length], tokens[1:length + 1].clone()
+                following[:first] = -1
+                _, hidden = model(inputs, following[None], reduction="none", hidden=True)
+                caches = remembering_caches(hidden[0], following, kept, remembered, sharpness, vocab)
+                for at, values in zip(columns, caches):
+                    log_probs[offset + first:offset + length, at] = values[first:].float()
+                kept = torch.cat([kept, F.normalize(hidden[0].float(), dim=-1)])[-memory:]
+                remembered = torch.cat([remembered, following])[-memory:]
     return dict(recording, log_probs=log_probs)
 
 
@@ -585,7 +628,8 @@ def model_sets(recordings, prior=0.7, mixers=False, saved=(), predictors=None, p
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("action", choices=["record", "corpus-index", "temperatures", "dynamic", "score", "models"])
+    parser.add_argument("action", choices=["record", "corpus-index", "temperatures", "dynamic", "remember", "score",
+                                           "models"])
     parser.add_argument("point", nargs="+", help="the point; for models, the recordings to compare, as LABEL=FILE")
     parser.add_argument("--temperatures", type=float, nargs="+", default=[0.8, 0.9, 1.1, 1.25],
                         help="for temperatures: predict with the model's distribution at each of these")
@@ -595,6 +639,8 @@ def main():
                              "for each")
     parser.add_argument("--chunk", type=int, default=None,
                         help="for dynamic: learn after every so many positions of a row (default: after each row)")
+    parser.add_argument("--memory", type=int, default=8192,
+                        help="for remember: how many of a document's positions before a row its caches remember")
     parser.add_argument("--reserve", action="store_true",
                         help="read the questions and the text that are kept aside instead (evaluation.RESERVE "
                              "and evaluation.TEXT_RESERVE in the data directory): at milestones alone")
@@ -711,6 +757,15 @@ def main():
             torch.save(dynamic_recording(recording, model, tokenizer.encode, tokenizer.bos, selection, rate,
                                          args.chunk), saved)
             print(f"recorded {saved} in {time.time() - start:.0f} s", flush=True)
+        return
+    if args.action == "remember":
+        from score import load_point
+        _, model, _, _, tokenizer = load_point(args.point, args.data, names=[])
+        start = time.time()
+        saved = os.path.join(args.point, f"mixing-remember-{args.memory}-{named}.pt")
+        torch.save(remembering_recording(recording, model, tokenizer.encode, tokenizer.bos, selection, args.memory),
+                   saved)
+        print(f"recorded {saved} in {time.time() - start:.0f} s", flush=True)
         return
     if args.action == "corpus-index":
         tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))

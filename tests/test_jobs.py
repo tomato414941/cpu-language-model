@@ -287,3 +287,8 @@ def test_stored_weights_are_scored_while_they_learn_from_what_they_read_beside_t
     assert not (directory / "runs" / "base").exists()
     whole, = dynamic_steps("base", "in/scored.pt", "in/recording.pt", [1e-3])
     assert "--chunk" not in whole["command"][2] and "dynamic-0.001=" in whole["command"][2]
+    assert "remember" not in whole["command"][2]
+    remembering, = dynamic_steps("base", "in/scored.pt", "in/recording.pt", [1e-3], memory=4096)
+    assert f"mixing.py remember {stored} --memory 4096 &&" in remembering["command"][2]
+    assert f"remember-4096={stored}/mixing-remember-4096-{SELECTION}.pt --plain" in remembering["command"][2]
+    assert f"cp {stored}/mixing-dynamic-*.pt {stored}/mixing-remember-*.pt results/base/" in remembering["command"][2]

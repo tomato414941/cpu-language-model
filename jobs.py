@@ -193,26 +193,31 @@ WEIGHTS = ("mkdir -p runs/{name}/points/stored results/{name} && cp {path} runs/
 
 DYNAMIC = ("mkdir -p runs/{name}/points/stored results/{name} && cp {weights} runs/{name}/points/stored/scored.pt "
            "&& cp {recording} runs/{name}/points/stored/mixing-{selection}.pt "
-           "&& .venv/bin/python -u mixing.py dynamic runs/{name}/points/stored --rates {rates}{chunk} "
+           "&& .venv/bin/python -u mixing.py dynamic runs/{name}/points/stored --rates {rates}{chunk}{remember} "
            "&& .venv/bin/python -u mixing.py models {models} --plain --scores results/{name}/dynamic-scores.json "
            "> results/{name}/dynamic.txt "
-           "&& cp runs/{name}/points/stored/mixing-dynamic-*.pt results/{name}/ && rm -rf runs/{name}")
+           "&& cp runs/{name}/points/stored/mixing-dynamic-*.pt {kept}results/{name}/ && rm -rf runs/{name}")
 
 
-def dynamic_steps(name, weights, recording, rates, chunk=None):
+def dynamic_steps(name, weights, recording, rates, chunk=None, memory=None):
     """One step that scores stored weights while they learn from what they read (mixing.py dynamic): from the point's
     scored weights and its recording (paths of --files), a recording at each of the learning `rates` (after each
-    row, or after every `chunk` positions of one), scored beside the recording that they came from; the scores and
-    the new recordings come back."""
+    row, or after every `chunk` positions of one), and with `memory` one whose caches remember that many positions
+    of a document's earlier rows (mixing.py remember), scored beside the recording that they came from; the scores
+    and the new recordings come back."""
     pieces = "" if chunk is None else f"-chunk{chunk}"
     stored = f"runs/{name}/points/stored"
     models = [f"static={stored}/mixing-{SELECTION}.pt"] + [
         f"dynamic-{rate:g}{pieces}={stored}/mixing-dynamic-{rate:g}{pieces}-{SELECTION}.pt" for rate in rates]
+    if memory:
+        models.append(f"remember-{memory}={stored}/mixing-remember-{memory}-{SELECTION}.pt")
+    remember = (f" && .venv/bin/python -u mixing.py remember {stored} --memory {memory}" if memory else "")
     return [{"name": name, "inputs": [weights, recording], "outputs": [f"results/{name}"],
              "command": ["bash", "-c", DYNAMIC.format(
                  name=name, weights=shlex.quote(weights), recording=shlex.quote(recording), selection=SELECTION,
                  rates=" ".join(f"{rate:g}" for rate in rates), chunk="" if chunk is None else f" --chunk {chunk}",
-                 models=" ".join(models))]}]
+                 remember=remember, models=" ".join(models),
+                 kept=f"{stored}/mixing-remember-*.pt " if memory else "")]}]
 
 
 def weights_steps(weights, reserve=False):
@@ -343,6 +348,9 @@ def main():
                         help="for --dynamic: the learning rates")
     parser.add_argument("--chunk", type=int, default=None,
                         help="for --dynamic: learn after every so many positions of a row (default: after each row)")
+    parser.add_argument("--memory", type=int, default=None,
+                        help="for --dynamic: also score caches that remember so many positions of a document's "
+                             "earlier rows")
     parser.add_argument("--reserve", action="store_true",
                         help="record the reserve: each variant's last point on it as well, or the --weights on it "
                              "instead of the selection; with --configuration, score the reserve from its recordings")
@@ -375,7 +383,7 @@ def main():
     elif args.dynamic:
         if learn_args or args.variant or args.corpus_indexes or args.weights:
             parser.error("--dynamic scores stored files alone")
-        steps, files = dynamic_steps(*args.dynamic, args.rates, args.chunk), stored
+        steps, files = dynamic_steps(*args.dynamic, args.rates, args.chunk, args.memory), stored
         missing = [path for path in steps[0]["inputs"] if path not in {file["path"] for file in files}]
         if missing:
             parser.error("no --file gives " + ", ".join(missing))

@@ -12,10 +12,10 @@ from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
 from helpers import MEMBERS, fetched, members_files
 from mixing import (as_one, components, corpus_index_predictions, dynamic_recording, evidence_mixer, gate_mixer,
-                    load_models, model_sets, online_mixer, only, predict_again, record, score_recording, side_by_side,
-                    temperature_predictions, ungated, ways)
+                    load_models, model_sets, online_mixer, only, predict_again, record, remembering_recording,
+                    score_recording, side_by_side, temperature_predictions, ungated, ways)
 from olmes import answer_reader, evaluate
-from parts import PARTS, Gate, Mixture, OnlineMixture, continuous_cache, continuous_caches
+from parts import PARTS, Gate, Mixture, OnlineMixture, continuous_cache, continuous_caches, remembering_caches
 from test_olmes import make_selection
 
 SUITES = {"test:bpb": "bpb"}
@@ -518,3 +518,41 @@ def test_a_model_that_learns_while_it_reads_predicts_a_long_documents_later_rows
     assert torch.allclose(pieces["log_probs"][at:at + 4, 0], recording["log_probs"][at:at + 4, 0], atol=1e-5)
     assert not torch.allclose(pieces["log_probs"][at + 4:at + n, 0], recording["log_probs"][at + 4:at + n, 0],
                               atol=1e-5)   # in pieces of four positions, it learns from its own first four
+
+
+def test_caches_that_remember_nothing_are_the_rows_own_and_remembered_positions_count_like_earlier_ones():
+    torch.manual_seed(0)
+    hidden, following = torch.randn(1, 12, 8), torch.randint(0, 5, (1, 12))
+    following[0, 3] = -1
+    own = continuous_caches(hidden, following, [5.0, 20.0], 5)
+    alone = remembering_caches(hidden[0], following[0], torch.zeros(0, 8), torch.zeros(0, dtype=torch.long),
+                               [5.0, 20.0], 5)
+    assert all(torch.allclose(a[0], b, atol=1e-6) for a, b in zip(own, alone))
+    # the row's first half remembered: the second half's caches see it as they saw their own earlier positions
+    unit = torch.nn.functional.normalize(hidden[0, :6], dim=-1)
+    later = remembering_caches(hidden[0, 6:], following[0, 6:], unit, following[0, :6], [5.0, 20.0], 5)
+    assert all(torch.allclose(a[0, 6:], b, atol=1e-6) for a, b in zip(own, later))
+
+
+def test_caches_that_remember_a_documents_earlier_rows_predict_its_later_rows_better_and_change_nothing_else(tmp_path):
+    selection = make_selection(tmp_path)
+    texts = members_files()
+    story = "the old lighthouse keeper counted seven gulls on the grey rocks every morning. "
+    texts["wikitext_103/val/val.jsonl.gz"] = [story * 4, "a short one"]
+    artifact = fetched(tmp_path, texts)
+    mixture = small_mixture()
+    recording = record(mixture, encode, 0, selection, context=16, batch_tokens=40, suites=SUITES, sharpness=(5.0,),
+                       text=artifact, token_bytes=torch.tensor([0] + [1] * 63))
+    remembered = remembering_recording(recording, mixture.model, encode, 0, selection, memory=64)
+    cache = recording["names"].index("continuous cache 5")
+    others = [at for at in range(recording["log_probs"].shape[1]) if at != cache]
+    assert torch.equal(remembered["log_probs"][:, others], recording["log_probs"][:, others])
+    long = sorted(recording["windows"]["paloma:wikitext_103/wikitext_103"].tolist())
+    (_, first, n, _), *later = long[:6]
+    assert torch.allclose(remembered["log_probs"][first:first + n, cache], recording["log_probs"][first:first + n, cache],
+                          atol=1e-5)   # the first row has nothing before it
+    gained = sum(float(remembered["log_probs"][at:at + n, cache].sum() - recording["log_probs"][at:at + n, cache].sum())
+                 for _, at, n, _ in later)
+    assert gained > 0   # the story repeats: what the earlier rows saw follow is found again
+    _, at, n, _ = long[-1]   # a document of one row is as it was
+    assert torch.equal(remembered["log_probs"][at:at + n], recording["log_probs"][at:at + n])
