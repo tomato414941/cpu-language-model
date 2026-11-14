@@ -52,6 +52,11 @@ def main():
     parser.add_argument("point", nargs="?", help="for predict: the point whose recording to predict")
     parser.add_argument("--take", nargs="+", metavar="SOURCE:TOKENS", help="how many tokens to count of each source")
     parser.add_argument("--length", type=int, default=2048, help="the rows' length in tokens while counting")
+    parser.add_argument("--parts", nargs="+", default=list(NAMES), choices=NAMES,
+                        help="for predict: the parts that predict (default: all)")
+    parser.add_argument("--batch-tokens", type=int, default=1 << 14,
+                        help="for predict: about so many tokens at a time (the document cache holds a row's every "
+                             "pair of positions)")
     parser.add_argument("--data", default="data")
     parser.add_argument("--selection", default=None)
     args = parser.parse_args()
@@ -73,8 +78,9 @@ def main():
     from mixing import part_predictions, recording_of
     recording, selection, named = recording_of(args.point, args.data, args.selection)
     states = torch.load(os.path.join(args.directory, "counted.pt"))
-    predictions = part_predictions(recording, made(tokenizer.vocab, tokenizer.bos, states), tokenizer.encode,
-                                   tokenizer.bos, selection)
+    parts = [part for part in made(tokenizer.vocab, tokenizer.bos, states) if part.name in args.parts]
+    predictions = part_predictions(recording, parts, tokenizer.encode, tokenizer.bos, selection,
+                                   batch_tokens=args.batch_tokens)
     label = os.path.basename(os.path.normpath(args.directory))
     path = os.path.join(args.point, f"beside-{label}-{named}.pt")
     torch.save(predictions, path)

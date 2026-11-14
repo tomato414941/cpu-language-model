@@ -301,16 +301,17 @@ def recording_of(point, data="data", selection=None):
     return torch.load(os.path.join(point, f"mixing-{named}.pt"), weights_only=False), selection, named
 
 
-def part_predictions(recording, parts, encode, bos, selection, suites=SUITES):
+def part_predictions(recording, parts, encode, bos, selection, suites=SUITES, batch_tokens=1 << 16):
     """The predictions of `parts` (anything with a name, features and target_log_probs) at a recording's positions,
-    and their features there: names, (N, parts) and (N, all their features)."""
+    and their features there: names, (N, parts) and (N, all their features). They predict about `batch_tokens`
+    tokens at a time."""
 
     def predict(inputs, targets, model):
         outputs = [part.target_log_probs(inputs, targets) for part in parts]
         return torch.cat([torch.stack([log_probs for log_probs, _ in outputs], -1)]
                          + [features for _, features in outputs], -1)
 
-    values = predict_again(recording, predict, encode, bos, selection, batch_tokens=1 << 16, suites=suites)
+    values = predict_again(recording, predict, encode, bos, selection, batch_tokens=batch_tokens, suites=suites)
     return dict(names=[part.name for part in parts], log_probs=values[:, :len(parts)].clone(),
                 features=values[:, len(parts):].clone())
 
