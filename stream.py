@@ -25,7 +25,7 @@ import torch
 from language_model_evaluation import overlap
 
 import evaluation
-from sources import COMMON_PILE_TEXT, HELD_OUT
+from sources import COMMON_PILE_TEXT, HELD_OUT, MORE_COMMON_PILE
 
 
 def read_parquet(path):
@@ -39,6 +39,7 @@ def read_parquet(path):
 JSON_LINES = {"common-pile": "stack-edu-*.json.gz", "wikipedia": "wikimedia-*.json.gz", "pes2o": "peS2o-*.json.gz",
               "stackexchange": "stackexchange-dolma-*.json.gz", "project-gutenberg": "project_gutenberg-dolma-*.json.gz",
               "news": "news-dolma-*.json.gz", "cccc": "dolma-cccc-filtered-*.json.gz"}
+JSON_LINES.update({name: "*.json.gz" for name in MORE_COMMON_PILE})  # a directory of their own holds their files
 PIECE = 16_000
 
 

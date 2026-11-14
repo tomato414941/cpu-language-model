@@ -8,9 +8,12 @@ Mixtral). FineWeb-Edu's last shard is held out: it only monitors training and is
 For the kinds of text that a configuration is judged to read (evaluation.py), six more of the Common Pile's filtered
 sets, each document under its own open license or in the public domain: Wikipedia's articles (the files of
 wikimedia_filtered that hold Wikipedia), papers (peS2o), Stack Exchange's questions and answers, Project Gutenberg's
-books, news under Creative Commons licenses, and web pages under them (cccc). Their files hold the documents in the
-order of where they come from (a site after another, a book's number, a crawl's date), so the files that --files
-asks for are taken at even steps through a set, not from its start.
+books, news under Creative Commons licenses, and web pages under them (cccc). The rest of the Common Pile's filtered
+sets are allowed too (MORE_COMMON_PILE: papers' abstracts and full texts from arXiv and PubMed, case law, patents,
+government publications and regulations, books of libraries and open publishers, transcripts, wikis, chats, code's
+web pages and more), each document under its own open license or in the public domain. Their files hold the
+documents in the order of where they come from (a site after another, a book's number, a crawl's date), so the files
+that --files asks for are taken at even steps through a set, not from its start.
 
     python sources.py fineweb-edu --files 20      # the first 20 shards, and the held-out one
     python sources.py finemath-4plus --files 4
@@ -74,7 +77,51 @@ SOURCES.update({
     "cccc": dict(COMMON_PILE, repository="common-pile/cccc_filtered",
                  revision="03a3de5713a0bb23267d26724346508af0f25327", pattern=r"dolma-cccc-filtered-\d+\.json\.gz"),
 })
-COMMON_PILE_TEXT = ("wikipedia", "pes2o", "stackexchange", "project-gutenberg", "news", "cccc")
+# The rest of the Common Pile's filtered sets, all of them allowed: for corpus indexes above all, which hold far more
+# text than a run reads. Of wikimedia's files, the others than Wikipedia's (wikimedia-other).
+MORE_COMMON_PILE = {
+    "arxiv-abstracts": ("arxiv_abstracts_filtered", "dc1ceab4755eb037ec61e49cf1350dab7ceee6e7",
+                        r"arxiv-abstracts-dolma-\d+\.json\.gz"),
+    "arxiv-papers": ("arxiv_papers_filtered", "033cf7f53f9b348deec868c1a5a48484f3ee9e52",
+                     r"arxiv-papers-\d+\.json\.gz"),
+    "biodiversity": ("biodiversity_heritage_library_filtered", "0486ed637d0d7aaff264bc77fe21a7444e0215cd",
+                     r"biodiversity-heritage-library-\d+\.json\.gz"),
+    "caselaw": ("caselaw_access_project_filtered", "50e1961a5ed8fdddcee64c9e66e1338de8953b63",
+                r"CAP-Dolma-\d+\.json\.gz"),
+    "data-provenance": ("data_provenance_initiative_filtered", "8f5afcf585e4618ff12f5b6d49cb5242faf5afbd",
+                        r"dpi-common-pile-\d+\.json\.gz"),
+    "doab": ("doab_filtered", "defb24ca72ef6aba6ce0228b669eec06dcfbffbc", r"doab-\d+\.json\.gz"),
+    "foodista": ("foodista_filtered", "bf2c7aaa2d32be1e7d4d4779a6017407236831de", r"foodista-dolma-\d+\.json\.gz"),
+    "github-archive": ("github_archive_filtered", "52282fe96670254bdc0d44dd718ee7a27210ee85",
+                       r"gharchive-dolma-\d+\.json\.gz"),
+    "library-of-congress": ("library_of_congress_filtered", "56725c7aa1bb320703e22eb5f42903173d5bac3d",
+                            r"loc_books_dolma-\d+\.json\.gz"),
+    "libretexts": ("libretexts_filtered", "70388bca52b4a93515e14b1d56618fd7944988fd", r"libretexts-\d+\.json\.gz"),
+    "oercommons": ("oercommons_filtered", "506b6159dadcbc0dc67611cea024eedb04232fb2", r"oercommons-\d+\.json\.gz"),
+    "pre-1929-books": ("pre_1929_books_filtered", "23f9d96dbb1db3324bbc9fbfe1f8299cc799c4d1",
+                       r"public_library_\d+_dolma-\d+\.json\.gz"),
+    "pressbooks": ("pressbooks_filtered", "1a1d3b50d77f834370f8eb4c0d174668dd1676bb", r"pressbooks-\d+\.json\.gz"),
+    "public-domain-review": ("public_domain_review_filtered", "efc7f21259d069a27d6ca3655f74fda969f82b01",
+                             r"public-domain-review-\d+\.json\.gz"),
+    "pubmed": ("pubmed_filtered", "c156f0569a92d8f2edc33cebe1f72f7d3e1cae84", r"licensed_pubmed-\d+\.json\.gz"),
+    "peps": ("python_enhancement_proposals_filtered", "582170907dd303c207770fceacd38e6abf133edc",
+             r"peps-dolma-\d+\.json\.gz"),
+    "regulations": ("regulations_filtered", "3327364490dfc7929009226ad667eceb2441d93a", r"regulations-\d+\.json\.gz"),
+    "stackv2-html": ("stackv2_html_filtered", "92c9fa898d6af643db9c7d73e75219f862be8ca0",
+                     r"stackv2_html-\d+\.json\.gz"),
+    "ubuntu-irc": ("ubuntu_irc_filtered", "84f88c986584f11d672befab542fa4d5123f3e8f",
+                   r"ubuntu-chat-dolma-\d+\.json\.gz"),
+    "uk-hansard": ("uk_hansard_filtered", "c88adc44309aa255a41b51cef93ba783f775fe23", r"uk_hansard-\d+\.json\.gz"),
+    "usgpo": ("usgpo_filtered", "b150cc22211de4d57f1b7f570097a00e65042424", r"usgpo-\d+\.json\.gz"),
+    "uspto": ("uspto_filtered", "13894c5462467c843163693269d9266ec2c772b4", r"USPTO-\d+\.json\.gz"),
+    "wikimedia-other": ("wikimedia_filtered", "0641bb84bd9b7162bcddf8be7836822161a9a342",
+                        r"wikimedia-000[0-578]\.json\.gz"),
+    "wikiteam": ("wikiteam_filtered", "f4ed055b57763a8f12238824140914b9eb098cab", r"wikiteam-\d+\.json\.gz"),
+    "youtube": ("youtube_filtered", "dff8c8a54e98bce64c2e7ce9a8466c144c1cddd6", r"youtube-commons-\d+\.json\.gz"),
+}
+SOURCES.update({name: dict(COMMON_PILE, repository=f"common-pile/{dataset}", revision=revision, pattern=pattern)
+                for name, (dataset, revision, pattern) in MORE_COMMON_PILE.items()})
+COMMON_PILE_TEXT = ("wikipedia", "pes2o", "stackexchange", "project-gutenberg", "news", "cccc", *MORE_COMMON_PILE)
 HELD_OUT = {"fineweb-edu": "shard_01822.parquet"}  # never trained on, the tokenizer included
 
 

@@ -19,6 +19,20 @@ def test_wikipedias_files_are_those_of_wikimedia_that_hold_wikipedia():
     assert not re.fullmatch(SOURCES["cccc"]["pattern"], "README.md")
 
 
+def test_the_rest_of_the_common_pile_is_allowed_and_wikimedias_other_files_are_the_ones_wikipedia_leaves():
+    import re
+
+    from sources import COMMON_PILE_TEXT, MORE_COMMON_PILE, SOURCES
+    assert len(MORE_COMMON_PILE) == 25
+    assert all(name in SOURCES and name in COMMON_PILE_TEXT for name in MORE_COMMON_PILE)
+    assert all(re.fullmatch(r"[0-9a-f]{40}", SOURCES[name]["revision"]) for name in MORE_COMMON_PILE)
+    names = [f"wikimedia-{index:04d}.json.gz" for index in range(35)]
+    wikipedia = {name for name in names if re.fullmatch(SOURCES["wikipedia"]["pattern"], name)}
+    other = {name for name in names if re.fullmatch(SOURCES["wikimedia-other"]["pattern"], name)}
+    assert not wikipedia & other and wikipedia | other == set(names)
+    assert re.fullmatch(SOURCES["uspto"]["pattern"], "USPTO-0255.json.gz")
+
+
 def test_a_set_whose_files_follow_where_its_documents_come_from_gives_files_at_even_steps():
     files = [dict(path=f"stackexchange-dolma-{index:04d}.json.gz") for index in range(44)]
     chosen = [int(entry["path"][-12:-8]) for entry in select("stackexchange", files, 4)]
