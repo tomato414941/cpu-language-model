@@ -82,19 +82,20 @@ RESERVE_RECORDING = f"point/mixing-{RESERVE}.pt"  # and a recording of the reser
 # The predictions of counting exactly, as mixing.py's EXACT_SETTINGS names them.
 EXACT_PREDICTORS = ("exact corpus index 1 256", "exact corpus index 1 1024", "exact corpus index 1 4096",
                     "model+exact corpus index 1 256")
-ALONE = (" && .venv/bin/python -u mixing.py score point --corpus-indexes $built "
+ALONE = (" && .venv/bin/python -u mixing.py score point --corpus-indexes $built{data} "
          "--predictors 'corpus index 1 0.75'{more} >> {scores}")
-# Each source may come as SOURCE:DOCUMENTS, to begin after so many of its documents.
+# Each source may come as SOURCE:DOCUMENTS, to begin after so many of its documents. With {data}, the corpus indexes
+# are built and predict with the tokenizer of another data directory.
 MEASURE = ("mkdir -p results && built= && for take in {sources}; do source=${{take%%:*}}; these=; "
            "for slice in {slices}; do these=\"$these runs/corpus-index-$source-{size}m$slice\"; done; "
            ".venv/bin/python -u corpus_index.py $these "
-           "--take $(for part in ${{source//+/ }}; do echo $part:{size}e6${{take#$source}}; done) || exit 1; "
+           "--take $(for part in ${{source//+/ }}; do echo $part:{size}e6${{take#$source}}; done){data} || exit 1; "
            "for corpus_index in $these; do [ -f $corpus_index/corpus_index.json ] || continue; "
            "built=\"$built $corpus_index\"; "
-           ".venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index{exact}{reserve} "
+           ".venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index{exact}{data}{reserve} "
            "&& cat $corpus_index/corpus_index.json >> {scores}{keep} && rm -f $corpus_index/*.bin || exit 1; "
            "done; done{alone} "
-           "&& .venv/bin/python -u mixing.py score point --corpus-indexes $built --together "
+           "&& .venv/bin/python -u mixing.py score point --corpus-indexes $built --together{data} "
            "--predictors 'corpus index 1 0.75' 'model+corpus index 2 0.75'{more} --priors {priors} >> {scores} "
            "&& mkdir -p {predictions} && mv point/corpus-index-*.pt {predictions}/")
 
@@ -142,7 +143,7 @@ KEEP = (" && mkdir -p {texts}/$(basename $corpus_index) && zstd -q -3 -T0 $corpu
 
 
 def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES, exact=False, keep=False, skip=None,
-                       first=1):
+                       first=1, data="data"):
     """For each size in millions of tokens, measure on the recording a corpus index of that size of each source, and
     bring back the scores and each corpus index's predictions of the recording's positions. With `slices`, each
     source has that many corpus indexes of the size, one after another in its documents, every one a predictor of
@@ -153,18 +154,20 @@ def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES, ex
     sources. With `skip` ({source: documents}), a source begins after so many of its documents, where earlier
     slices of it ended, and its slices are numbered from `first` on, after theirs. A source that runs out has fewer
     slices: those that it filled. A source may be several joined by '+': one corpus index of so many tokens of each of
-    them (fineweb-edu+cosmopedia-v2), with no skip."""
+    them (fineweb-edu+cosmopedia-v2), with no skip. With `data`, another data directory than data: the corpus indexes
+    are built from its sources with its tokenizer, and predict with it, so the recordings must be of that tokenizer."""
     skip = skip or {}
     counting = " --exact" if exact else ""
-    also = f" && .venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index --reserve{counting}" \
-        if reserve else ""
+    using = "" if data == "data" else f" --data {data}"
+    also = (f" && .venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index --reserve{counting}"
+            f"{using}") if reserve else ""
     more = "".join(f" '{name}'" for name in EXACT_PREDICTORS) if exact else ""
     steps = []
     marks = ["" if slice == 1 else f"-{slice}" for slice in range(first, first + slices)]
     for size in sizes:
         scores, predictions = f"results/corpus-indexes-{size}m.txt", f"results/corpus-indexes-{size}m"
         priors = "0.05" if slices == 1 else f"{0.05 / slices:g} {0.1 / slices:g}"
-        alone = ALONE.format(scores=scores, more=more) if slices == 1 else ""
+        alone = ALONE.format(scores=scores, more=more, data=using) if slices == 1 else ""
         texts = f"results/corpus-index-texts-{size}m"
         steps.append({"name": f"corpus-indexes-{size}m", "inputs": [RECORDING] + [RESERVE_RECORDING] * reserve,
                       "outputs": [scores, predictions] + [texts] * keep,
@@ -172,7 +175,7 @@ def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES, ex
                           sources=" ".join(f"{source}:{skip[source]}" if skip.get(source) else source
                                            for source in sources),
                           size=size, scores=scores, predictions=predictions,
-                          priors=priors, alone=alone, reserve=also, exact=counting,
+                          priors=priors, alone=alone, reserve=also, exact=counting, data=using,
                           more=more, keep=KEEP.format(texts=texts) if keep else "",
                           slices=" ".join(f"'{mark}'" for mark in marks))]})
     return steps
@@ -413,6 +416,10 @@ def main():
                         help="for --corpus-indexes: number the slices from this one on, after an earlier job's")
     parser.add_argument("--recording", nargs=3, metavar=("KEY", "SHA256", "BYTES"),
                         help="the store's key of the point's recording that the corpus indexes are measured on")
+    parser.add_argument("--data", default="data", metavar="DIRECTORY",
+                        help="for --corpus-indexes: the data directory whose sources and tokenizer the corpus indexes "
+                             "are built from and predict with (default: data); give its tokenizer with --file and "
+                             "make it with --setup")
     parser.add_argument("--variant", nargs=2, action="append", metavar=("NAME", "ARGUMENTS"),
                         help="learn with these arguments of learn.py, given as one string, and measure the last "
                              "point; several variants run in turn on the one machine")
@@ -522,11 +529,14 @@ def main():
         if unknown:
             parser.error(f"--skip names sources that are not indexed by themselves: {' '.join(unknown)}")
         steps = corpus_index_steps(args.corpus_indexes, args.slices, bool(args.reserve_recording),
-                                   args.index_sources, args.exact, args.keep, skip, args.first_slice)
+                                   args.index_sources, args.exact, args.keep, skip, args.first_slice, args.data)
         files = [dict(path=RECORDING, key=key, sha256=sha256, bytes=int(size))]
         if args.reserve_recording:
             key, sha256, size = args.reserve_recording
             files.append(dict(path=RESERVE_RECORDING, key=key, sha256=sha256, bytes=int(size)))
+        files += stored  # another data directory's tokenizer, for one
+        for step in steps:
+            step["inputs"] = [*step["inputs"], *(path for path, *_ in args.file)]
     elif args.variant:
         if learn_args:
             parser.error("--variant takes learn.py's arguments itself")

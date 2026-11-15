@@ -419,6 +419,26 @@ def test_a_run_of_corpus_indexes_indexes_the_sources_that_it_is_given():
     assert "for take in wikipedia pes2o;" in command and "fineweb-edu" not in command
 
 
+def test_corpus_indexes_are_built_and_predict_with_the_tokenizer_of_the_data_directory_that_they_are_given(tmp_path):
+    step, = corpus_index_steps([800], reserve=True, sources=("fineweb-edu",), data="data-16k")
+    (tmp_path / ".venv" / "bin").mkdir(parents=True)
+    (tmp_path / "point").mkdir()
+    fake = tmp_path / ".venv" / "bin" / "python"
+    fake.write_text('#!/bin/sh\necho "$@" >> calls.txt\n'
+                    'case "$2" in corpus_index.py) mkdir -p "$3"; echo "{}" > "$3/corpus_index.json";; '
+                    'mixing.py) case "$3" in corpus-index) : > "point/corpus-index-$(basename "$6")-chosen.pt";; '
+                    'esac;; esac\n')
+    fake.chmod(0o755)
+    subprocess.run(step["command"], cwd=tmp_path, check=True)
+    calls = (tmp_path / "calls.txt").read_text().splitlines()
+    assert calls[:3] == [
+        "-u corpus_index.py runs/corpus-index-fineweb-edu-800m --take fineweb-edu:800e6 --data data-16k",
+        "-u mixing.py corpus-index point --corpus-indexes runs/corpus-index-fineweb-edu-800m --data data-16k",
+        "-u mixing.py corpus-index point --corpus-indexes runs/corpus-index-fineweb-edu-800m --reserve --data data-16k"]
+    assert len(calls) == 5 and all("--data data-16k" in call for call in calls[3:])   # scored alone and together
+    assert "--data" not in corpus_index_steps([800], reserve=True)[0]["command"][2]
+
+
 def test_stored_weights_are_recorded_again_on_the_selection_or_on_the_reserve(machine):
     directory, environment = machine
     (directory / "in").mkdir()
