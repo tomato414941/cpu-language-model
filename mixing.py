@@ -853,8 +853,11 @@ def main():
                                                 EXACT_SETTINGS)
                 predictions = dict(predictions, names=predictions["names"] + more["names"],
                                    log_probs=torch.cat([predictions["log_probs"], more["log_probs"]], 1))
+            if getattr(corpus_index, "slices", None):   # a group that a server keeps: the slices that it read
+                predictions["slices"] = corpus_index.slices
             torch.save(predictions, predictions_path(entry))
-            print(f"predicted {predictions_path(entry)} in {time.time() - start:.0f} s", flush=True)
+            read = f" from {len(predictions['slices'])} slices" if "slices" in predictions else ""
+            print(f"predicted {predictions_path(entry)}{read} in {time.time() - start:.0f} s", flush=True)
         return
 
     print("predictors:", ", ".join(recording["names"]), flush=True)
