@@ -11,7 +11,8 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 
-from corpus_index import CorpusIndex, after, collect, corpora, processors
+import corpus_index
+from corpus_index import CorpusIndex, after, build, collect, corpora, processors
 from helpers import told
 
 BOS, VOCAB = 0, 6
@@ -259,6 +260,20 @@ def test_corpora_one_after_another_hold_what_collecting_after_the_documents_of_t
         skips = {name: taken[name].get("skipped", 0) + taken[name]["documents"] for name in takes}
     assert together[-1][1] == {"finemath-4plus": dict(documents=1, tokens=2, skipped=3),
                                "cosmopedia-v2": dict(documents=1, tokens=2, skipped=3)}
+
+
+def test_corpus_indexes_end_where_their_sources_run_out(tmp_path, monkeypatch):
+    (tmp_path / "data" / "finemath-4plus").mkdir(parents=True)
+    told(tmp_path / "data", monkeypatch)
+    pq.write_table(pa.table({"text": ["1 2 3", "4 5", "1 1 1 1"]}),
+                   tmp_path / "data" / "finemath-4plus" / "train-0.parquet")
+    monkeypatch.setattr(corpus_index.Tokenizer, "load", staticmethod(lambda path: Words()))
+    build([tmp_path / name for name in ("first", "second", "third")], tmp_path / "data", {"finemath-4plus": 8})
+    records = [json.loads((tmp_path / name / "corpus_index.json").read_text()) for name in ("first", "second")]
+    assert [record["sources"] for record in records] == [{"finemath-4plus": dict(documents=2, tokens=7)},
+                                                         {"finemath-4plus": dict(documents=1, tokens=5, skipped=2)}]
+    assert np.fromfile(tmp_path / "second" / "text.bin", dtype=np.uint16)[::-1].tolist() == [BOS, 1, 1, 1, 1]
+    assert not (tmp_path / "third").exists()   # nothing was left for it
 
 
 @pytest.mark.skipif(shutil.which("zstd") is None, reason="zstd keeps the texts")

@@ -222,13 +222,17 @@ def after(directory, takes):
 
 
 def build(directories, data, takes, skips=None):
-    """A corpus index in each directory, each of the documents after the one before (corpora)."""
+    """A corpus index in each directory, each of the documents after the one before (corpora), until the sources run
+    out: the last may hold fewer tokens, and the directories after it are left unmade."""
     tokenizer = Tokenizer.load(os.path.join(data, "tokenizer"))
     tokenizer.threads = processors()
     texts = corpora(data, takes, tokenizer, skips=skips)
-    for directory in directories:
+    for index, directory in enumerate(directories):
         start = time.time()
         text, taken = next(texts)
+        if not len(text):
+            print(f"the sources ran out: {len(directories) - index} of the corpus indexes left unmade", flush=True)
+            return
         read = time.time()
         suffixes = suffix_array(text)
         os.makedirs(directory, exist_ok=True)

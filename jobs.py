@@ -78,22 +78,23 @@ RESERVE_RECORDING = f"point/mixing-{RESERVE}.pt"  # and a recording of the reser
 # can stand beside any models' recordings of the same positions later (mixing.py models --corpus-indexes).
 # With several slices, a source has as many corpus indexes of the size, each of the documents after the one before,
 # built together from one reading of the source and kept on disk until each has predicted; they are then scored side
-# by side alone, not each by itself.
+# by side alone, not each by itself. A source that runs out ends its slices there: those built are the ones scored.
 # The predictions of counting exactly, as mixing.py's EXACT_SETTINGS names them.
 EXACT_PREDICTORS = ("exact corpus index 1 256", "exact corpus index 1 1024", "exact corpus index 1 4096",
                     "model+exact corpus index 1 256")
-ALONE = (" && .venv/bin/python -u mixing.py score point --corpus-indexes {corpus_indexes} "
+ALONE = (" && .venv/bin/python -u mixing.py score point --corpus-indexes $built "
          "--predictors 'corpus index 1 0.75'{more} >> {scores}")
 # Each source may come as SOURCE:DOCUMENTS, to begin after so many of its documents.
-MEASURE = ("mkdir -p results && for take in {sources}; do source=${{take%%:*}}; these=; for slice in {slices}; do "
-           "these=\"$these runs/corpus-index-$source-{size}m$slice\"; done; "
+MEASURE = ("mkdir -p results && built= && for take in {sources}; do source=${{take%%:*}}; these=; "
+           "for slice in {slices}; do these=\"$these runs/corpus-index-$source-{size}m$slice\"; done; "
            ".venv/bin/python -u corpus_index.py $these "
            "--take $(for part in ${{source//+/ }}; do echo $part:{size}e6${{take#$source}}; done) || exit 1; "
-           "for corpus_index in $these; do "
+           "for corpus_index in $these; do [ -f $corpus_index/corpus_index.json ] || continue; "
+           "built=\"$built $corpus_index\"; "
            ".venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index{exact}{reserve} "
            "&& cat $corpus_index/corpus_index.json >> {scores}{keep} && rm -f $corpus_index/*.bin || exit 1; "
            "done; done{alone} "
-           "&& .venv/bin/python -u mixing.py score point --corpus-indexes {corpus_indexes} --together "
+           "&& .venv/bin/python -u mixing.py score point --corpus-indexes $built --together "
            "--predictors 'corpus index 1 0.75' 'model+corpus index 2 0.75'{more} --priors {priors} >> {scores} "
            "&& mkdir -p {predictions} && mv point/corpus-index-*.pt {predictions}/")
 
@@ -150,8 +151,9 @@ def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES, ex
     With `exact`, the predictions also hold those of counting exactly (mixing.py corpus-index --exact). With `keep`,
     each corpus index's text comes back too, compressed (KEEP), so that it can be indexed again without reading its
     sources. With `skip` ({source: documents}), a source begins after so many of its documents, where earlier
-    slices of it ended, and its slices are numbered from `first` on, after theirs. A source may be several joined by
-    '+': one corpus index of so many tokens of each of them (fineweb-edu+cosmopedia-v2), with no skip."""
+    slices of it ended, and its slices are numbered from `first` on, after theirs. A source that runs out has fewer
+    slices: those that it filled. A source may be several joined by '+': one corpus index of so many tokens of each of
+    them (fineweb-edu+cosmopedia-v2), with no skip."""
     skip = skip or {}
     counting = " --exact" if exact else ""
     also = f" && .venv/bin/python -u mixing.py corpus-index point --corpus-indexes $corpus_index --reserve{counting}" \
@@ -161,10 +163,8 @@ def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES, ex
     marks = ["" if slice == 1 else f"-{slice}" for slice in range(first, first + slices)]
     for size in sizes:
         scores, predictions = f"results/corpus-indexes-{size}m.txt", f"results/corpus-indexes-{size}m"
-        corpus_indexes = " ".join(f"runs/corpus-index-{source}-{size}m{mark}" for source in sources
-                                  for mark in marks)
         priors = "0.05" if slices == 1 else f"{0.05 / slices:g} {0.1 / slices:g}"
-        alone = ALONE.format(corpus_indexes=corpus_indexes, scores=scores, more=more) if slices == 1 else ""
+        alone = ALONE.format(scores=scores, more=more) if slices == 1 else ""
         texts = f"results/corpus-index-texts-{size}m"
         steps.append({"name": f"corpus-indexes-{size}m", "inputs": [RECORDING] + [RESERVE_RECORDING] * reserve,
                       "outputs": [scores, predictions] + [texts] * keep,
@@ -172,7 +172,7 @@ def corpus_index_steps(sizes, slices=1, reserve=False, sources=INDEX_SOURCES, ex
                           sources=" ".join(f"{source}:{skip[source]}" if skip.get(source) else source
                                            for source in sources),
                           size=size, scores=scores, predictions=predictions,
-                          corpus_indexes=corpus_indexes, priors=priors, alone=alone, reserve=also, exact=counting,
+                          priors=priors, alone=alone, reserve=also, exact=counting,
                           more=more, keep=KEEP.format(texts=texts) if keep else "",
                           slices=" ".join(f"'{mark}'" for mark in marks))]})
     return steps
@@ -403,7 +403,8 @@ def main():
                         help="for --corpus-indexes: the predictions also hold those of counting exactly")
     parser.add_argument("--slices", type=int, default=1,
                         help="for --corpus-indexes: so many corpus indexes of each size for each source, one after "
-                             "another in its documents (a corpus index holds at most 2^31 tokens)")
+                             "another in its documents, or fewer if it runs out (a corpus index holds at most 2^31 "
+                             "tokens)")
     parser.add_argument("--skip", nargs="+", default=[], metavar="SOURCE:DOCUMENTS",
                         help="for --corpus-indexes: begin a source after so many of its documents, where the slices "
                              "that an earlier job built ended (the skipped and taken documents of their last "

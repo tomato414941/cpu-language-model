@@ -171,7 +171,7 @@ def test_a_run_of_sliced_corpus_indexes_builds_each_sources_one_after_another_an
              in EXACT_SETTINGS]
     assert list(EXACT_PREDICTORS) == names   # the job scores the predictions that mixing.py names
     four, = corpus_index_steps([1600], slices=4)
-    assert four["command"][2].count("runs/corpus-index-") == 21 and "--priors 0.0125 0.025 " in four["command"][2]
+    assert "--priors 0.0125 0.025 " in four["command"][2]
     assert len(list((tmp_path / "results" / "corpus-indexes-800m").iterdir())) == 10
 
 
@@ -202,6 +202,27 @@ def test_sliced_corpus_indexes_go_on_after_the_documents_that_earlier_slices_too
         for source in ("cosmopedia-v2", "fineweb-edu") for slice in (5, 6)]
     unskipped, = corpus_index_steps([800], sources=("fineweb-edu",), skip={"cosmopedia-v2": 7108264})
     assert "for take in fineweb-edu; " in unskipped["command"][2]   # a source without a skip begins at its start
+
+
+def test_a_source_that_runs_out_ends_its_slices_there_and_those_built_are_predicted_and_scored(tmp_path):
+    step, = corpus_index_steps([800], slices=3, sources=("fineweb-edu", "cosmopedia-v2"))
+    (tmp_path / ".venv" / "bin").mkdir(parents=True)
+    (tmp_path / "point").mkdir()
+    fake = tmp_path / ".venv" / "bin" / "python"   # cosmopedia-v2 holds enough for one slice and part of another
+    fake.write_text('#!/bin/sh\necho "$@" >> calls.txt\n'
+                    'case "$2" in corpus_index.py) shift 2; made=0; for directory in "$@"; do '
+                    '[ "$directory" = --take ] && break; case "$directory" in *cosmopedia*-3) break;; esac; '
+                    'mkdir -p "$directory"; echo "{}" > "$directory/corpus_index.json"; done;; '
+                    'mixing.py) case "$3" in corpus-index) : > "point/corpus-index-$(basename "$6")-chosen.pt";; '
+                    'esac;; esac\n')
+    fake.chmod(0o755)
+    subprocess.run(step["command"], cwd=tmp_path, check=True)
+    calls = (tmp_path / "calls.txt").read_text().splitlines()
+    predicted = [call.split()[-1] for call in calls if "mixing.py corpus-index" in call]
+    assert predicted == [f"runs/corpus-index-{source}-800m{mark}" for source, marks in
+                         (("fineweb-edu", ("", "-2", "-3")), ("cosmopedia-v2", ("", "-2"))) for mark in marks]
+    assert calls[-1].split("--corpus-indexes ")[1].split(" --together")[0].split() == predicted
+    assert len(list((tmp_path / "results" / "corpus-indexes-800m").iterdir())) == 5
 
 
 def test_sources_joined_by_a_plus_make_one_corpus_index_of_the_size_of_each(tmp_path):
@@ -396,7 +417,6 @@ def test_a_run_of_corpus_indexes_indexes_the_sources_that_it_is_given():
     step, = corpus_index_steps([400], sources=["wikipedia", "pes2o"])
     command = step["command"][2]
     assert "for take in wikipedia pes2o;" in command and "fineweb-edu" not in command
-    assert command.count("runs/corpus-index-wikipedia-400m") == command.count("runs/corpus-index-pes2o-400m") == 2
 
 
 def test_stored_weights_are_recorded_again_on_the_selection_or_on_the_reserve(machine):
