@@ -68,6 +68,25 @@ def load_point(point, data="data", names=None, corpus_indexes=()):
     return saved, model, parts, gate, tokenizer
 
 
+def predictor_of(point, data="data", names=None, online=0.0, continuous_caches=(), continuous_cache_prior=0.1,
+                 corpus_indexes=(), corpus_index_prior=0.05, corpus_index_lowest=1, corpus_index_discount=0.75):
+    """A measured point's model as score.py scores it and write.py writes with it: with its parts `names` (all of the
+    point's by default; [] for the model alone), and, when `online`, `continuous_caches` or corpus indexes that are
+    not its parts are asked, those mixed in beside it under the mixing that goes on learning (parts.OnlineMixture).
+    `corpus_indexes` are directories, or NAME@HOST:PORT for what a server keeps. (saved, predictor, parts, tokenizer,
+    the corpus indexes mixed in beside it)."""
+    tokenizer = Tokenizer.load(os.path.join(data, "tokenizer"))
+    opened = [open_corpus_index(entry, tokenizer.vocab, tokenizer.bos, lowest=corpus_index_lowest,
+                                discount=corpus_index_discount) for entry in corpus_indexes]
+    saved, model, parts, gate, tokenizer = load_point(point, data, names, opened)
+    beside = [corpus_index for corpus_index in opened if corpus_index.name not in [part.name for part in parts]]
+    predictor = Mixture(model, parts, gate) if parts else model
+    if online or continuous_caches or beside:
+        predictor = OnlineMixture(Mixture(model, parts, gate), online, continuous_caches, continuous_cache_prior,
+                                  corpus_indexes=beside, corpus_index_prior=corpus_index_prior)
+    return saved, predictor, parts, tokenizer, beside
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("point")
@@ -94,23 +113,16 @@ def main():
                         help="the lowest order at which a corpus index predicts")
     parser.add_argument("--corpus-index-discount", type=float, default=0.75, help="the corpus indexes' discount")
     args = parser.parse_args()
-    tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
-    opened = [open_corpus_index(entry, tokenizer.vocab, tokenizer.bos, lowest=args.corpus_index_lowest,
-                                discount=args.corpus_index_discount) for entry in args.corpus_indexes]
-    saved, model, parts, gate, tokenizer = load_point(args.point, args.data,
-                                                      [] if args.model_alone else args.parts, opened)
-    names = [part.name for part in parts]
-    predictor = Mixture(model, parts, gate) if parts else model
-    corpus_indexes, indexed = [corpus_index for corpus_index in opened if corpus_index.name not in names], {}
+    saved, predictor, parts, tokenizer, corpus_indexes = predictor_of(
+        args.point, args.data, [] if args.model_alone else args.parts, args.online, args.continuous_caches,
+        args.continuous_cache_prior, args.corpus_indexes, args.corpus_index_prior, args.corpus_index_lowest,
+        args.corpus_index_discount)
+    names, indexed = [part.name for part in parts], {}
     if corpus_indexes:
         indexed = dict(corpus_indexes=[corpus_index.name for corpus_index in corpus_indexes],
                        corpus_index_prior=args.corpus_index_prior, corpus_index_lowest=args.corpus_index_lowest,
                        corpus_index_discount=args.corpus_index_discount)
-    if args.online or args.continuous_caches or corpus_indexes:
-        predictor = OnlineMixture(Mixture(model, parts, gate), args.online, args.continuous_caches,
-                                  args.continuous_cache_prior, corpus_indexes=corpus_indexes,
-                                  corpus_index_prior=args.corpus_index_prior)
-    caches = "-".join(f"{sharpness:g}" for sharpness in args.continuous_caches)
+    caches ="-".join(f"{sharpness:g}" for sharpness in args.continuous_caches)
     online = ((f"-online{args.online:g}" if args.online else "")
               + (f"-continuous-caches{caches}-prior{args.continuous_cache_prior:g}" if args.continuous_caches else "")
               + ("-{}-prior{corpus_index_prior:g}-{corpus_index_lowest}-{corpus_index_discount:g}".format(
