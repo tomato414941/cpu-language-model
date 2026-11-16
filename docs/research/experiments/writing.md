@@ -1,0 +1,17 @@
+# Writing
+
+Run on 2026-11-16. What happens when the line's model writes text (`write.py`), with the predictors that the evaluation mixes beside it, and what does each cost?
+
+The v2x16k 16-hour model (see [tokenizers](tokenizers.md)) continued four prompts (a history, photosynthesis, a question about the seasons, a Python function) by 200 tokens at temperature 0.8 on one 8-vCPU server, in four forms:
+
+| form | the text | tokens a second | peak memory |
+|---|---|---|---|
+| the model alone | grammatical-looking, without sense | 81-88 | 0.9 GB |
+| with the continuous caches | repeats the prompt's words ("city of city of city") | 29-31 | 0.9 GB |
+| with one corpus index (1.6B FineWeb-Edu tokens, prior 0.1) | as the model alone | 15-20 | 4.3-4.6 GB |
+| with both | repeats again | 16-19 | 4.1-4.3 GB |
+
+- At first the mixer and the caches also learned from the tokens the model wrote. They counted each of its choices as right, and every form with them fell into repeating one word ("who who who"). Since then `write.py` lets them learn from and remember the prompt alone (`parts.OnlineMixture`'s `following`). The caches still repeat the prompt's words.
+- So the continuous caches, which gain about 1.5% to 2.4% in the evaluation, harm writing: they are left out when the model writes.
+- The corpus index does not harm writing; whether it improves the text cannot be seen at this quality.
+- No form writes text with sense. What lacks is the model itself.

@@ -1,0 +1,12 @@
+# Tokenizers
+
+Which tokenizer the line's models should read, as measured in bits per byte, which compares tokenizers fairly.
+
+- The line's tokenizer (v1) is a BPE of 8,192 tokens made on FineWeb-Edu.
+- `cpu-language-model-autoresearch` adopted, in its one-hour runs, a tokenizer made on the training mixture, with each digit a token and punctuation apart from letters (v2).
+- At 4 hours, v2 at 16,384 tokens is 1.32% better than v1, and v2 at 8,192 tokens 0.62%. At 16 hours, v2 at 16,384 tokens is 0.73% better (0.66% on the reserve), and v2 at 8,192 tokens only 0.17% ([tokenizers](../experiments/tokenizers.md)). The gains shrink as training lengthens.
+- At 16,384 tokens math is a little worse (-0.4%); every other category is better.
+- The gain holds beside a corpus index built with the same tokenizer ([corpus-index-one-slice](../experiments/corpus-index-one-slice.md)).
+- The larger vocabulary nearly doubles the dense parameters (15.7M against 8.3M, in the embedding and the output) but not the computation a token, and adds about 0.3 GB to a run's memory.
+
+Whether to use: v2 at 16,384 tokens for models made from now on. A model and a corpus index read with one tokenizer, so changing it means building both again.

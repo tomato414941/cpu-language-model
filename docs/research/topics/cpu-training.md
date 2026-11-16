@@ -16,4 +16,13 @@ How far training on CPUs alone can go, and what lets it compete with training on
 ## Size and data for a CPU budget
 
 - [Chinchilla](https://github.com/tomato414941/language-model/blob/main/docs/research/sources/chinchilla.md): for a fixed compute budget, parameters and training tokens should grow equally, about 20 tokens per parameter ([`language-model`'s topic](https://github.com/tomato414941/language-model/blob/main/docs/research/topics/compute-optimal-size.md)). A CPU-time budget fixes the compute and so the compute-optimal size. The rule was fitted on models from 70 million parameters up, larger than the models here.
-- [TinyStories](../sources/tinystories.md): models under 10 million parameters trained on it write coherent stories, so runs that fit a small CPU give readable results. The first experiment uses TinyStories V2 (the GPT-4 stories).
+- [TinyStories](../sources/tinystories.md): models under 10 million parameters trained on it write coherent stories, so runs that fit a small CPU give readable results. The project's first experiment used TinyStories V2 (the GPT-4 stories); the line has since learned from general text (FineWeb-Edu, math, code and reading sets) and is judged by the shared evaluation.
+
+## What the line has found
+
+- The line's model (hybrid-pairs at width 256: 8.3M dense parameters and 67M in hashed tables) reads 7,700 to 9,500 tokens a second on 2 vCPUs, about 90 GFLOP/s.
+- Learning longer keeps paying: about 1.7% a doubling from 8 to 32 hours ([training-length](../experiments/training-length.md)).
+- A little more computation a token pays from 4 hours on, where it lost at one hour ([model-size](../experiments/model-size.md)).
+- A 16,384-token tokenizer helps ([tokenizers](tokenizers.md)).
+- What runs is what counts. The model writes grammatical-looking text without sense; the continuous caches, a gain in the evaluation, harm writing; a corpus index must sit in memory to answer fast, so only what fits one machine's memory can run ([writing](../experiments/writing.md), [corpus-index-serving](../experiments/corpus-index-serving.md)).
+- An estimate: a model of GPT-2 small's size (124M parameters) trained on about 10B tokens needs about 7.4e18 FLOPs, about 1,450 times a 16-hour run of the line on 2 vCPUs, or about 8 months on one 8-core machine. General text with sense is out of this project's reach; a narrow domain such as TinyStories is within it.
