@@ -316,10 +316,13 @@ class OnlineMixture(nn.Module):
         self.mixture, self.rate, self.sharpness, self.prior, self.floor = mixture, rate, tuple(sharpness), prior, floor
         self.corpus_indexes, self.corpus_index_prior = tuple(corpus_indexes), corpus_index_prior
 
-    def forward(self, idx, targets=None, reduction="mean"):
+    def forward(self, idx, targets=None, reduction="mean", following=None):
+        """As the GPT's; `following` (B, T) gives the token that follows each position instead of the input itself,
+        -1 where it is not to be learned from or remembered (write.py's own tokens)."""
         mixture, whole = self.mixture, targets is None
-        following = torch.full_like(idx, -1)
-        following[:, :-1] = idx[:, 1:]
+        if following is None:
+            following = torch.full_like(idx, -1)
+            following[:, :-1] = idx[:, 1:]
         if not whole:
             targets = targets.view(idx.shape)
             following = torch.where(targets >= 0, targets, following)

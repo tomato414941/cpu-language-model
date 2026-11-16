@@ -70,3 +70,10 @@ def test_the_predictor_that_score_and_write_share_mixes_in_the_continuous_caches
         assert torch.allclose(plain(x), model(x), atol=1e-6)
         assert torch.allclose(mixed(x), expected(x), atol=1e-6)
         assert not torch.allclose(mixed(x), model(x), atol=1e-3)
+
+
+def test_writing_with_the_mixing_that_learns_learns_and_remembers_nothing_that_it_wrote():
+    mixture = Mixture(small_model(), [], Gate(32, []))
+    online = OnlineMixture(mixture, 0.3, sharpness=(20.0,), prior=0.45)  # a cache that would repeat what it saw
+    # after a BOS alone nothing is known: the cache spreads its weight evenly, and the model's choice is kept
+    assert list(write(online, [0], 30, temperature=0)) == list(write(mixture.model, [0], 30, temperature=0))

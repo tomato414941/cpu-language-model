@@ -1,9 +1,10 @@
 """Write text with a measured point's model: continue a prompt one token at a time, each drawn from what score.py
 scores with the same options (score.predictor_of): the model and its parts, and with --online, --continuous-caches
 or --corpus-indexes, those mixed in beside it under the mixing that goes on learning as it reads
-(parts.OnlineMixture). Nothing is predicted beforehand: each corpus index is read here, held in this process's
-memory or asked of the server that keeps it, so the time and the memory that it reports at the end are those of all
-that it mixes. It stops at the end of a document (a BOS token) or after --tokens tokens.
+(parts.OnlineMixture), which learns from and remembers the prompt alone, not the tokens it writes. Nothing is
+predicted beforehand: each corpus index is read here, held in this process's memory or asked of the server that
+keeps it, so the time and the memory that it reports at the end are those of all that it mixes. It stops at the end
+of a document (a BOS token) or after --tokens tokens.
 
     python write.py runs/main/points/00016.000h "The history of the city"
     python write.py POINT "PROMPT" --online 0.3 --continuous-caches 5 10 20   # with the caches, as the line scores
@@ -19,6 +20,7 @@ import time
 import torch
 
 from learn import EVAL_LENGTH
+from parts import OnlineMixture
 from score import predictor_of
 
 
@@ -26,10 +28,19 @@ from score import predictor_of
 def write(predictor, prompt, tokens, context=EVAL_LENGTH, temperature=1.0, top_k=0, generator=None):
     """The tokens that `predictor` draws one after another after `prompt` (token ids), each from its log-probabilities
     of the next token given at most `context` tokens before it: at `temperature` (0: always the likeliest one), and
-    only among the `top_k` likeliest if that is given."""
-    read = list(prompt)
+    only among the `top_k` likeliest if that is given. A mixing that goes on learning (parts.OnlineMixture) learns
+    from and remembers the prompt's tokens alone: taught by the tokens it drew itself, its caches and its mixer would
+    count each of its choices as right, and it would repeat them."""
+    read, given = list(prompt), len(prompt)
     for _ in range(tokens):
-        log_probs = predictor(torch.tensor([read[-context:]]))[0, -1].float()
+        x = torch.tensor([read[-context:]])
+        if isinstance(predictor, OnlineMixture):
+            start, following = len(read) - x.shape[1], torch.full_like(x, -1)
+            known = max(0, min(x.shape[1] - 1, given - 1 - start))  # the positions followed by a prompt's token
+            following[0, :known] = x[0, 1:known + 1]
+            log_probs = predictor(x, following=following)[0, -1].float()
+        else:
+            log_probs = predictor(x)[0, -1].float()
         if temperature <= 0:
             token = int(log_probs.argmax())
         else:
