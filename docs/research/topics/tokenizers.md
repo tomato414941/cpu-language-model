@@ -9,4 +9,6 @@ Which tokenizer the line's models should read, as measured in bits per byte, whi
 - The gain holds beside a corpus index built with the same tokenizer ([corpus-index-one-slice](../experiments/corpus-index-one-slice.md)).
 - The larger vocabulary nearly doubles the dense parameters (15.7M against 8.3M, in the embedding and the output) but not the computation a token, and adds about 0.3 GB to a run's memory.
 
+A model that reads bytes and learns its own chunks ([H-Net](https://github.com/tomato414941/language-model-research/blob/main/docs/research/topics/h-net.md)) would free the line from a tokenizer; it is not tried here.
+
 Whether to use: v2 at 16,384 tokens for models made from now on. A model and a corpus index read with one tokenizer, so changing it means building both again.

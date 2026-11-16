@@ -18,7 +18,7 @@ Methods that look up a table from the token or the few tokens before it, and add
 
 ## Memory layers
 
-- [Product key memory](../sources/product-key-memory.md) and [Memory Layers at Scale](../sources/memory-layers-at-scale.md) put a large, sparsely activated key-value memory beside the dense layers, adding parameters but not FLOPs. A candidate for the large, sparse part of a CPU-shaped model, where RAM rather than arithmetic limits the size. Beside the line's model at 4 hours, product-key memory layers lost 0.5% to 0.75%: each update was slower, so fewer tokens were read ([model-size](../experiments/model-size.md)). Longer budgets are not measured.
+- [Product key memory](../sources/product-key-memory.md) and [Memory Layers at Scale](../sources/memory-layers-at-scale.md) put a large, sparsely activated key-value memory beside the dense layers, adding parameters but not FLOPs. A candidate for the large, sparse part of a CPU-shaped model, where RAM rather than arithmetic limits the size. Beside the line's model at 4 hours, product-key memory layers lost 0.5% to 0.75%: each update was slower, so fewer tokens were read ([model-size](../experiments/model-size.md)). Longer budgets are not measured. A mixture of experts is the other way to add parameters without computation ([`language-model-research`'s topic](https://github.com/tomato414941/language-model-research/blob/main/docs/research/topics/moe.md)); it is not tried here.
 
 ## Corpus indexes
 

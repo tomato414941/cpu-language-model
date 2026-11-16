@@ -20,7 +20,7 @@ How far training on CPUs alone can go, and what lets it compete with training on
 
 ## What the line has found
 
-- The line's model (hybrid-pairs at width 256: 8.3M dense parameters and 67M in hashed tables) reads 7,700 to 9,500 tokens a second on 2 vCPUs, about 90 GFLOP/s.
+- The line's model (hybrid-pairs at width 256: 8.3M dense parameters and 67M in hashed tables) mixes attention with convolutions, as in [`language-model-research`'s topic](https://github.com/tomato414941/language-model-research/blob/main/docs/research/topics/hybrid-attention.md), and reads 7,700 to 9,500 tokens a second on 2 vCPUs, about 90 GFLOP/s.
 - Learning longer keeps paying: about 1.7% a doubling from 8 to 32 hours ([training-length](../experiments/training-length.md)).
 - A little more computation a token pays from 4 hours on, where it lost at one hour ([model-size](../experiments/model-size.md)).
 - A 16,384-token tokenizer helps ([tokenizers](tokenizers.md)).
