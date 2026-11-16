@@ -13,13 +13,17 @@ point's scores.jsonl.
     python score.py runs/main/points/00004.000h --context 256   # reading at most 256 tokens before each answer token
     python score.py runs/main/points/00004.000h --online 0.1 --continuous-caches 5 10 20   # mixing that keeps learning
     python score.py runs/main/points/00004.000h --online 0.3 --corpus-indexes runs/web runs/code   # with corpus indexes
+    python score.py runs/stories/points/00016.000h --text TinyStoriesV2-GPT4-valid.txt   # bits per byte on whole stories
 """
 import argparse
+import itertools
 import json
+import math
 import os
 import time
 
 import olmes_measure
+import torch
 
 from corpus_index import suggester
 from corpus_index_server import open_corpus_index
@@ -28,7 +32,29 @@ from learn import EVAL_LENGTH, load_scored, score, score_rc
 from evaluation import SELECTION
 from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, Mixture, OnlineMixture
+from stream import read_stories
 from tokenizer import Tokenizer
+
+
+@torch.no_grad()
+def text_bits_per_byte(predictor, tokenizer, path, documents=2000, context=EVAL_LENGTH):
+    """Bits per byte over the first `documents` whole documents of a file that separates them with <|endoftext|>
+    (TinyStories' form), as the first experiment (train.py) measured its validation stories: each document read after
+    a BOS and closed by one, every target scored once with at most `context` tokens of its own document before it,
+    and the closing token counting one byte."""
+    nats, size = 0.0, 0
+    for text in itertools.islice(read_stories(path), documents):
+        ids = [tokenizer.bos, *tokenizer.encode([text])[0], tokenizer.bos]
+        target = 1
+        while target < len(ids):
+            stop = min(len(ids), target + context)
+            start = max(0, stop - 1 - context)
+            losses = predictor(torch.tensor([ids[start:stop - 1]]), torch.tensor([ids[start + 1:stop]]),
+                               reduction="none")
+            nats += losses[target - 1 - start:].double().sum().item()
+            target = stop
+        size += len(text.encode("utf-8")) + 1
+    return nats / (math.log(2) * size)
 
 
 def point_parts(names, vocab, bos, corpus_indexes=()):
@@ -92,6 +118,10 @@ def main():
     parser.add_argument("point")
     parser.add_argument("--selection", default=None, help=f"default: data/{SELECTION}")
     parser.add_argument("--rc", action="store_true", help="score accuracy on qa_rc instead of the BPB suites")
+    parser.add_argument("--text", default=None, metavar="FILE",
+                        help="score bits per byte over whole documents of FILE, which separates them with "
+                             "<|endoftext|> as TinyStories' files do, instead of the OLMES selection")
+    parser.add_argument("--documents", type=int, default=2000, help="for --text: how many of its documents")
     parser.add_argument("--data", default="data")
     parser.add_argument("--model-alone", action="store_true", help="score the model without its parts")
     parser.add_argument("--parts", nargs="*", default=None, help="score with only these of its parts")
@@ -128,6 +158,16 @@ def main():
               + ("-{}-prior{corpus_index_prior:g}-{corpus_index_lowest}-{corpus_index_discount:g}".format(
                   "-".join(indexed["corpus_indexes"]), **indexed) if corpus_indexes else ""))
     start = time.time()
+    if args.text:
+        bits = text_bits_per_byte(predictor, tokenizer, args.text, args.documents, args.context)
+        record = dict(event="text", hours=round(saved["hours"], 3), model=saved["kind"], text=os.path.basename(args.text),
+                      documents=args.documents, context=args.context, online=args.online,
+                      continuous_caches=args.continuous_caches, **indexed, bits_per_byte=round(bits, 4),
+                      seconds=round(time.time() - start, 1))
+        with open(os.path.join(args.point, "scores.jsonl"), "a") as file:
+            file.write(json.dumps(record) + "\n")
+        print(json.dumps(record), flush=True)
+        return
     selection = args.selection or os.path.join(args.data, SELECTION)
     olmes_measure.check(selection)
     named = os.path.basename(os.path.normpath(selection))

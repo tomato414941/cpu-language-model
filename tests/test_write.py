@@ -1,5 +1,7 @@
+import math
 import types
 
+import pytest
 import torch
 
 import score
@@ -77,3 +79,24 @@ def test_writing_with_the_mixing_that_learns_learns_and_remembers_nothing_that_i
     online = OnlineMixture(mixture, 0.3, sharpness=(20.0,), prior=0.45)  # a cache that would repeat what it saw
     # after a BOS alone nothing is known: the cache spreads its weight evenly, and the model's choice is kept
     assert list(write(online, [0], 30, temperature=0)) == list(write(mixture.model, [0], 30, temperature=0))
+
+
+def test_scoring_a_text_counts_every_token_of_each_document_once_and_its_bytes_with_one_for_its_end(tmp_path):
+    model = small_model()
+    stories = ["a cat sat", "the dog ran far away"]
+    path = tmp_path / "stories.txt"
+    path.write_text("<|endoftext|>".join(stories) + "<|endoftext|>\n", encoding="utf-8")
+    tokenizer = types.SimpleNamespace(bos=0, encode=lambda texts: [[b % 63 + 1 for b in t.encode()] for t in texts])
+    expected_nats, expected_bytes = 0.0, 0
+    for story in stories:
+        ids = [0, *tokenizer.encode([story])[0], 0]
+        with torch.no_grad():
+            expected_nats += model(torch.tensor([ids[:-1]]), torch.tensor([ids[1:]]), reduction="sum").item()
+        expected_bytes += len(story) + 1
+    expected = expected_nats / (math.log(2) * expected_bytes)
+    assert score.text_bits_per_byte(model, tokenizer, path) == pytest.approx(expected, rel=1e-5)
+    # with a short context each document is read in windows, and every token is still scored once
+    one_nat = lambda x, y, reduction: torch.ones(y.numel())
+    tokens = sum(len(tokenizer.encode([story])[0]) + 1 for story in stories)
+    assert score.text_bits_per_byte(one_nat, tokenizer, path, context=4) == pytest.approx(
+        tokens / (math.log(2) * expected_bytes))
