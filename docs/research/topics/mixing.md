@@ -9,4 +9,6 @@ How the line mixes other predictors with the model's, and which of them to use w
 
 When the model writes, what the mixer and the caches learn from must be the text given, not the model's own tokens: taught by its own choices, the mixture repeats them. Even so the caches make the text repeat the prompt's words, so writing leaves them out; a corpus index does not harm writing ([writing](../experiments/writing.md)).
 
+In the evaluation, the form that writes (the model with one corpus index) scores 2.2% better than the model alone, more than the caches add (1.9%) ([writing](../experiments/writing.md)).
+
 Whether to use: for writing, the model with a corpus index that fits in memory, under the online mixer learning from the prompt. For scoring given text, the caches as well.

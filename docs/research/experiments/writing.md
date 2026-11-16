@@ -15,3 +15,15 @@ The v2x16k 16-hour model (see [tokenizers](tokenizers.md)) continued four prompt
 - So the continuous caches, which gain about 1.5% to 2.4% in the evaluation, harm writing: they are left out when the model writes.
 - The corpus index does not harm writing; whether it improves the text cannot be seen at this quality.
 - No form writes text with sense. What lacks is the model itself.
+
+## The score of what writes
+
+The same model and the same corpus index, scored in the form that writes (`mixing.py models --plain` with the index's saved predictions: the model by itself and the index, under the online mixer, without the caches). The evaluation's measure on the model by itself:
+
+| | selection | reserve |
+|---|---|---|
+| with the corpus index (the form that writes) | +2.16% | +2.07% |
+| with the continuous caches | +1.86% | +1.89% |
+| with both | +3.98% | +3.91% |
+
+The index's prior weight hardly matters (0.05 to 0.2 give the same): the mixer finds its weight as it reads. The model that runs scores 1.576 bits per byte on the selection and 1.584 on the reserve (the mean of the eleven categories).
