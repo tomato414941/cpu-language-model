@@ -5,6 +5,7 @@ without the documents that overlap the evaluation (stream.py), as everything tha
 
     python tokenizer.py      # trains data/tokenizer/tokenizer.pkl unless it is there
     python tokenizer.py --vocab 32768 --out data-32k/tokenizer   # another size, kept elsewhere
+    python tokenizer.py --source tinystories --vocab 4096 --out data-s4k/tokenizer   # made on another source
 
 A run reads the tokenizer of its data directory (DATA/tokenizer), so a tokenizer of another size goes with a data
 directory of its own, whose sources may be links to the first one's.
@@ -22,6 +23,7 @@ from language_model_evaluation import overlap
 
 import evaluation
 from sources import HELD_OUT
+from stream import source
 
 VOCAB = 8192
 # GPT-4's split pattern, with \p{N}{1,2} instead of {1,3}
@@ -49,10 +51,25 @@ def training_texts(directory, max_chars=1_000_000_000, doc_cap=10_000):
                     return
 
 
-def train(directory="data/fineweb-edu", out="data/tokenizer", vocab=VOCAB):
+def source_texts(data, name, max_chars=1_000_000_000, doc_cap=10_000):
+    """A training source's documents once, in the order that a run reads them (stream.source, which leaves out those
+    that overlap the evaluation), each cut at `doc_cap` characters, up to `max_chars` in all."""
+    count = 0
+    for text in source(data, name).once():
+        text = text[:doc_cap]
+        count += len(text)
+        yield text
+        if count >= max_chars:
+            return
+
+
+def train(directory="data/fineweb-edu", out="data/tokenizer", vocab=VOCAB, texts=None):
+    """A tokenizer of `vocab` tokens, kept in `out`, trained on `texts`, by default FineWeb-Edu's training documents
+    in `directory` (training_texts)."""
     start = time.time()
     bpe = rustbpe.Tokenizer()
-    bpe.train_from_iterator(training_texts(directory), vocab - len(SPECIAL), pattern=SPLIT_PATTERN)
+    bpe.train_from_iterator(training_texts(directory) if texts is None else texts, vocab - len(SPECIAL),
+                            pattern=SPLIT_PATTERN)
     ranks = {bytes(token): rank for token, rank in bpe.get_mergeable_ranks()}
     encoding = tiktoken.Encoding(name="rustbpe", pat_str=bpe.get_pattern(), mergeable_ranks=ranks,
                                  special_tokens={name: len(ranks) + i for i, name in enumerate(SPECIAL)})
@@ -93,9 +110,12 @@ if __name__ == "__main__":
     parser.add_argument("--data", default="data")
     parser.add_argument("--vocab", type=int, default=VOCAB, help="how many tokens, the four reserved ones among them")
     parser.add_argument("--out", default=None, help="where to keep it (default: DATA/tokenizer)")
+    parser.add_argument("--source", default=None,
+                        help="train on this training source's documents, such as tinystories, instead of FineWeb-Edu's")
     args = parser.parse_args()
     out = args.out or os.path.join(args.data, "tokenizer")
     if os.path.exists(os.path.join(out, "tokenizer.pkl")):
         print("the tokenizer is already trained")
     else:
-        train(os.path.join(args.data, "fineweb-edu"), out, args.vocab)
+        train(os.path.join(args.data, "fineweb-edu"), out, args.vocab,
+              source_texts(args.data, args.source) if args.source else None)

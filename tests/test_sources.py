@@ -62,3 +62,18 @@ def test_a_tokenizer_trains_to_the_size_asked_and_reads_text_back(tmp_path, monk
     assert tokenizer.vocab == 300
     ids, = tokenizer.encode(["the sum of two primes"])
     assert tokenizer.decode(ids) == "the sum of two primes" and max(ids) < 300 - 4   # the last four are reserved
+
+
+def test_a_tokenizer_trains_on_another_sources_documents_as_runs_read_them(tmp_path, monkeypatch):
+    from tokenizer import Tokenizer, source_texts, train
+    (tmp_path / "tinystories").mkdir()
+    stories = ["Once upon a time there was a little cat who liked to play.", "Tom and Lily went to the park."]
+    (tmp_path / "tinystories" / "TinyStoriesV2-GPT4-train.txt").write_text(
+        "\n<|endoftext|>\n".join([PARAGRAPH] + stories * 20) + "\n")
+    told(tmp_path, monkeypatch, paragraphs=[PARAGRAPH])
+    assert list(source_texts(tmp_path, "tinystories")) == stories * 20  # without the story that overlaps the evaluation
+    assert list(source_texts(tmp_path, "tinystories", max_chars=1)) == stories[:1]
+    train(None, str(tmp_path / "tokenizer"), vocab=300, texts=source_texts(tmp_path, "tinystories"))
+    tokenizer = Tokenizer.load(str(tmp_path / "tokenizer"))
+    ids, = tokenizer.encode(["Tom and the little cat"])
+    assert tokenizer.vocab == 300 and tokenizer.decode(ids) == "Tom and the little cat"
