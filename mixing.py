@@ -627,7 +627,8 @@ def model_sets(recordings, prior=0.7, mixers=False, saved=(), predictors=None, p
     `prior` at a row's start and the other predictors share the rest; the mixer goes on learning at rate 0.3. With
     `mixers`, each set of several models is also scored under other mixers: ones that learn slower and faster, and
     ones that weigh each predictor by how well it has predicted the row so far. With `plain`, each model is also
-    scored by itself, with no other predictor beside it.
+    scored by itself, with no other predictor beside it, and with `saved` predictions, by itself with them alone
+    beside it: what write.py mixes when the model writes, which leaves the continuous caches out.
 
     With `saved` predictions of the same positions (each a dict of names and log_probs, as a corpus index's are),
     each set is scored again with those of them that `predictors` names (all, if it names none) beside it, each at
@@ -659,7 +660,14 @@ def model_sets(recordings, prior=0.7, mixers=False, saved=(), predictors=None, p
         shares = lambda left: [prior * left / len(chosen)] * len(chosen) + [(1 - prior) * left / rest] * rest
         yield " + ".join(chosen), beside, online_mixer(0.3), shares(1.0)
         if plain and len(chosen) == 1:
-            yield f"{chosen[0]}, the model by itself", ungated(beside, beside["names"][:1]), online_mixer(0.3), [1.0]
+            alone = ungated(beside, beside["names"][:1])
+            yield f"{chosen[0]}, the model by itself", alone, online_mixer(0.3), [1.0]
+            for each in priors if added else ():  # what write.py mixes when the model writes: no continuous cache
+                if each * len(added) < 1:
+                    yield (f"{chosen[0]}, the model by itself, with {len(added)} beside at {each:g} each",
+                           dict(alone, names=alone["names"] + [name for name, _ in added],
+                                log_probs=torch.cat([alone["log_probs"], *(column for _, column in added)], 1)),
+                           online_mixer(0.3), [1 - each * len(added)] + [each] * len(added))
         if mixers and len(chosen) > 1:
             for name, mixer in others.items():
                 yield f"{' + '.join(chosen)}, {name}", beside, mixer, shares(1.0)

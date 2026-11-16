@@ -334,6 +334,21 @@ def test_a_model_scored_by_itself_has_no_other_predictor_beside_it(tmp_path):
     assert alone["bpb"] == pytest.approx(expected["bpb"])
 
 
+def test_a_model_by_itself_is_scored_again_with_only_the_saved_predictions_beside_it(tmp_path):
+    selection = make_selection(tmp_path)
+    recording = record(small_mixture(), encode, 0, selection, context=16, batch_tokens=40, suites=SUITES,
+                       sharpness=(5.0,))  # a continuous cache, which the model by itself leaves out
+    saved = [predictions(recording, ["corpus index 1 0.75"], -0.3)]
+    listed = {name: (side, mixer, priors) for name, side, mixer, priors
+              in model_sets({"base": recording}, saved=saved, priors=[0.1], plain=True)}
+    side, mixer, priors = listed["base, the model by itself, with 1 beside at 0.1 each"]
+    assert side["names"] == ["base model", "corpus index 1 0.75"] and priors == pytest.approx([0.9, 0.1])
+    beside, = score_recording(side, selection, mixer, suites=SUITES, prior=priors)
+    side, mixer, priors = listed["base, the model by itself"]
+    alone, = score_recording(side, selection, mixer, suites=SUITES, prior=priors)
+    assert beside["bpb"] < alone["bpb"]  # the saved predictions are better than the model's own
+
+
 def test_models_are_scored_again_with_saved_predictions_beside_them_which_take_their_share_from_all_the_others(
         tmp_path):
     selection = make_selection(tmp_path)
