@@ -26,7 +26,20 @@ Width 256 with 6 layers (run on 2026-11-15 and 16) against 4 layers (run on 2026
 
 The model alone with 6 layers is better in all eleven categories, most in math (+3.4%) and code (+2.3%).
 
+With the 16,384-token tokenizer (run on 2026-11-17): four runs at once on one 8-vCPU server, two processors each, the same recipe, against width 256 with 6 layers:
+
+| model | tokens | peak memory | with the caches | model alone |
+|---|---|---|---|---|
+| width 256, 6 layers | 372M | 2.5 GB | base | base |
+| width 256, 8 layers | 289M | 2.7 GB | +0.65% | +0.76% |
+| width 320, 6 layers | 268M | 2.9 GB | +0.74% | +0.93% |
+| width 384, 6 layers | 206M | 3.3 GB | +1.22% | +1.43% |
+
+Width 384 with 6 layers is better alone in all eleven categories; 8 layers lose 3.1% in stem_qa while gaining most in math and code.
+
 Findings:
 
 - A little more computation a token (1.4 to 1.5 times) gains about 0.2% at 4 hours, where it lost at one hour, and about 1% at 16 hours, though it reads a third fewer tokens: the longer the training, the larger the best model.
+- At 16 hours the gains keep growing with the model: width 384 with 6 layers, reading 45% fewer tokens than width 256, is 1.4% better alone. Width pays more than depth at the same computation.
+- Training memory limits the size on the 4 GB machines: width 384 with 6 layers peaks at 3.3 GB, too close to the 3.4 GB that such a machine leaves free.
 - The memory layers do not pay at 4 hours. Whether they pay at longer budgets is not measured.
