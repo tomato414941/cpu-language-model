@@ -31,3 +31,14 @@ The index's prior weight hardly matters (0.05 to 0.2 give the same): the mixer f
 With the index of four sources (FineWeb-Edu, stackv2-html, wikimedia-other and doab, 1.6B tokens; [corpus-index-content](corpus-index-content.md)) instead, the form that writes scores 1.572 on the selection and 1.579 on the reserve with that 16-hour model. With the model of the same recipe learned for 32 hours on lab (2026-11-17, 1,057M tokens), it scores 1.558 and 1.565: the index adds 2.29% and 2.13% to the model by itself, and the form that writes gains 0.89% from 16 to 32 hours on both.
 
 With width 256 and 6 layers learned for 32 hours on main (597M tokens), the form that writes scores 1.547 on the selection and 1.555 on the reserve, 0.88% and 0.82% better than the 4-layer model of 32 hours; the 6 layers are worse in stem_qa (-2.8%) and nonstem_qa (-1.1%) and better in code (+5.0%) and math (+2.3%).
+
+## How fast it writes
+
+Run on 2026-11-18 on one 8-vCPU server: the 6-layer model of 32 hours writes 200 tokens after each of four prompts, alone and with a corpus index of 1.6B FineWeb-Edu tokens held in memory (under the online mixer, at 0.1), each form reading each token once and keeping each position's computation (write.py's default since `GPT.step`: the attention's keys and values, the convolutions' running sums) or reading the whole row again for each token (`--recompute`):
+
+| form | kept | read again | peak memory |
+|---|---|---|---|
+| the model alone, temperature 0 / 0.8 | 351 / 322 tokens a second | 98 / 96 | 0.9 GB |
+| with the corpus index, temperature 0 / 0.8 | 183 / 134 | 39 / 35 | 4.4 GB |
+
+The two ways write the same texts, all sixteen pairs. Keeping each position's computation writes 3.4 times as fast alone and 4 to 5 times as fast with the index.
