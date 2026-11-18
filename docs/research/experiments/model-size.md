@@ -49,9 +49,12 @@ At width 384, 8 layers are better alone in all eleven categories, stem_qa (+2.2%
 
 At 32 hours with the 16,384-token tokenizer, width 256 with 6 layers (main, 597M tokens) against 4 layers (lab, 1,057M tokens), on two machines of the same type: +0.61% with the caches, +0.86% for the model alone. The 6 layers gain most in code (+5.2%) and math (+2.3%) and lose in stem_qa (-2.4%) and nonstem_qa (-1.2%).
 
+Width 256 with 8 layers learned for 32 hours on lab too (run on 2026-11-17 and 18; 563M tokens, peak memory 2.7 GB). Against 4 layers on the same machine: +2.04% with the caches, +2.38% for the model alone. Against 6 layers: +1.45% and +1.54%, better alone in all eleven categories, most in code (+3.6%) and math (+3.5%). Lab reads faster than main, where the 6 layers learned: with a third more computation a token, the 8 layers still read only 6% fewer tokens. At 16 hours, 8 layers had gained 0.65% and 0.76% on 6.
+
 Findings:
 
 - A little more computation a token (1.4 to 1.5 times) gains about 0.2% at 4 hours, where it lost at one hour, and about 1% at 16 hours, though it reads a third fewer tokens: the longer the training, the larger the best model.
+- At width 256, 8 layers gain about twice as much on 6 at 32 hours (1.5%) as at 16 hours (0.7 to 0.8%).
 - At 16 hours the gains keep growing with the model: width 384 with 6 layers, reading 45% fewer tokens than width 256, is 1.4% better alone, and 8 layers at width 384 another 1.1%. Widening from 256 to 384 pays before deepening; beyond 384, width 512 gains nothing at 16 hours while 8 layers do.
 - Training memory limits the size on the 4 GB machines: width 384 with 6 layers peaks at 3.3 GB, too close to the 3.4 GB that such a machine leaves free, and 8 layers at 3.6 GB.
 - The memory layers do not pay at 4 hours. Whether they pay at longer budgets is not measured.
