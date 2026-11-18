@@ -174,3 +174,16 @@ def test_a_model_with_a_memory_at_zero_predicts_as_without_and_learns_only_the_r
     changed = (remembering.memory.values.weight != 0).any(-1).nonzero()[:, 0]
     assert set(changed.tolist()) == set(read.tolist())   # only the rows that were read have learned
     assert remembering.estimate_flops(12) < plain.estimate_flops(12) + 6 * 1000   # its rows cost no compute
+
+
+@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS], ids=["attention", "hybrid", "hybrid-pairs"])
+def test_a_model_reading_one_token_at_a_time_predicts_as_it_does_reading_the_row_whole(changes):
+    model = tiny(**changes).eval()
+    x = torch.randint(0, 64, (1, 60))  # longer than the windows (8) and the lags of the second layer (56)
+    with torch.no_grad():
+        whole, hidden = model(x, hidden=True)
+    cache = {}
+    for t in range(60):
+        log_probs, state = model.step(int(x[0, t]), cache)
+        assert torch.allclose(log_probs, whole[0, t], atol=1e-4), t
+        assert torch.allclose(state, hidden[0, t], atol=1e-4), t

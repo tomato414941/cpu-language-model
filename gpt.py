@@ -181,6 +181,25 @@ class CausalSelfAttention(nn.Module):
         y = attention(q, k, v, window, self.chunk_above)
         return self.c_proj(y.contiguous().view(B, T, -1))
 
+    def step(self, x, ve, cos_sin, window, cache):
+        """forward's output at a row's next position for its one token, x (1, 1, C), with what the row's earlier
+        positions left in `cache` (a dict that this method keeps): their keys and values, the last `window` of them
+        before the new position's, as forward's mask lets a query see."""
+        q = self.c_q(x).view(1, 1, self.n_head, self.head_dim)
+        k = self.c_k(x).view(1, 1, self.n_kv_head, self.head_dim)
+        v = self.c_v(x).view(1, 1, self.n_kv_head, self.head_dim)
+        if ve is not None:
+            v = v + ve.view(1, 1, self.n_kv_head, self.head_dim)
+        cos, sin = cos_sin
+        q, k = norm(apply_rotary_emb(q, cos, sin)), norm(apply_rotary_emb(k, cos, sin))
+        if "k" in cache:
+            k = torch.cat([cache["k"], k], 1)[:, -(window + 1):]
+            v = torch.cat([cache["v"], v], 1)[:, -(window + 1):]
+        cache["k"], cache["v"] = k, v
+        y = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+                                           enable_gqa=self.n_kv_head != self.n_head)
+        return self.c_proj(y.transpose(1, 2).reshape(1, 1, -1))
+
 
 class MLP(nn.Module):
     def __init__(self, config):
@@ -280,6 +299,27 @@ class CausalGatedConv(nn.Module):
         mixed = torch.fft.irfft(torch.fft.rfft(values, n=n) * torch.fft.rfft(kernel, n=n), n=n)[..., :T]
         return self.c_proj(gate * mixed.transpose(1, 2))
 
+    def step(self, x, ve, cache):
+        """forward's output at a row's next position for its one token, x (1, 1, C), with what the row's earlier
+        positions left in `cache` (a dict that this method keeps): each channel's eight decaying sums of its values,
+        which the kernel's averages weigh, and its values as far back as the longest lag."""
+        gate = torch.sigmoid(self.c_q(x))
+        value = self.c_v(x)
+        if ve is not None:
+            value = value + ve
+        value = value.view(-1)
+        decay = 0.9999 * self.decay_logits.sigmoid()
+        sums = decay * cache["sums"] + value if "sums" in cache else value.expand_as(self.average_weights)
+        lags = self.temporal.size(0)
+        history = torch.cat([cache["history"], value[None]]) if "history" in cache else value[None]
+        cache["sums"], cache["history"] = sums, history[-((lags - 1) * self.dilation + 1):]
+        mixed = ((1 - decay) * self.average_weights * sums).sum(0)
+        for lag in range(lags):  # temporal[lag] weighs the value (lags - 1 - lag) dilations back
+            back = (lags - 1 - lag) * self.dilation
+            if back < len(history):
+                mixed = mixed + self.temporal[lag] * history[-1 - back]
+        return self.c_proj(gate * mixed.view(1, 1, -1))
+
 
 class Block(nn.Module):
     def __init__(self, config, layer_idx):
@@ -290,6 +330,14 @@ class Block(nn.Module):
 
     def forward(self, x, ve, cos_sin, window):
         x = x + self.attn(norm(x), ve, cos_sin, window)
+        return x + self.mlp(norm(x))
+
+    def step(self, x, ve, cos_sin, window, cache):
+        """forward at a row's next position, x (1, 1, C), with what the earlier positions left in `cache`."""
+        if isinstance(self.attn, CausalSelfAttention):
+            x = x + self.attn.step(norm(x), ve, cos_sin, window, cache)
+        else:
+            x = x + self.attn.step(norm(x), ve, cache)
         return x + self.mlp(norm(x))
 
 
@@ -535,6 +583,38 @@ class GPT(nn.Module):
         x = self.states(idx)
         out = self.lm_head(x, targets, reduction)
         return (out, x) if hidden else out
+
+    def steps(self):
+        """Whether the model can read a row one token at a time (step): it has none of the tables that read more
+        than a token and the one before it, and no memory."""
+        return not (len(self.ngrams) or self.match_rows is not None or self.suggested is not None
+                    or self.state_tables is not None or self.memory is not None)
+
+    @torch.no_grad()
+    def step(self, token, cache):
+        """The log-probabilities of the token after `token` (vocab_size,) and the final normalized hidden state
+        (n_embd,), with `token` read at a row's next position: as forward gives them at the last position of the row
+        read whole, but from what the row's earlier positions left in `cache` (a dict, empty at the row's start, that
+        this method keeps), so that a token costs one position's computation. Only a model that steps reads so."""
+        if not self.steps():
+            raise NotImplementedError("a model with these tables or a memory reads a row whole")
+        position = cache.get("position", 0)
+        idx = torch.tensor([[token]])
+        x = self.transformer.wte(idx)
+        if self.pairs is not None:  # the pair of the token before (none at the row's start) and the token
+            pair = idx if position == 0 else torch.tensor([[cache["previous"], token]])
+            x = x + self.pairs(pair_rows(pair, self.config.pair_buckets, self.config.vocab_size)[:, -1:]).flatten(-2)
+        x = norm(x)
+        x0 = x
+        cos_sin = self.cos[:, position:position + 1], self.sin[:, position:position + 1]
+        layers = cache.setdefault("layers", [{} for _ in self.transformer.h])
+        for i, block in enumerate(self.transformer.h):
+            x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
+            ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
+            x = block.step(x, ve, cos_sin, self.windows[i], layers[i])
+        x = norm(x)
+        cache["position"], cache["previous"] = position + 1, token
+        return self.lm_head(x)[0, 0], x[0, 0]
 
 
 polar_express_coeffs = [

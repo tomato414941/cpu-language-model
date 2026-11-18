@@ -8,7 +8,8 @@ import score
 from gpt import GPT, GPTConfig
 from learn import save_scored
 from parts import Gate, Mixture, OnlineMixture
-from write import write
+from corpus_index import CorpusIndex
+from write import Reader, write
 
 
 def small_model():
@@ -100,3 +101,63 @@ def test_scoring_a_text_counts_every_token_of_each_document_once_and_its_bytes_w
     tokens = sum(len(tokenizer.encode([story])[0]) + 1 for story in stories)
     assert score.text_bits_per_byte(one_nat, tokenizer, path, context=4) == pytest.approx(
         tokens / (math.log(2) * expected_bytes))
+
+
+def hybrid_model():
+    torch.manual_seed(0)
+    model = GPT(GPTConfig(sequence_len=64, vocab_size=64, n_layer=4, n_embd=32, short_window=8, train_length=16,
+                          head_group=16, attention_dim=24, mixers="CACA", mlp="swiglu", mlp_hidden=16, conv_hidden=16,
+                          shared_decays=True, pair_buckets=(61, 67)))
+    model.init_weights()
+    with torch.no_grad():  # weights that make every layer and table matter, as after training
+        for block in model.transformer.h:
+            block.attn.c_proj.weight.normal_(0, 0.1)
+            block.mlp.c_proj.weight.normal_(0, 0.1)
+            if hasattr(block.attn, "average_weights"):
+                block.attn.average_weights.normal_(0, 0.5)
+                block.attn.temporal.normal_(0, 0.5)
+        model.pairs.weight.normal_(0, 0.5)
+    return model.eval()
+
+
+def corpus(length=4000):
+    """Tokens with phrases that repeat, so that a corpus index finds long matches."""
+    torch.manual_seed(1)
+    phrases = [torch.randint(1, 64, (int(n),)).tolist() for n in torch.randint(3, 12, (40,))]
+    tokens = [0]
+    while len(tokens) < length:
+        tokens += phrases[int(torch.randint(0, 40, ()))] + ([0] if torch.rand(()) < 0.1 else [])
+    return tokens
+
+
+def test_writing_with_each_positions_computation_kept_draws_what_reading_the_row_again_draws():
+    model = hybrid_model()
+    index = CorpusIndex.of(corpus(), 64, 0)
+    online = OnlineMixture(Mixture(model, [], Gate(32, [])), 0.3, corpus_indexes=[index], corpus_index_prior=0.1)
+    prompt = corpus()[5:25]
+    for predictor in (model, online):
+        assert Reader.of(predictor) is not None
+        assert list(write(predictor, prompt, 30, temperature=0)) == \
+            list(write(predictor, prompt, 30, temperature=0, cached=False))
+
+
+def test_a_reader_gives_what_the_mixing_gives_at_the_last_position_of_the_row_read_whole():
+    online = OnlineMixture(Mixture(hybrid_model(), [], Gate(32, [])), 0.3,
+                           corpus_indexes=[CorpusIndex.of(corpus(), 64, 0)], corpus_index_prior=0.1)
+    row = corpus()[40:70]
+    given = 20  # a prompt of 20 tokens, then 10 that it wrote, which it neither learns from nor remembers
+    reader = Reader.of(online)
+    for at, token in enumerate(row):
+        log_probs = reader.next(token, row[at + 1] if at + 1 < given else -1)
+        x = torch.tensor([row[:at + 1]])
+        following = torch.full_like(x, -1)
+        known = min(at, given - 1)
+        following[0, :known] = x[0, 1:known + 1]
+        with torch.no_grad():
+            assert torch.allclose(log_probs, online(x, following=following)[0, -1], atol=1e-4), at
+
+
+def test_a_predictor_that_cannot_read_a_token_at_a_time_reads_the_row_again():
+    model = hybrid_model()
+    assert Reader.of(fixed(torch.zeros(64))) is None
+    assert Reader.of(OnlineMixture(Mixture(model, [], Gate(32, [])), 0.3, sharpness=(5.0,))) is None
