@@ -62,6 +62,7 @@ Width 320 with 6 layers learned for 32 hours on main (run on 2026-11-17 to 19; 4
 - A little more computation a token (1.4 to 1.5 times) gains about 0.2% at 4 hours, where it lost at one hour, and about 1% at 16 hours, though it reads a third fewer tokens: the longer the training, the larger the best model.
 - At width 256, 8 layers gain more than twice as much on 6 at 32 hours (1.5 to 1.6%) as at 16 hours (0.6 to 0.75%).
 - At 32 hours, widening from 256 to 320 gains as much as deepening from 6 to 8 layers (1.6 to 1.7% alone), the width in the questions, the depth in math and code.
+- Learning 6 layers for 64 hours instead of 32 gains as much as either ([training-length](training-length.md)).
 - At 16 hours the gains keep growing with the model: width 384 with 6 layers, reading 45% fewer tokens than width 256, is 1.5% better alone, and 8 layers at width 384 another 1.2%. Widening from 256 to 384 pays before deepening; beyond 384, width 512 gains next to nothing at 16 hours while 8 layers do.
 - Training memory limits the size on the 4 GB machines: width 384 with 6 layers peaks at 3.3 GB, too close to the 3.4 GB that such a machine leaves free, and 8 layers at 3.6 GB.
 - The memory layers do not pay at 4 hours. Whether they pay at longer budgets is not measured.

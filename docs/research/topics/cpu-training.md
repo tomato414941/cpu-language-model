@@ -21,7 +21,7 @@ How far training on CPUs alone can go, and what lets it compete with training on
 ## What the line has found
 
 - The line's model (hybrid-pairs at width 256: 8.3M dense parameters and 67M in hashed tables) mixes attention with convolutions, as in [`language-model-research`'s topic](https://github.com/tomato414941/language-model-research/blob/main/docs/research/topics/hybrid-attention.md), and reads 7,700 to 9,500 tokens a second on 2 vCPUs, about 90 GFLOP/s.
-- Learning longer keeps paying: 1.5% to 1.9% a doubling from 8 to 32 hours ([training-length](../experiments/training-length.md)).
+- Learning longer keeps paying: 1.5% to 1.9% a doubling from 8 to 64 hours ([training-length](../experiments/training-length.md)).
 - A little more computation a token pays from 4 hours on, where it lost at one hour, and pays more the longer the training: 6 layers instead of 4 gain 0.2% at 4 hours and 1% at 16 hours, 8 layers instead of 6 gain 0.6 to 0.75% at 16 hours and 1.5 to 1.6% at 32 hours, as much as width 320 instead of 256 at 32 hours, and at 16 hours width 384 with 6 layers gains another 1.5% and 8 layers at that width another 1.2%, while width 512 gains next to nothing ([model-size](../experiments/model-size.md)).
 - A 16,384-token tokenizer helps ([tokenizers](tokenizers.md)).
 - What runs is what counts. The model writes grammatical-looking text without sense; the continuous caches, a gain in the evaluation, harm writing; a corpus index must sit in memory to answer fast, so only what fits one machine's memory can run ([writing](../experiments/writing.md), [corpus-index-serving](../experiments/corpus-index-serving.md)). Kept from token to token, the model writes about 330 tokens a second on 8 vCPUs, and about 150 with one corpus index of 1.6B tokens.

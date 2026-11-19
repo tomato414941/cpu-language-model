@@ -18,4 +18,6 @@ The evaluation's measure on the selection, knowledge-en-part-2 (the five categor
 - Rate 0.25 and rate 0.5 at 16 hours: the same (-0.06%).
 - At 8 hours, rate 1.0 of the recipe was 1.7% worse than rate 0.5.
 
-Finding: each doubling of the learning time still gains 1.5% to 1.9% at these lengths, and the gain goes to the model itself, which is what runs when the model writes ([writing](writing.md)).
+With the 16,384-token tokenizer, width 256 with 6 layers (rate 0.25) learned for 64 hours on a 2-vCPU OVHcloud VPS (run from 2026-11-17 to 19; 1,085M tokens, peak memory 2.7 GB), against the same recipe learned for 32 hours on main (597M tokens; [model-size](model-size.md)): +1.54% with the caches (+1.67% on the reserve), +1.65% for the model alone (+1.83%), better in every category, most in stem_qa (+4.3%) and math (+2.2%). It is level with the 32-hour models one step larger: 8 layers (+0.01% alone) and width 320 (-0.03%).
+
+Finding: each doubling of the learning time still gains 1.5% to 1.9% from 8 to 64 hours, and the gain goes to the model itself, which is what runs when the model writes ([writing](writing.md)). At 64 hours, 6 layers reach what 8 layers or width 320 reach at 32 hours.
