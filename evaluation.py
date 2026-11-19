@@ -2,10 +2,12 @@
 
 language-model-evaluation (pinned in pyproject.toml) holds what the language-model projects share: the tools that
 measure OLMES and Paloma as their publishers define them and that find the documents that overlap them, and the
-definitions that projects adopt. This line adopts NAME: the eleven categories that count equally, five of what a model
-answers (from OLMES) and six of what it reads (from Paloma), on a part of the larger definition's data that a CPU
-reads at every measurement: a hundred questions of each task and a fixed part of Paloma's validation text. A result
-of the larger definition, which measures every question and all of the text, compares with this line's on that part.
+definitions that projects adopt. This line adopts NAME: five categories of what a model answers (from OLMES), each
+counting 1, and what it reads, all of Paloma's text as Paloma's own aggregate weighs its domains (`text`), counting 5,
+as much as the five together; six kinds of Paloma's text are shown beside them and decide nothing. It measures a part
+of the larger definition's data that a CPU reads at every measurement: a hundred questions of each task and a fixed
+part of Paloma's validation text. A result of the larger definition, which measures every question and all of the
+text, compares with this line's on that part.
 
 The definition names its artifacts by what they hold; this line keeps them in its data directory:
 
@@ -18,7 +20,7 @@ questions or text, which no source hands out (stream.py).
 """
 from language_model_evaluation import definition
 
-NAME = "knowledge-en-part-1"
+NAME = "knowledge-en-part-2"
 DEFINITION = definition.load(NAME)
 REQUESTS = DEFINITION["olmes"]["requests"]
 SELECTION = DEFINITION["olmes"]["selection"]
@@ -26,9 +28,11 @@ RESERVE = DEFINITION["olmes"]["reserve"]["selection"]
 TEXT = DEFINITION["paloma"]["text"]
 TEXT_RESERVE = DEFINITION["paloma"]["reserve"]["text"]
 OVERLAP = DEFINITION["overlap"]["artifact"]
-# The categories that judge a configuration: those of what a model answers, those of what it reads, and all eleven.
+# The categories of what a model answers, of what it reads (the kinds of Paloma's text and its aggregate), and all of
+# them; the definition's weights say how much each judges a configuration.
 ANSWERED = tuple(category for category, parts in DEFINITION["categories"].items() if "olmes" in parts)
-READ = tuple(category for category, parts in DEFINITION["categories"].items() if "paloma" in parts)
+READ = tuple(category for category, parts in DEFINITION["categories"].items()
+             if "paloma" in parts or definition.AGGREGATE in parts)
 CATEGORIES = definition.categories(DEFINITION)
 
 
@@ -45,6 +49,7 @@ def read(domains, partial=False):
 
 
 def improvement(scores, standing):
-    """The mean of the categories' rates of improvement of `scores` on `standing` ({category: BPB}): what decides
-    whether a candidate takes the standing configuration's place, which it does when this is positive."""
+    """The categories' rates of improvement of `scores` on `standing` ({category: BPB}), weighted as the definition
+    weighs them: what decides whether a candidate takes the standing configuration's place, which it does when this
+    is positive."""
     return definition.improvement(DEFINITION, scores, standing)

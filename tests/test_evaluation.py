@@ -10,8 +10,8 @@ from olmes import SUITES
 
 
 def test_the_lines_definition_is_the_part_of_the_larger_one_and_names_what_the_data_directory_holds():
-    assert DEFINITION["within"] == "knowledge-en-1" and DEFINITION["olmes"]["per_task"] == 100
-    assert CATEGORIES == (*ANSWERED, *READ) and len(ANSWERED) == 5 and len(READ) == 6
+    assert DEFINITION["within"] == "knowledge-en-2" and DEFINITION["olmes"]["per_task"] == 100
+    assert CATEGORIES == (*ANSWERED, *READ) and len(ANSWERED) == 5 and len(READ) == 7
     for artifact in (SELECTION, TEXT, OVERLAP):
         olmes_measure.check(os.path.join("data", artifact))
 
@@ -51,13 +51,23 @@ def test_a_category_scores_the_mean_of_its_members_with_mmlu_in_four_parts_and_m
 
 def test_the_text_in_the_data_directory_holds_every_member_of_the_categories_that_are_read():
     domains = {f"{source}/{name}": 2.0 for source, name in paloma.files(os.path.join("data", TEXT))}
-    assert len(domains) == 433 and read(domains) == {category: 2.0 for category in READ}
-    assert tuple(definition.members(DEFINITION)) == READ
+    assert len(domains) == 433 and read(domains) == pytest.approx({category: 2.0 for category in READ})
+    assert READ == (*definition.members(DEFINITION), "text")
 
 
-def test_a_candidate_improves_on_the_standing_by_the_mean_of_the_eleven_categories_rates():
+def test_paloma_aggregate_weighs_each_domain_by_its_bytes_in_the_validation_text_whole():
+    domains = {f"{source}/{name}": 2.0 for source, name in paloma.files(os.path.join("data", TEXT))}
+    sizes = DEFINITION["domain_bytes"][DEFINITION["paloma"]["whole"]]
+    found = read(dict(domains, **{"ptb/ptb": 102.0}))  # Penn Treebank alone a hundred bits more per byte
+    assert found["news"] == 102.0
+    assert found["text"] == pytest.approx(2.0 + 100.0 * sizes["ptb/ptb"] / sum(sizes.values()))
+    assert sizes["ptb/ptb"] / sum(sizes.values()) < 0.003
+
+
+def test_a_candidate_improves_on_the_standing_by_its_categories_rates_with_paloma_aggregate_as_all_the_answers():
     standing = {category: 2.0 for category in CATEGORIES}
-    candidate = dict(standing, web=1.0, code=2.2)  # one category half as many bits, one a tenth more
-    assert len(CATEGORIES) == 11
-    assert improvement(candidate, standing) == pytest.approx((0.5 - 0.1) / 11)
+    assert len(CATEGORIES) == 12
+    candidate = dict(standing, text=1.0, code=2.2)  # what is read half as many bits, one answered a tenth more
+    assert improvement(candidate, standing) == pytest.approx((5 * 0.5 - 0.1) / 10)
+    assert improvement(dict(standing, web=1.0), standing) == 0  # a kind of text is shown and decides nothing
     assert improvement(standing, standing) == 0

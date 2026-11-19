@@ -21,7 +21,7 @@ a point's recording (mixing.py record) that the store already holds under KEY: f
 many million tokens of each source, scored each alone and all side by side, and the scores come back, one file for
 each size. The third compares ways of learning on one machine: each variant learns with its own arguments of
 learn.py, from the checkpoint that the store holds under KEY if --start names one, and its last point is measured:
-its recording of the questions and of Paloma's text (mixing.py record), the recording's scores in the eleven
+its recording of the questions and of Paloma's text (mixing.py record), the recording's scores in the
 categories (the model by itself, and with what stands beside it under the mixing that goes on learning) and the
 weights that it scored come back with its log and settings. With --at-once the variants run at the same time, each
 on two processors of its own, as on the line's machine, so the rented machine needs two for each; with --compare the

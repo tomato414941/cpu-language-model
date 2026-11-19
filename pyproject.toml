@@ -24,7 +24,7 @@ package = false
 
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }
-language-model-evaluation = { url = "https://github.com/tomato414941/language-model-evaluation/archive/8a6ab7d05c7abb0d78200b2c877802ccf5d3a20e.zip" }
+language-model-evaluation = { url = "https://github.com/tomato414941/language-model-evaluation/archive/d40e5dedee3253c7d897bd88eda6f408e205f955.zip" }
 
 [[tool.uv.index]]
 name = "pytorch-cpu"

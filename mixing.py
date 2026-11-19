@@ -6,8 +6,9 @@ follows, with the gate's log-weights. `score` scores ways of mixing them with ol
 as trained (the point's own scores), and mixers that go on learning while they read each window, as PAQ's mixers do.
 A window's positions before its answer are its question, so a mixer learns from them which predictor to trust.
 `record` reads Paloma's text as well (evaluation.TEXT: the part of it that the line reads, each document in rows of
-EVAL_LENGTH tokens that are scored whole), so that a scoring gives the eleven categories that judge a configuration
-(evaluation.py): five of what it answers, from the suites, and six of what it reads.
+EVAL_LENGTH tokens that are scored whole), so that a scoring gives the categories that judge a configuration
+(evaluation.py): five of what it answers, from the suites, and what it reads, Paloma's aggregate beside six
+kinds of its text.
 `record` also keeps continuous caches as further predictors (Grave et al.'s continuous cache over the model's final
 hidden states), which the gate never saw; mixers give them a prior weight. `corpus-index` predicts the same positions
 with corpus indexes (corpus_index.py) under a few settings, and `score` then scores each of their predictions beside
@@ -776,7 +777,7 @@ def main():
         line = (f"{name:44s} " + "  ".join(f"{field} {whole[field]:.4f} ({even[field]:.4f}/{odd[field]:.4f})"
                                            for field in SUITES.values())
                 + "  | " + "  ".join(f"{category} {whole[category]:.4f}" for category in ANSWERED))
-        if all(category in whole for category in READ):  # with the text: the eleven categories, held to the first way
+        if all(category in whole for category in READ):  # with the text: every category, held to the first way
             line += ("  | " + "  ".join(f"{category} {whole[category]:.4f}" for category in READ)
                      + f"  | {improvement(whole, next(iter(scores.values()))):+.2%} on the first")
         print(line, flush=True)

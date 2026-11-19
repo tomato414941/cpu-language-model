@@ -13,10 +13,14 @@ PARAGRAPH = "The quick brown fox jumps over the lazy dog and then it runs far aw
 
 
 def members_files(split="val"):
-    """A file of each member of the categories, as Paloma names them: {path in the repository: its documents}."""
+    """A file of each domain of the categories' members that the definition's whole of the split holds, as Paloma
+    names them: {path in the repository: its documents}."""
+    text = evaluation.DEFINITION["paloma"]
+    whole = text["whole"] if split == text["split"] else text["reserve"]["whole"]
     found = {}
-    for source, name in paloma.members(MEMBERS):
-        file = f"{split}_{name}.jsonl.gz" if name else f"{split}.jsonl.gz"
+    for key in evaluation.DEFINITION["domain_bytes"][whole]:
+        source, _, name = key.partition("/")
+        file = f"{split}.jsonl.gz" if name == source else f"{split}_{name}.jsonl.gz"
         found[f"{source}/{split}/{file}"] = [f"the text of {source} {name}"]
     return found
 
