@@ -28,11 +28,13 @@ The same model and the same corpus index, scored in the form that writes (`mixin
 
 The index's prior weight hardly matters (0.05 to 0.2 give the same): the mixer finds its weight as it reads. The model that runs scores 1.576 bits per byte on the selection and 1.584 on the reserve (the mean of the eleven categories).
 
-With the index of four sources (FineWeb-Edu, stackv2-html, wikimedia-other and doab, 1.6B tokens; [corpus-index-content](corpus-index-content.md)) instead, the form that writes scores 1.572 on the selection and 1.579 on the reserve with that 16-hour model. With the model of the same recipe learned for 32 hours on lab (2026-11-17, 1,057M tokens), it scores 1.558 and 1.565: the index adds 2.29% and 2.13% to the model by itself, and the form that writes gains 0.89% from 16 to 32 hours on both.
+With the index of four sources (FineWeb-Edu, stackv2-html, wikimedia-other and doab, 1.6B tokens; [corpus-index-content](corpus-index-content.md)) instead, the form that writes scores 1.572 on the selection and 1.579 on the reserve with that 16-hour model. With the model of the same recipe learned for 32 hours on lab (2026-11-17, 1,057M tokens), it scores 1.558 and 1.565. From here on, gains are the evaluation's measure since 2026-11-19, knowledge-en-part-2 (the five categories of what a model answers, and Paloma's text read as one aggregate, which counts as much as the five together), scored again from the recordings; the scores are still the mean of the eleven categories. The index adds 2.11% and 1.97% to the 32-hour model by itself (2.29% and 2.13% by the eleven categories' mean rate), and the form that writes gains 0.82% from 16 to 32 hours on both (0.89%).
 
 With width 256 and 6 layers learned for 32 hours on main (597M tokens), the form that writes scores 1.547 on the selection and 1.555 on the reserve, 0.88% and 0.82% better than the 4-layer model of 32 hours; the 6 layers are worse in stem_qa (-2.8%) and nonstem_qa (-1.1%) and better in code (+5.0%) and math (+2.3%).
 
-With 8 layers learned for 32 hours on lab (563M tokens), the form that writes scores 1.524 on the selection and 1.530 on the reserve, 1.51% and 1.66% better than the 6-layer model of 32 hours and better in all eleven categories, most in code (+3.6% and +3.8%) and math (+3.5%).
+With 8 layers learned for 32 hours on lab (563M tokens), the form that writes scores 1.524 on the selection and 1.530 on the reserve, 1.58% and 1.79% better than the 6-layer model of 32 hours and better in every category, most in code (+3.6% and +3.8%) and math (+3.5%).
+
+With width 320 and 6 layers learned for 32 hours on main (442M tokens), the form that writes scores 1.521 on the selection and 1.526 on the reserve, 1.62% and 1.82% better than width 256 with 6 layers and level with 8 layers (+0.03% and +0.02%): better in stem_qa (+1.9% and +1.7%) and nonstem_qa (+2.6% and +2.8%), worse in math (-1.7% and -1.6%) and code (-1.5% and -1.8%), and 0.1% worse in Paloma's text.
 
 ## How fast it writes
 

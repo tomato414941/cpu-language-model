@@ -1,5 +1,7 @@
 # Model size
 
+Gains are the evaluation's measure, knowledge-en-part-2: the rates of the five categories of what a model answers, each counting once, and of Paloma's text read as one aggregate (each domain weighed by its bytes, as Paloma weighs them), counting as much as the five together. Every run here was scored again by it from its recording on 2026-11-19. Under the eleven categories' mean rate used before (knowledge-en-1), the gains differ by 0.15 points at most, and only width 512 against 384 at 16 hours changes its sign (-0.03% then).
+
 ## At 4 hours
 
 Run on 2026-11-14. In a one-hour budget a wider model lost (width 320: -2.65% in `cpu-language-model-autoresearch`). Does a larger model pay at a longer budget, on CPUs where every extra operation costs tokens read?
@@ -9,11 +11,11 @@ Four runs at once on one 8-vCPU server, two processors each, 4 hours, rate 0.3 o
 | model | compute a token | tokens | peak memory | with the caches | model alone |
 |---|---|---|---|---|---|
 | width 256, 4 layers | 1 | 159M | 2.2 GB | base | base |
-| width 320 | 1.4 | 119M | 2.5 GB | +0.19% | +0.30% |
-| width 384 | 1.9 | 90M | 2.8 GB | -0.16% | -0.16% |
-| width 256, 6 layers | 1.5 | 115M | 2.4 GB | +0.24% | +0.39% |
+| width 320 | 1.4 | 119M | 2.5 GB | +0.22% | +0.33% |
+| width 384 | 1.9 | 90M | 2.8 GB | -0.16% | -0.17% |
+| width 256, 6 layers | 1.5 | 115M | 2.4 GB | +0.24% | +0.38% |
 
-The same day, product-key memory layers (a table of 262,144 or 1,048,576 rows, eight rows read a token) against width 256 with 4 layers, on the same terms: -0.65% (262,144 rows), -0.75% (1,048,576 rows), -0.50% (6 layers with 262,144 rows). The memory slows each update, so fewer tokens are read in the 4 hours.
+The same day, product-key memory layers (a table of 262,144 or 1,048,576 rows, eight rows read a token) against width 256 with 4 layers, on the same terms, with the caches and alone: -0.74% and -0.94% (262,144 rows), -0.87% and -0.97% (1,048,576 rows), -0.53% and -0.74% (6 layers with 262,144 rows). The memory slows each update, so fewer tokens are read in the 4 hours.
 
 ## At 16 hours
 
@@ -22,39 +24,44 @@ Width 256 with 6 layers (run on 2026-11-15 and 16) against 4 layers (run on 2026
 | model | compute a token | tokens | with the caches | model alone |
 |---|---|---|---|---|
 | width 256, 4 layers | 1 | 446M | base | base |
-| width 256, 6 layers | 1.5 | 306M | +0.98% | +1.28% |
+| width 256, 6 layers | 1.5 | 306M | +1.02% | +1.25% |
 
-The model alone with 6 layers is better in all eleven categories, most in math (+3.4%) and code (+2.3%).
+The model alone with 6 layers is better in every category, most in math (+3.4%) and code (+2.3%).
 
 With the 16,384-token tokenizer (run on 2026-11-17): four runs at once on one 8-vCPU server, two processors each, the same recipe, against width 256 with 6 layers:
 
 | model | tokens | peak memory | with the caches | model alone |
 |---|---|---|---|---|
 | width 256, 6 layers | 372M | 2.5 GB | base | base |
-| width 256, 8 layers | 289M | 2.7 GB | +0.65% | +0.76% |
-| width 320, 6 layers | 268M | 2.9 GB | +0.74% | +0.93% |
-| width 384, 6 layers | 206M | 3.3 GB | +1.22% | +1.43% |
+| width 256, 8 layers | 289M | 2.7 GB | +0.63% | +0.75% |
+| width 320, 6 layers | 268M | 2.9 GB | +0.74% | +0.92% |
+| width 384, 6 layers | 206M | 3.3 GB | +1.23% | +1.46% |
 
-Width 384 with 6 layers is better alone in all eleven categories; 8 layers lose 3.1% in stem_qa while gaining most in math and code.
+Width 384 with 6 layers is better alone in every category; 8 layers lose 3.1% in stem_qa while gaining most in math and code.
 
 A second run of three at once on the same terms, against width 384 with 6 layers:
 
 | model | tokens | peak memory | with the caches | model alone |
 |---|---|---|---|---|
 | width 384, 6 layers | 237M | 3.3 GB | base | base |
-| width 512, 6 layers | 148M | 4.2 GB | -0.03% | -0.04% |
-| width 384, 8 layers | 183M | 3.6 GB | +0.92% | +1.11% |
+| width 512, 6 layers | 148M | 4.2 GB | +0.08% | +0.08% |
+| width 384, 8 layers | 183M | 3.6 GB | +0.99% | +1.16% |
 
-At width 384, 8 layers are better alone in all eleven categories, stem_qa (+2.2%) and nonstem_qa (+2.1%) among the most.
+At width 384, 8 layers are better alone in every category, stem_qa (+2.2%) and nonstem_qa (+2.1%) among the most. Width 512 is a little better in the questions and a little worse in Paloma's text: level with width 384.
 
-At 32 hours with the 16,384-token tokenizer, width 256 with 6 layers (main, 597M tokens) against 4 layers (lab, 1,057M tokens), on two machines of the same type: +0.61% with the caches, +0.86% for the model alone. The 6 layers gain most in code (+5.2%) and math (+2.3%) and lose in stem_qa (-2.4%) and nonstem_qa (-1.2%).
+## At 32 hours
 
-Width 256 with 8 layers learned for 32 hours on lab too (run on 2026-11-17 and 18; 563M tokens, peak memory 2.7 GB). Against 4 layers on the same machine: +2.04% with the caches, +2.38% for the model alone. Against 6 layers: +1.45% and +1.54%, better alone in all eleven categories, most in code (+3.6%) and math (+3.5%). Lab reads faster than main, where the 6 layers learned: with a third more computation a token, the 8 layers still read only 6% fewer tokens. At 16 hours, 8 layers had gained 0.65% and 0.76% on 6.
+With the 16,384-token tokenizer, width 256 with 6 layers (main, 597M tokens) against 4 layers (lab, 1,057M tokens), on two machines of the same type: +0.66% with the caches, +0.89% for the model alone. The 6 layers gain most in code (+5.2%) and math (+2.3%) and lose in stem_qa (-2.4%) and nonstem_qa (-1.2%).
 
-Findings:
+Width 256 with 8 layers learned for 32 hours on lab too (run on 2026-11-17 and 18; 563M tokens, peak memory 2.7 GB). Against 4 layers on the same machine: +2.16% with the caches, +2.49% for the model alone. Against 6 layers: +1.51% and +1.63%, better alone in every category, most in code (+3.6%) and math (+3.5%). Lab reads faster than main, where the 6 layers learned: with a third more computation a token, the 8 layers still read only 6% fewer tokens. At 16 hours, 8 layers had gained 0.63% and 0.75% on 6.
+
+Width 320 with 6 layers learned for 32 hours on main (run on 2026-11-17 to 19; 442M tokens, peak memory 3.0 GB). Against width 256 with 6 layers on the same machine: +1.57% with the caches, +1.67% for the model alone, better alone in every category, most in stem_qa (+3.7%) and nonstem_qa (+3.3%). Against 8 layers at width 256: +0.06% and +0.03% (+0.10% and +0.06% on the reserve), level though it read 22% fewer tokens on the slower machine: better in stem_qa (+1.8%) and nonstem_qa (+2.7%), worse in math (-1.7%) and code (-1.3%), and 0.1% worse in Paloma's text.
+
+## Findings
 
 - A little more computation a token (1.4 to 1.5 times) gains about 0.2% at 4 hours, where it lost at one hour, and about 1% at 16 hours, though it reads a third fewer tokens: the longer the training, the larger the best model.
-- At width 256, 8 layers gain about twice as much on 6 at 32 hours (1.5%) as at 16 hours (0.7 to 0.8%).
-- At 16 hours the gains keep growing with the model: width 384 with 6 layers, reading 45% fewer tokens than width 256, is 1.4% better alone, and 8 layers at width 384 another 1.1%. Widening from 256 to 384 pays before deepening; beyond 384, width 512 gains nothing at 16 hours while 8 layers do.
+- At width 256, 8 layers gain more than twice as much on 6 at 32 hours (1.5 to 1.6%) as at 16 hours (0.6 to 0.75%).
+- At 32 hours, widening from 256 to 320 gains as much as deepening from 6 to 8 layers (1.6 to 1.7% alone), the width in the questions, the depth in math and code.
+- At 16 hours the gains keep growing with the model: width 384 with 6 layers, reading 45% fewer tokens than width 256, is 1.5% better alone, and 8 layers at width 384 another 1.2%. Widening from 256 to 384 pays before deepening; beyond 384, width 512 gains next to nothing at 16 hours while 8 layers do.
 - Training memory limits the size on the 4 GB machines: width 384 with 6 layers peaks at 3.3 GB, too close to the 3.4 GB that such a machine leaves free, and 8 layers at 3.6 GB.
 - The memory layers do not pay at 4 hours. Whether they pay at longer budgets is not measured.
