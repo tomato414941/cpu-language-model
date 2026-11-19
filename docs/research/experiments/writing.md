@@ -32,6 +32,8 @@ With the index of four sources (FineWeb-Edu, stackv2-html, wikimedia-other and d
 
 With width 256 and 6 layers learned for 32 hours on main (597M tokens), the form that writes scores 1.547 on the selection and 1.555 on the reserve, 0.88% and 0.82% better than the 4-layer model of 32 hours; the 6 layers are worse in stem_qa (-2.8%) and nonstem_qa (-1.1%) and better in code (+5.0%) and math (+2.3%).
 
+With 8 layers learned for 32 hours on lab (563M tokens), the form that writes scores 1.524 on the selection and 1.530 on the reserve, 1.51% and 1.66% better than the 6-layer model of 32 hours and better in all eleven categories, most in code (+3.6% and +3.8%) and math (+3.5%).
+
 ## How fast it writes
 
 Run on 2026-11-18 on one 8-vCPU server: the 6-layer model of 32 hours writes 200 tokens after each of four prompts, alone and with a corpus index of 1.6B FineWeb-Edu tokens held in memory (under the online mixer, at 0.1), each form reading each token once and keeping each position's computation (write.py's default since `GPT.step`: the attention's keys and values, the convolutions' running sums) or reading the whole row again for each token (`--recompute`):
