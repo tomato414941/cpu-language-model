@@ -24,13 +24,13 @@ Methods that look up a table from the token or the few tokens before it, and add
 
 A corpus index keeps a source's tokens and their suffix array, and predicts the next token from what followed the longest matching histories (`corpus_index.py`).
 
-- One index of 1.6B FineWeb-Edu tokens adds about 2.9% beside the model and its caches ([corpus-index-one-slice](../experiments/corpus-index-one-slice.md)). Other sources add 0.2% to 2% each, most where their text resembles the evaluation's ([corpus-index-sources](../experiments/corpus-index-sources.md)).
+- One index of 1.6B FineWeb-Edu tokens adds about 2.7% beside the model and its caches ([corpus-index-one-slice](../experiments/corpus-index-one-slice.md)). Other sources add 0.2% to 1.8% each, most where their text resembles the evaluation's ([corpus-index-sources](../experiments/corpus-index-sources.md)).
 - Several sources in one index beat the same sources kept apart by about 0.1% ([corpus-index-union](../experiments/corpus-index-union.md)).
 - Sampling 256 followers an order is worth its time; exact counts predict better alone but worse in the mixture ([corpus-index-lookups](../experiments/corpus-index-lookups.md)).
 - Reading the index while learning adds nothing on top of mixing it in afterwards ([index-suggestions](../experiments/index-suggestions.md)).
 - An index takes 6 bytes a token and answers fast only from memory ([corpus-index-serving](../experiments/corpus-index-serving.md)). The evaluation's best configuration, 60 slices beside several models, cannot run on this project's machines; what can is the slices that fit one machine's memory.
 
-Whether to use: one or a few slices that fit the machine that runs the model, chosen for the most gain per gigabyte. At 1.6B tokens, one index of several sources that gain most (FineWeb-Edu, stackv2-html, wikimedia-other, doab) beats FineWeb-Edu alone by about 0.3%, and each doubling of its size from 0.2B to 1.6B tokens adds 0.4% to 0.6% to the model that writes ([corpus-index-content](../experiments/corpus-index-content.md)).
+Whether to use: one or a few slices that fit the machine that runs the model, chosen for the most gain per gigabyte. At 1.6B tokens, one index of several sources that gain most (FineWeb-Edu, stackv2-html, wikimedia-other, doab) beats FineWeb-Edu alone by about 0.3%, and each doubling of its size from 0.2B to 1.6B tokens adds 0.35% to 0.55% to the model that writes ([corpus-index-content](../experiments/corpus-index-content.md)).
 
 ## Updating only the rows used
 

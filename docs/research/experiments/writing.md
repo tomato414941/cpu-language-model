@@ -12,23 +12,23 @@ The v2x16k 16-hour model (see [tokenizers](tokenizers.md)) continued four prompt
 | with both | repeats again | 16-19 | 4.1-4.3 GB |
 
 - At first the mixer and the caches also learned from the tokens the model wrote. They counted each of its choices as right, and every form with them fell into repeating one word ("who who who"). Since then `write.py` lets them learn from and remember the prompt alone (`parts.OnlineMixture`'s `following`). The caches still repeat the prompt's words.
-- So the continuous caches, which gain about 1.5% to 2.4% in the evaluation, harm writing: they are left out when the model writes.
+- So the continuous caches, which gain 1.0% to 1.9% in the evaluation, harm writing: they are left out when the model writes.
 - The corpus index does not harm writing; whether it improves the text cannot be seen at this quality.
 - No form writes text with sense. What lacks is the model itself.
 
 ## The score of what writes
 
-The same model and the same corpus index, scored in the form that writes (`mixing.py models --plain` with the index's saved predictions: the model by itself and the index, under the online mixer, without the caches). The evaluation's measure on the model by itself:
+The same model and the same corpus index, scored in the form that writes (`mixing.py models --plain` with the index's saved predictions: the model by itself and the index, under the online mixer, without the caches). The evaluation's measure on the model by itself, knowledge-en-part-2 (the five categories of what a model answers, and Paloma's text read as one aggregate, which counts as much as the five together; [model-size](model-size.md)), scored again from the recordings and the saved predictions on 2026-11-19. Under the eleven categories' mean rate used before, the gains were 0.16 to 0.65 points higher, most where the caches stand beside the model.
 
 | | selection | reserve |
 |---|---|---|
-| with the corpus index (the form that writes) | +2.16% | +2.07% |
-| with the continuous caches | +1.86% | +1.89% |
-| with both | +3.98% | +3.91% |
+| with the corpus index (the form that writes) | +1.98% | +1.91% |
+| with the continuous caches | +1.44% | +1.42% |
+| with both | +3.36% | +3.26% |
 
 The index's prior weight hardly matters (0.05 to 0.2 give the same): the mixer finds its weight as it reads. The model that runs scores 1.576 bits per byte on the selection and 1.584 on the reserve (the mean of the eleven categories).
 
-With the index of four sources (FineWeb-Edu, stackv2-html, wikimedia-other and doab, 1.6B tokens; [corpus-index-content](corpus-index-content.md)) instead, the form that writes scores 1.572 on the selection and 1.579 on the reserve with that 16-hour model. With the model of the same recipe learned for 32 hours on lab (2026-11-17, 1,057M tokens), it scores 1.558 and 1.565. From here on, gains are the evaluation's measure since 2026-11-19, knowledge-en-part-2 (the five categories of what a model answers, and Paloma's text read as one aggregate, which counts as much as the five together), scored again from the recordings; the scores are still the mean of the eleven categories. The index adds 2.11% and 1.97% to the 32-hour model by itself (2.29% and 2.13% by the eleven categories' mean rate), and the form that writes gains 0.82% from 16 to 32 hours on both (0.89%).
+With the index of four sources (FineWeb-Edu, stackv2-html, wikimedia-other and doab, 1.6B tokens; [corpus-index-content](corpus-index-content.md)) instead, the form that writes scores 1.572 on the selection and 1.579 on the reserve with that 16-hour model. With the model of the same recipe learned for 32 hours on lab (2026-11-17, 1,057M tokens), it scores 1.558 and 1.565. The scores are the mean of the eleven categories, as above, and the gains knowledge-en-part-2's. The index adds 2.11% and 1.97% to the 32-hour model by itself (2.29% and 2.13% by the eleven categories' mean rate), and the form that writes gains 0.82% from 16 to 32 hours on both (0.89%).
 
 With width 256 and 6 layers learned for 32 hours on main (597M tokens), the form that writes scores 1.547 on the selection and 1.555 on the reserve, 0.88% and 0.82% better than the 4-layer model of 32 hours; the 6 layers are worse in stem_qa (-2.8%) and nonstem_qa (-1.1%) and better in code (+5.0%) and math (+2.3%).
 

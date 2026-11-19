@@ -11,11 +11,11 @@ The runs: the line's recipe (hybrid-pairs, width 256, the v1 tokenizer, the same
 | 16 hours, rate 0.25 | A | 446M |
 | 32 hours, rate 0.25 | B | 1,095M |
 
-The evaluation's measure on the selection:
+The evaluation's measure on the selection, knowledge-en-part-2 (the five categories of what a model answers, and Paloma's text read as one aggregate, which counts as much as the five together; [model-size](model-size.md)), each run scored again from its recording on 2026-11-19. Under the eleven categories' mean rate used before, the gains differ by 0.14 points at most.
 
-- 16 hours (rate 0.5) on 8 hours: +1.73% with the continuous caches, +1.91% for the model alone.
-- 32 hours on 16 hours (rate 0.5), on the same machine: +1.68% with the caches, +1.78% for the model alone, better in all eleven categories by 0.5% to 2.6%.
-- Rate 0.25 and rate 0.5 at 16 hours: the same (+0.01%).
+- 16 hours (rate 0.5) on 8 hours: +1.79% with the continuous caches, +1.91% for the model alone.
+- 32 hours on 16 hours (rate 0.5), on the same machine: +1.54% with the caches, +1.64% for the model alone, better in every category by 0.4% to 2.6%.
+- Rate 0.25 and rate 0.5 at 16 hours: the same (-0.06%).
 - At 8 hours, rate 1.0 of the recipe was 1.7% worse than rate 0.5.
 
-Finding: each doubling of the learning time still gains about 1.7% at these lengths, and the gain goes to the model itself, which is what runs when the model writes ([writing](writing.md)).
+Finding: each doubling of the learning time still gains 1.5% to 1.9% at these lengths, and the gain goes to the model itself, which is what runs when the model writes ([writing](writing.md)).
