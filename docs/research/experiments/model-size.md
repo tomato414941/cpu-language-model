@@ -1,6 +1,6 @@
 # Model size
 
-Gains are the evaluation's measure, knowledge-en-part-2: the rates of the five categories of what a model answers, each counting once, and of Paloma's text read as one aggregate (each domain weighed by its bytes, as Paloma weighs them), counting as much as the five together. Every run here was scored again by it from its recording on 2026-11-19. Under the eleven categories' mean rate used before (knowledge-en-1), the gains differ by 0.15 points at most, and only width 512 against 384 at 16 hours changes its sign (-0.03% then).
+Gains are the evaluation's measure, knowledge-en-part-2: the rates of the five categories of what a model answers, each counting once, and of Paloma's text read as one aggregate (each domain weighed by its bytes, as Paloma weighs them), counting as much as the five together. Every run here was scored again by it from its recording on 2026-11-19, and those of widths 384 and 448 at 32 hours were scored by it from the start. Under the eleven categories' mean rate used before (knowledge-en-1), the gains differ by 0.26 points at most, and only width 512 against 384 at 16 hours changes its sign (-0.03% then).
 
 ## At 4 hours
 
@@ -57,6 +57,18 @@ Width 256 with 8 layers learned for 32 hours on lab too (run on 2026-11-17 and 1
 
 Width 320 with 6 layers learned for 32 hours on main (run on 2026-11-17 to 19; 442M tokens, peak memory 3.0 GB). Against width 256 with 6 layers on the same machine: +1.57% with the caches, +1.67% for the model alone, better alone in every category, most in stem_qa (+3.7%) and nonstem_qa (+3.3%). Against 8 layers at width 256: +0.06% and +0.03% (+0.10% and +0.06% on the reserve), level though it read 22% fewer tokens on the slower machine: better in stem_qa (+1.8%) and nonstem_qa (+2.7%), worse in math (-1.7%) and code (-1.3%), and 0.1% worse in Paloma's text.
 
+Three runs at once on one 8-vCPU server, two processors each, as at 16 hours (run on 2026-11-18 and 19), against width 384 with 8 layers:
+
+| model | compute a token | tokens | peak memory | with the caches | model alone |
+|---|---|---|---|---|---|
+| width 384, 8 layers | 1 | 355M | 3.7 GB | base | base |
+| width 384, 10 layers | 1.24 | 290M | 4.0 GB | +0.16% | +0.30% |
+| width 448, 8 layers | 1.29 | 280M | 4.1 GB | -0.45% | -0.40% |
+
+The reserve gives the same: +0.16% and +0.31%, -0.34% and -0.29%. The 10 layers gain in code (+2.3%) and gen_qa (+1.1%) and lose in nonstem_qa (-2.2%) and news (-2.1%). Under the eleven categories' mean rate, where news counts, they would be level (+0.03% and +0.07%). Width 448 loses in math (-1.8%) and nonstem_qa (-2.2%) and is level in Paloma's text.
+
+Width 384 with 8 layers at 32 hours is better alone than the same model at 16 hours by 2.24% (2.14% with the caches), in every category. It is also better, in every category, than the earlier models that learned on other machines with two processors each: by 2.50% alone (2.27% with the caches) than 8 layers at width 256 of 32 hours, by 2.46% (2.20%) than width 320 with 6 layers of 32 hours, and by 2.48% (2.24%) than 6 layers at width 256 learned for 64 hours. It read 355M tokens, against their 563M, 442M and 1,085M.
+
 ## Findings
 
 - A little more computation a token (1.4 to 1.5 times) gains about 0.2% at 4 hours, where it lost at one hour, and about 1% at 16 hours, though it reads a third fewer tokens: the longer the training, the larger the best model.
@@ -64,5 +76,6 @@ Width 320 with 6 layers learned for 32 hours on main (run on 2026-11-17 to 19; 4
 - At 32 hours, widening from 256 to 320 gains as much as deepening from 6 to 8 layers (1.6 to 1.7% alone), the width in the questions, the depth in math and code.
 - Learning 6 layers for 64 hours instead of 32 gains as much as either ([training-length](training-length.md)).
 - At 16 hours the gains keep growing with the model: width 384 with 6 layers, reading 45% fewer tokens than width 256, is 1.5% better alone, and 8 layers at width 384 another 1.2%. Widening from 256 to 384 pays before deepening; beyond 384, width 512 gains next to nothing at 16 hours while 8 layers do.
+- At 32 hours, width 384 with 8 layers is 2.2% to 2.5% better than every smaller model of 32 hours, and than 6 layers at width 256 learned twice as long. Beyond it the gains stop: 10 layers add 0.2% to 0.3% for 24% more computation a token, and width 448 loses 0.3% to 0.45%.
 - Training memory limits the size on the 4 GB machines: width 384 with 6 layers peaks at 3.3 GB, too close to the 3.4 GB that such a machine leaves free, and 8 layers at 3.6 GB.
 - The memory layers do not pay at 4 hours. Whether they pay at longer budgets is not measured.

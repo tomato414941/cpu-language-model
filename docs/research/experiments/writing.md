@@ -38,6 +38,8 @@ With width 320 and 6 layers learned for 32 hours on main (442M tokens), the form
 
 With 6 layers learned for 64 hours on a 2-vCPU OVHcloud VPS (1,085M tokens; [training-length](training-length.md)), the form that writes scores 1.524 on the selection and 1.530 on the reserve, 1.43% and 1.55% better than the 6 layers of 32 hours and a little behind 8 layers (-0.16% and -0.26%) and width 320 (-0.20% and -0.28%) of 32 hours.
 
+With width 384 and 8 layers learned for 32 hours on two processors of an 8-vCPU server (run on 2026-11-18 and 19, 355M tokens; [model-size](model-size.md)), the form that writes scores 1.490 on the selection and 1.495 on the reserve. That is better in every category than 8 layers at width 256 of 32 hours (by 2.32% and 2.27%) and than width 320 with 6 layers (by 2.28% and 2.24%). With 10 layers at width 384 (290M tokens), it scores 1.489 and 1.494: 0.34% and 0.33% better than 8 layers, but worse in nonstem_qa and news. With width 448 and 8 layers (280M tokens), it scores 1.495 and 1.499, 0.38% and 0.31% worse.
+
 ## How fast it writes
 
 Run on 2026-11-18 on one 8-vCPU server: the 6-layer model of 32 hours writes 200 tokens after each of four prompts, alone and with a corpus index of 1.6B FineWeb-Edu tokens held in memory (under the online mixer, at 0.1), each form reading each token once and keeping each position's computation (write.py's default since `GPT.step`: the attention's keys and values, the convolutions' running sums) or reading the whole row again for each token (`--recompute`):

@@ -20,4 +20,6 @@ The evaluation's measure on the selection, knowledge-en-part-2 (the five categor
 
 With the 16,384-token tokenizer, width 256 with 6 layers (rate 0.25) learned for 64 hours on a 2-vCPU OVHcloud VPS (run from 2026-11-17 to 19; 1,085M tokens, peak memory 2.7 GB), against the same recipe learned for 32 hours on main (597M tokens; [model-size](model-size.md)): +1.54% with the caches (+1.67% on the reserve), +1.65% for the model alone (+1.83%), better in every category, most in stem_qa (+4.3%) and math (+2.2%). It is level with the 32-hour models one step larger: 8 layers (+0.01% alone) and width 320 (-0.03%).
 
-Finding: each doubling of the learning time still gains 1.5% to 1.9% from 8 to 64 hours, and the gain goes to the model itself, which is what runs when the model writes ([writing](writing.md)). At 64 hours, 6 layers reach what 8 layers or width 320 reach at 32 hours.
+At width 384 with 8 layers, 32 hours gain 2.14% with the caches and 2.24% for the model alone on 16 hours, in every category (on the selection; each run on two processors of an 8-vCPU server of the same type; [model-size](model-size.md)).
+
+Finding: each doubling of the learning time still gains 1.5% to 1.9% from 8 to 64 hours at width 256, and 2.1% to 2.2% from 16 to 32 hours at width 384 with 8 layers. The gain goes to the model itself, which is what runs when the model writes ([writing](writing.md)). At 64 hours, 6 layers reach what 8 layers or width 320 reach at 32 hours.
