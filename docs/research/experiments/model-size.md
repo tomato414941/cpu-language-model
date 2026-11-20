@@ -1,6 +1,6 @@
 # Model size
 
-Gains are the evaluation's measure, knowledge-en-part-2: the rates of the five categories of what a model answers, each counting once, and of Paloma's text read as one aggregate (each domain weighed by its bytes, as Paloma weighs them), counting as much as the five together. Every run here was scored again by it from its recording on 2026-11-19, and those of widths 384 and 448 at 32 hours were scored by it from the start. Under the eleven categories' mean rate used before (knowledge-en-1), the gains differ by 0.26 points at most, and only width 512 against 384 at 16 hours changes its sign (-0.03% then).
+Gains are the evaluation's measure, knowledge-en-part-2: the rates of the five categories of what a model answers, each counting once, and of Paloma's text read as one aggregate (each domain weighed by its bytes, as Paloma weighs them), counting as much as the five together. Every run here was scored again by it from its recording on 2026-11-19, and the runs learned since (widths 384 and 448, the memory layer and the second run of 6 layers, all at 32 hours) were scored by it from the start. Under the eleven categories' mean rate used before (knowledge-en-1), the gains differ by 0.26 points at most, and only width 512 against 384 at 16 hours changes its sign (-0.03% then).
 
 ## At 4 hours
 
@@ -69,6 +69,10 @@ The reserve gives the same: +0.16% and +0.31%, -0.34% and -0.29%. The 10 layers 
 
 Width 384 with 8 layers at 32 hours is better alone than the same model at 16 hours by 2.24% (2.14% with the caches), in every category. It is also better, in every category, than the earlier models that learned on other machines with two processors each: by 2.50% alone (2.27% with the caches) than 8 layers at width 256 of 32 hours, by 2.46% (2.20%) than width 320 with 6 layers of 32 hours, and by 2.48% (2.24%) than 6 layers at width 256 learned for 64 hours. It read 355M tokens, against their 563M, 442M and 1,085M.
 
+Width 256 with 6 layers learned again for 32 hours, on two processors of a 4-vCPU OVHcloud VPS (run on 2026-11-18 to 20; 547M tokens, against main's 597M), scores 0.16% better alone than main's run (0.25% on the reserve; with the caches 0.17% and 0.25%). It is 2.2% to 2.7% better in stem_qa, 1.0% worse in news and 0.1% worse in Paloma's text. Two runs of the same recipe on two machines thus differ by about 0.2%, as much as 10 layers gain on 8 at width 384.
+
+Beside it on the same VPS, the same model with a product-key memory layer of 262,144 rows (eight rows read a token; 67M more parameters in tables), against it: -0.18% with the caches, -0.17% for the model alone (-0.21% and -0.14% on the reserve), a little worse in most categories. It read 478M tokens, 13% fewer, and peaked at 3.3 GB against 2.5 GB.
+
 ## Findings
 
 - A little more computation a token (1.4 to 1.5 times) gains about 0.2% at 4 hours, where it lost at one hour, and about 1% at 16 hours, though it reads a third fewer tokens: the longer the training, the larger the best model.
@@ -78,4 +82,5 @@ Width 384 with 8 layers at 32 hours is better alone than the same model at 16 ho
 - At 16 hours the gains keep growing with the model: width 384 with 6 layers, reading 45% fewer tokens than width 256, is 1.5% better alone, and 8 layers at width 384 another 1.2%. Widening from 256 to 384 pays before deepening; beyond 384, width 512 gains next to nothing at 16 hours while 8 layers do.
 - At 32 hours, width 384 with 8 layers is 2.2% to 2.5% better than every smaller model of 32 hours, and than 6 layers at width 256 learned twice as long. Beyond it the gains stop: 10 layers add 0.2% to 0.3% for 24% more computation a token, and width 448 loses 0.3% to 0.45%.
 - Training memory limits the size on the 4 GB machines: width 384 with 6 layers peaks at 3.3 GB, too close to the 3.4 GB that such a machine leaves free, and 8 layers at 3.6 GB.
-- The memory layers do not pay at 4 hours. Whether they pay at longer budgets is not measured.
+- Two runs of the same recipe on two machines differ by about 0.2%, so a gain of that size, as 10 layers' on 8 at width 384, is not settled by one pair of runs.
+- The memory layers do not pay: they lose 0.5% to 1% at 4 hours and 0.1% to 0.2% at 32 hours, slowing each update and taking 0.8 GB more memory.
