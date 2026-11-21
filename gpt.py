@@ -20,6 +20,7 @@ import torch.nn.functional as F
 from torch.optim._functional import sparse_adam
 from torch.optim.adamw import adamw
 
+import spelling
 from state_tables import StateTables
 
 
@@ -65,6 +66,9 @@ class GPTConfig:
     mlp_shift: bool = False        # an MLP's input mixed with the position before's, by a learned share (14a959c)
     branch_tanh: bool = False      # each branch reads tanh(a x) * w + b, learned, instead of x normalized (b89f71a)
     head_slope: bool = False       # the head's in-group logits below zero scaled by a learned slope (bb1dd86)
+    spelling_groups: bool = False  # tokens spelled alike (spelling.py) read the pair tables' same rows (55715f6)
+    spelling_trigrams: int = 0     # rows of a table of byte trigrams whose mean over a token's spelling joins its
+                                   # embedding (93f2b44; 0: none)
 
 
 def norm(x):
@@ -475,6 +479,19 @@ class GPT(nn.Module):
             raise ValueError(f"{len(config.pair_buckets)} tables of token pairs do not divide {config.n_embd}")
         self.pairs = (nn.Embedding(sum(config.pair_buckets), config.n_embd // len(config.pair_buckets), sparse=True)
                       if config.pair_buckets else None)
+        # The token that each token is spelled as, for the pair tables (each its own until configure sets them), and
+        # a table of byte trigrams whose mean over each token's spelling is added to its embedding: both made from
+        # the tokenizer's vocabulary (configure), and saved with the weights.
+        if config.spelling_groups:
+            self.register_buffer("pair_ids", torch.arange(config.vocab_size))
+        if config.spelling_trigrams:
+            with torch.random.fork_rng(devices=[]):  # the other weights start as they would without it
+                self.spelling = nn.EmbeddingBag(config.spelling_trigrams, config.n_embd, mode="mean",
+                                                include_last_offset=True)
+            self.register_buffer("spelling_rows", torch.zeros(0, dtype=torch.long))
+            self.register_buffer("spelling_offsets", torch.zeros(config.vocab_size + 1, dtype=torch.long))
+        else:
+            self.spelling = None
         # Hashed n-gram tables, added to the normalized input embedding. Their gradients are sparse, so that an update
         # reads and writes only the rows a batch used, and they start at zero, so that adding them to a trained model
         # leaves its predictions unchanged. Tables narrower than the model reach it through a learned projection.
@@ -544,6 +561,8 @@ class GPT(nn.Module):
             torch.nn.init.zeros_(table.weight)
         if self.pairs is not None:
             torch.nn.init.zeros_(self.pairs.weight)
+        if self.spelling is not None:  # at zero: what the spellings add starts at nothing
+            torch.nn.init.zeros_(self.spelling.weight)
         if self.match_rows is not None:
             torch.nn.init.zeros_(self.match_rows.weight)
         if self.suggested is not None:  # at zero: a model that gains the suggestions predicts as it did
@@ -573,6 +592,7 @@ class GPT(nn.Module):
         excluded = (self.transformer.wte.weight.numel() + sum(ve.weight.numel() for ve in self.value_embeds.values())
                     + sum(table.weight.numel() for table in self.ngrams)
                     + (self.pairs.weight.numel() if self.pairs is not None else 0)
+                    + (self.spelling.weight.numel() if self.spelling is not None else 0)
                     + (self.match_rows.weight.numel() if self.match_rows is not None else 0)
                     + (self.suggested.weight.numel() if self.suggested is not None else 0)
                     + (self.state_tables.rows.weight.numel() if self.state_tables is not None else 0)
@@ -604,7 +624,8 @@ class GPT(nn.Module):
         if self.lm_head.log_slope is not None:
             decays.append(self.lm_head.log_slope)
         groups = head + [
-            dict(adam, params=list(self.transformer.wte.parameters()), lr=embedding_lr * scale),
+            dict(adam, params=list(self.transformer.wte.parameters())
+                 + (list(self.spelling.parameters()) if self.spelling is not None else []), lr=embedding_lr * scale),
             *([dict(adam, kind="sparse_adam", params=[self.pairs.weight], lr=embedding_lr * scale)]
               if self.pairs is not None else []),
             *([dict(adam, kind="sparse_adam", params=[self.memory.values.weight], lr=embedding_lr * scale)]
@@ -629,15 +650,45 @@ class GPT(nn.Module):
             group["initial_lr"] = group["lr"]
         return optimizer
 
+    def configure(self, tokenizer):
+        """Make what the model knows of its tokens' spellings from the tokenizer's vocabulary (spelling.py): which
+        tokens the pair tables read as one, and each token's byte trigrams. Done before weights are loaded, which
+        bring them with them."""
+        if not (self.config.spelling_groups or self.config.spelling_trigrams):
+            return
+        pieces, special = spelling.vocabulary(tokenizer)
+        if self.config.spelling_groups:
+            self.pair_ids.copy_(torch.tensor(spelling.spelling_groups(pieces, special)))
+        if self.spelling is not None:
+            rows, offsets = spelling.spelling_bags(pieces, special, self.config.spelling_trigrams)
+            self.spelling_rows = torch.tensor(rows, dtype=torch.long)
+            self.spelling_offsets.copy_(torch.tensor(offsets))
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        # the trigrams of a vocabulary are as many as it has: the buffer takes the saved size
+        if self.spelling is not None and prefix + "spelling_rows" in state_dict:
+            self.spelling_rows = torch.empty_like(state_dict[prefix + "spelling_rows"])
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+    def embed(self, idx, pairs_of):
+        """The normalized input of the blocks at idx's positions: the token's embedding, its pair's features in the
+        pair tables (of `pairs_of`, whose last positions are idx's: the token before each and the token) and the mean
+        of its spelling's byte trigrams."""
+        x = self.transformer.wte(idx)
+        if self.pairs is not None:
+            read = self.pair_ids[pairs_of] if self.config.spelling_groups else pairs_of
+            rows = pair_rows(read, self.config.pair_buckets, self.config.vocab_size)[:, -idx.size(1):]
+            x = x + self.pairs(rows).flatten(-2)
+        if self.spelling is not None:
+            x = x + F.embedding(idx, self.spelling(self.spelling_rows, self.spelling_offsets))
+        return norm(x)
+
     def states(self, idx):
         """The final normalized hidden states, (B, T, n_embd), from which the head predicts: with state tables, what
         they add is in them."""
         B, T = idx.size()
         cos_sin = self.cos[:, :T], self.sin[:, :T]
-        x = self.transformer.wte(idx)
-        if self.pairs is not None:
-            x = x + self.pairs(pair_rows(idx, self.config.pair_buckets, self.config.vocab_size)).flatten(-2)
-        x = norm(x)
+        x = self.embed(idx, idx)
         added = [table(ngram_rows(idx, order, self.config.ngram_rows, self.config.vocab_size))
                  for order, table in zip(self.config.ngram_orders, self.ngrams)]
         if self.match_rows is not None:
@@ -687,11 +738,8 @@ class GPT(nn.Module):
             raise NotImplementedError("a model with these tables or a memory reads a row whole")
         position = cache.get("position", 0)
         idx = torch.tensor([[token]])
-        x = self.transformer.wte(idx)
-        if self.pairs is not None:  # the pair of the token before (none at the row's start) and the token
-            pair = idx if position == 0 else torch.tensor([[cache["previous"], token]])
-            x = x + self.pairs(pair_rows(pair, self.config.pair_buckets, self.config.vocab_size)[:, -1:]).flatten(-2)
-        x = norm(x)
+        # the pair of the token before (none at the row's start) and the token
+        x = self.embed(idx, idx if position == 0 else torch.tensor([[cache["previous"], token]]))
         x0 = x
         cos_sin = self.cos[:, position:position + 1], self.sin[:, position:position + 1]
         layers = cache.setdefault("layers", [{} for _ in self.transformer.h])

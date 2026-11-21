@@ -106,11 +106,16 @@ FINDINGS = {
     "mlp-shift": "14a959c: an MLP's input mixed with the position before's, by a learned share of each channel",
     "branch-tanh": "b89f71a: each branch reads a learned tanh(a x) * w + b instead of its input normalized",
     "head-slope": "bb1dd86: the head's in-group logits below zero scaled by a learned slope",
+    "spelling-groups": "55715f6: tokens spelled alike but for case, accents and spaces read the pair tables' same rows",
+    "spelling-trigrams": "93f2b44: the mean of 4,096 learned rows of byte trigrams of each token's spelling joins its "
+                         "embedding",
 }
 FINDING_GROUPS = {"optimizer": ["muon-beta2", "source-projection", "lookahead"],
-                  "layers": ["attention-local", "attention-norm", "mlp-norm", "mlp-shift", "branch-tanh", "head-slope"]}
-# the findings that are the model's (a field of GPTConfig of the same name), not its training's
-MODEL_FINDINGS = FINDING_GROUPS["layers"]
+                  "layers": ["attention-local", "attention-norm", "mlp-norm", "mlp-shift", "branch-tanh", "head-slope"],
+                  "inputs": ["spelling-groups", "spelling-trigrams"]}
+# the findings that are the model's, with the GPTConfig field and value that each sets; the others are its training's
+MODEL_FINDINGS = {**{name: (name.replace("-", "_"), True) for name in FINDING_GROUPS["layers"]},
+                  "spelling-groups": ("spelling_groups", True), "spelling-trigrams": ("spelling_trigrams", 4096)}
 
 
 def chosen_findings(names):
@@ -407,8 +412,8 @@ def build(name, vocab, args, bos=0):
         # heads of 128 dimensions of the model's width (or as wide as the recipe says), one head below that
         heads = max(1, args.width // recipe.get("head_width", 128))
         architecture = recipe.get("architecture", lambda width: {})(args.width)
-        architecture.update({name.replace("-", "_"): True for name in chosen_findings(getattr(args, "findings", []))
-                             if name in MODEL_FINDINGS})
+        architecture.update(MODEL_FINDINGS[name] for name in chosen_findings(getattr(args, "findings", []))
+                            if name in MODEL_FINDINGS)
         if args.window_pattern:
             architecture.update(window_pattern=args.window_pattern, long_window=args.long_window)
         # windows shorter than a row are attended in chunks of 128 queries above the recipe's row length
@@ -541,6 +546,8 @@ def main():
     tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
     model = build(args.model, tokenizer.vocab, args, tokenizer.bos)
     model.init_weights()
+    if hasattr(model, "configure"):  # what it knows of its tokens' spellings, before any weights are loaded
+        model.configure(tokenizer)
     if args.index_suggestions:
         model.suggest = suggester(args.index_suggestions, tokenizer.vocab, tokenizer.bos)
     learning = dict(recipe["learning"])
