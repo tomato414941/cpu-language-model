@@ -22,4 +22,14 @@ With the 16,384-token tokenizer, width 256 with 6 layers (rate 0.25) learned for
 
 At width 384 with 8 layers, 32 hours gain 2.14% with the caches and 2.24% for the model alone on 16 hours, in every category (on the selection; each run on two processors of an 8-vCPU server of the same type; [model-size](model-size.md)).
 
-Finding: each doubling of the learning time still gains 1.5% to 1.9% from 8 to 64 hours at width 256, and 2.1% to 2.2% from 16 to 32 hours at width 384 with 8 layers. The gain goes to the model itself, which is what runs when the model writes ([writing](writing.md)). At 64 hours, 6 layers reach what 8 layers or width 320 reach at 32 hours.
+Three models at width 384 and 448 learned for 64 hours too (run from 2026-11-18 to 21, three at once on one 8-vCPU server, two processors each; [model-size](model-size.md)), each against its own run of 32 hours on another server of the same type:
+
+| model | with the caches | model alone | the form that writes |
+|---|---|---|---|
+| width 384, 8 layers | +1.69% (+1.72%) | +1.80% (+1.90%) | +1.46% (+1.53%) |
+| width 384, 10 layers | +1.76% (+1.79%) | +1.79% (+1.85%) | +1.50% (+1.58%) |
+| width 448, 8 layers | +1.97% (+1.92%) | +2.05% (+1.95%) | +1.71% (+1.62%) |
+
+The reserve's gains are in brackets. Width 384 with 8 layers gains most in code (+4.2%; +3.8% on the reserve) and least in stem_qa and nonstem_qa (-0.1% to +1.1%).
+
+Finding: each doubling of the learning time still gains 1.5% to 1.9% from 8 to 64 hours at width 256, 2.1% to 2.2% from 16 to 32 hours at width 384 with 8 layers, and 1.8% to 2.05% from 32 to 64 hours at widths 384 and 448. The gain goes to the model itself, which is what runs when the model writes ([writing](writing.md)). At 64 hours, 6 layers reach what 8 layers or width 320 reach at 32 hours.
