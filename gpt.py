@@ -11,6 +11,7 @@ rates, adds to the input embedding the features of four hashed tables of token p
 batch used), and has Muon scale the rows of its momentum to one norm before orthogonalizing.
 The autoresearch version is in turn adapted from karpathy/autoresearch, itself taken from nanochat.
 """
+import itertools
 from dataclasses import dataclass
 
 import torch
@@ -57,6 +58,13 @@ class GPTConfig:
     memory_topk: int = 8       # the rows that each token reads
     memory_layer: int = 1      # the block after which the memory adds what it read
     index_suggestions: bool = False  # a table of what a corpus index suggests next (model.suggest), added to the input
+    # what cpu-language-model-autoresearch found after dfc078c (learn.py's FINDINGS), each off unless asked
+    attention_local: bool = False  # each query, key and value channel mixed with its two earlier positions' (1b14440)
+    attention_norm: bool = False   # the attention's output normalized before its projection (18e5029)
+    mlp_norm: bool = False         # a SiLU-gated MLP's hidden products normalized before its projection (5010a03)
+    mlp_shift: bool = False        # an MLP's input mixed with the position before's, by a learned share (14a959c)
+    branch_tanh: bool = False      # each branch reads tanh(a x) * w + b, learned, instead of x normalized (b89f71a)
+    head_slope: bool = False       # the head's in-group logits below zero scaled by a learned slope (bb1dd86)
 
 
 def norm(x):
@@ -167,18 +175,28 @@ class CausalSelfAttention(nn.Module):
         self.c_k = nn.Linear(config.n_embd, self.n_kv_head * self.head_dim, bias=False)
         self.c_v = nn.Linear(config.n_embd, self.n_kv_head * self.head_dim, bias=False)
         self.c_proj = nn.Linear(self.n_head * self.head_dim, config.n_embd, bias=False)
+        # each channel's weights for its position and the two before it, at first the position alone
+        self.qkv_temporal = (nn.Parameter(torch.empty(3, (self.n_head + 2 * self.n_kv_head) * self.head_dim))
+                             if config.attention_local else None)
+        self.output_norm = config.attention_norm
 
     def forward(self, x, ve, cos_sin, window):
         B, T, C = x.size()
-        q = self.c_q(x).view(B, T, self.n_head, self.head_dim)
-        k = self.c_k(x).view(B, T, self.n_kv_head, self.head_dim)
-        v = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
+        q, k, v = self.c_q(x), self.c_k(x), self.c_v(x)
+        if self.qkv_temporal is not None:
+            filters = self.qkv_temporal.split((q.size(-1), k.size(-1), v.size(-1)), dim=-1)
+            q, k, v = (local_mix(part, weights) for part, weights in zip((q, k, v), filters))
+        q = q.view(B, T, self.n_head, self.head_dim)
+        k = k.view(B, T, self.n_kv_head, self.head_dim)
+        v = v.view(B, T, self.n_kv_head, self.head_dim)
         if ve is not None:  # value residual (ResFormer)
             v = v + ve.view(B, T, self.n_kv_head, self.head_dim)
         cos, sin = cos_sin
         q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
         q, k = norm(q), norm(k)
         y = attention(q, k, v, window, self.chunk_above)
+        if self.output_norm:
+            y = norm(y)
         return self.c_proj(y.contiguous().view(B, T, -1))
 
     def step(self, x, ve, cos_sin, window, cache):
@@ -197,8 +215,10 @@ class CausalSelfAttention(nn.Module):
             v = torch.cat([cache["v"], v], 1)[:, -(window + 1):]
         cache["k"], cache["v"] = k, v
         y = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
-                                           enable_gqa=self.n_kv_head != self.n_head)
-        return self.c_proj(y.transpose(1, 2).reshape(1, 1, -1))
+                                           enable_gqa=self.n_kv_head != self.n_head).transpose(1, 2)
+        if self.output_norm:
+            y = norm(y)
+        return self.c_proj(y.reshape(1, 1, -1))
 
 
 class MLP(nn.Module):
@@ -208,12 +228,54 @@ class MLP(nn.Module):
         hidden = (config.mlp_hidden or config.n_embd) if self.gated else config.mlp_ratio * config.n_embd
         self.c_fc = nn.Linear(config.n_embd, 2 * hidden if self.gated else hidden, bias=False)
         self.c_proj = nn.Linear(hidden, config.n_embd, bias=False)
+        self.hidden_norm = config.mlp_norm and self.gated
+        # each channel's share of the position before, at first none
+        self.time_mix = nn.Parameter(torch.empty(config.n_embd)) if config.mlp_shift else None
 
     def forward(self, x):
+        if self.time_mix is not None:
+            x = torch.lerp(x, F.pad(x[:, :-1], (0, 0, 1, 0)), self.time_mix)
         if self.gated:
             gate, value = self.c_fc(x).chunk(2, dim=-1)
-            return self.c_proj(F.silu(gate) * value)
+            hidden = F.silu(gate) * value
+            return self.c_proj(norm(hidden) if self.hidden_norm else hidden)
         return self.c_proj(F.relu(self.c_fc(x), inplace=True).square())
+
+
+def local_mix(x, weights):
+    """Each channel of x (B, T, C) mixed with its values at the two positions before (zero before the row's start),
+    by its weights (3, C): weights[lag] for the position `lag` back."""
+    mixed = x * weights[0]
+    for lag in (1, 2):
+        mixed = mixed + F.pad(x, (0, 0, lag, 0))[:, :x.size(1)] * weights[lag]
+    return mixed
+
+
+class DynamicTanh(nn.Module):
+    """What a branch reads in place of its normalized input: tanh(alpha x) * weight + bias, all learned, at first
+    tanh of x itself."""
+
+    def __init__(self, width):
+        super().__init__()
+        self.alpha = nn.Parameter(torch.empty(1))
+        self.weight = nn.Parameter(torch.empty(width))
+        self.bias = nn.Parameter(torch.empty(width))
+
+    @torch.no_grad()
+    def reset_parameters(self):
+        self.alpha.fill_(1.0)
+        self.weight.fill_(1.0)
+        self.bias.zero_()
+
+    def forward(self, x):
+        return torch.tanh(self.alpha * x) * self.weight + self.bias
+
+
+def small_block_weight(name):
+    """Whether a weight of the blocks (its name within transformer.h) learns by Adam with the per-layer scalars rather
+    than by Muon: the convolutions' decay rates, and the findings' channel weights and branch maps."""
+    return name.endswith(("decay_logits", "qkv_temporal", "time_mix")) or ".mixer_norm." in name \
+        or ".mlp_norm." in name
 
 
 # the weights with sparse gradients that learn by RowAdagrad
@@ -327,25 +389,28 @@ class Block(nn.Module):
         mixer = config.mixers[layer_idx % len(config.mixers)].upper()
         self.attn = CausalSelfAttention(config) if mixer == "A" else CausalGatedConv(config, layer_idx)
         self.mlp = MLP(config)
+        self.mixer_norm = DynamicTanh(config.n_embd) if config.branch_tanh else None
+        self.mlp_norm = DynamicTanh(config.n_embd) if config.branch_tanh else None
 
     def forward(self, x, ve, cos_sin, window):
-        x = x + self.attn(norm(x), ve, cos_sin, window)
-        return x + self.mlp(norm(x))
+        x = x + self.attn(self.mixer_norm(x) if self.mixer_norm else norm(x), ve, cos_sin, window)
+        return x + self.mlp(self.mlp_norm(x) if self.mlp_norm else norm(x))
 
     def step(self, x, ve, cos_sin, window, cache):
         """forward at a row's next position, x (1, 1, C), with what the earlier positions left in `cache`."""
+        read = self.mixer_norm(x) if self.mixer_norm else norm(x)
         if isinstance(self.attn, CausalSelfAttention):
-            x = x + self.attn.step(norm(x), ve, cos_sin, window, cache)
+            x = x + self.attn.step(read, ve, cos_sin, window, cache)
         else:
-            x = x + self.attn.step(norm(x), ve, cache)
-        return x + self.mlp(norm(x))
+            x = x + self.attn.step(read, ve, cache)
+        return x + self.mlp(self.mlp_norm(x) if self.mlp_norm else norm(x))
 
 
 class HierarchicalHead(nn.Module):
     """A normalized two-level vocabulary distribution: a router over groups of tokens, then a softmax within the
     group; training computes each target's group only."""
 
-    def __init__(self, width, vocab_size, group_size):
+    def __init__(self, width, vocab_size, group_size, slope=False):
         super().__init__()
         assert vocab_size % group_size == 0
         self.vocab_size = vocab_size
@@ -353,6 +418,12 @@ class HierarchicalHead(nn.Module):
         self.router = nn.Linear(width, vocab_size // group_size, bias=False)
         self.tails = nn.ModuleList([nn.Linear(width, group_size, bias=False)
                                     for _ in range(vocab_size // group_size)])
+        # the log of the slope of the in-group logits below zero, one for all groups, at first a slope of one
+        self.log_slope = nn.Parameter(torch.zeros(1)) if slope else None
+
+    def tail_logits(self, tail, flat):
+        logits = tail(flat)
+        return logits if self.log_slope is None else F.prelu(logits, self.log_slope.exp())
 
     def active_weight_count(self):
         return self.router.weight.numel() + self.tails[0].weight.numel()
@@ -362,7 +433,7 @@ class HierarchicalHead(nn.Module):
         router = self.router(flat)
         if targets is None:  # log-probabilities over the whole vocabulary
             root = F.log_softmax(router, dim=-1)
-            logp = torch.cat([root[:, group:group + 1] + F.log_softmax(tail(flat), dim=-1)
+            logp = torch.cat([root[:, group:group + 1] + F.log_softmax(self.tail_logits(tail, flat), dim=-1)
                               for group, tail in enumerate(self.tails)], dim=-1)
             return logp.reshape(*hidden.shape[:-1], self.vocab_size)
         target = targets.reshape(-1)
@@ -373,7 +444,7 @@ class HierarchicalHead(nn.Module):
         for group, tail in enumerate(self.tails):
             rows = (groups == group).nonzero(as_tuple=True)[0]
             if rows.numel():
-                local = F.cross_entropy(tail(flat.index_select(0, rows)),
+                local = F.cross_entropy(self.tail_logits(tail, flat.index_select(0, rows)),
                                         target.index_select(0, rows) % self.group_size, reduction="none")
                 losses = losses.index_add(0, rows, local)
         if reduction == "none":
@@ -396,7 +467,7 @@ class GPT(nn.Module):
             "wte": nn.Embedding(config.vocab_size, config.n_embd),
             "h": nn.ModuleList([Block(config, i) for i in range(config.n_layer)]),
         })
-        self.lm_head = HierarchicalHead(config.n_embd, config.vocab_size, config.head_group)
+        self.lm_head = HierarchicalHead(config.n_embd, config.vocab_size, config.head_group, config.head_slope)
         # Hashed tables of token pairs (the token before and the token), one after another in one table: each gives
         # its share of the features that are added to the token's embedding before it is normalized. They start at
         # zero and their gradients are sparse.
@@ -442,8 +513,10 @@ class GPT(nn.Module):
     @torch.no_grad()
     def init_weights(self):
         torch.nn.init.normal_(self.transformer.wte.weight, mean=0.0, std=1.0)
-        for parameter in self.lm_head.parameters():
+        for parameter in itertools.chain(self.lm_head.router.parameters(), self.lm_head.tails.parameters()):
             torch.nn.init.normal_(parameter, mean=0.0, std=0.001)
+        if self.lm_head.log_slope is not None:
+            self.lm_head.log_slope.zero_()
         s = 3 ** 0.5 * self.config.n_embd ** -0.5
         for block in self.transformer.h:
             mixer = block.attn
@@ -459,6 +532,14 @@ class GPT(nn.Module):
                 torch.nn.init.uniform_(weight, -s, s)
             torch.nn.init.zeros_(mixer.c_proj.weight)
             torch.nn.init.zeros_(block.mlp.c_proj.weight)
+            if getattr(mixer, "qkv_temporal", None) is not None:
+                mixer.qkv_temporal.zero_()
+                mixer.qkv_temporal[0].fill_(1.0)
+            if block.mlp.time_mix is not None:
+                block.mlp.time_mix.zero_()
+            for branch in (block.mixer_norm, block.mlp_norm):
+                if branch is not None:
+                    branch.reset_parameters()
         for table in self.ngrams:
             torch.nn.init.zeros_(table.weight)
         if self.pairs is not None:
@@ -512,12 +593,16 @@ class GPT(nn.Module):
         scale = (self.config.n_embd / 768) ** -0.5  # AdamW learning rates scale with 1/sqrt(width), tuned at 768
         adam = dict(kind="adamw", betas=adam_betas, eps=1e-10, weight_decay=0.0)
         if router_lr_scale == 1.0:  # one group for the head, as in the checkpoints made before the router's own rate
-            head = [dict(adam, params=list(self.lm_head.parameters()), lr=unembedding_lr * scale)]
+            head = [dict(adam, params=[*self.lm_head.router.parameters(), *self.lm_head.tails.parameters()],
+                         lr=unembedding_lr * scale)]
         else:
             head = [dict(adam, params=list(self.lm_head.router.parameters()),
                          lr=unembedding_lr * scale * router_lr_scale),
                     dict(adam, params=list(self.lm_head.tails.parameters()), lr=unembedding_lr * scale)]
-        decays = [p for name, p in self.transformer.h.named_parameters() if name.endswith("decay_logits")]
+        # the small weights in the blocks that learn by Adam with the per-layer scalars, not by Muon
+        decays = [p for name, p in self.transformer.h.named_parameters() if small_block_weight(name)]
+        if self.lm_head.log_slope is not None:
+            decays.append(self.lm_head.log_slope)
         groups = head + [
             dict(adam, params=list(self.transformer.wte.parameters()), lr=embedding_lr * scale),
             *([dict(adam, kind="sparse_adam", params=[self.pairs.weight], lr=embedding_lr * scale)]
@@ -528,7 +613,7 @@ class GPT(nn.Module):
             dict(adam, params=[self.resid_lambdas] + decays, lr=scalar_lr * 0.01),
             dict(adam, params=[self.x0_lambdas], lr=scalar_lr, betas=(0.96, 0.95)),
         ]
-        matrices = [p for name, p in self.transformer.h.named_parameters() if not name.endswith("decay_logits")]
+        matrices = [p for name, p in self.transformer.h.named_parameters() if not small_block_weight(name)]
         if self.ngram_proj is not None:
             matrices.append(self.ngram_proj.weight)
         if self.memory is not None:
@@ -586,9 +671,11 @@ class GPT(nn.Module):
 
     def steps(self):
         """Whether the model can read a row one token at a time (step): it has none of the tables that read more
-        than a token and the one before it, and no memory."""
+        than a token and the one before it, no memory, and no channels mixed with earlier positions' (the findings
+        attention_local and mlp_shift)."""
         return not (len(self.ngrams) or self.match_rows is not None or self.suggested is not None
-                    or self.state_tables is not None or self.memory is not None)
+                    or self.state_tables is not None or self.memory is not None
+                    or self.config.attention_local or self.config.mlp_shift)
 
     @torch.no_grad()
     def step(self, token, cache):

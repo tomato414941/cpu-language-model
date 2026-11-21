@@ -5,6 +5,9 @@ from gpt import GPT, CausalGatedConv, GPTConfig, ProductKeyMemory, current_names
 
 HYBRID = dict(n_layer=4, attention_dim=24, mixers="CACA", mlp="swiglu")
 PAIRS = dict(HYBRID, mlp_hidden=16, conv_hidden=16, shared_decays=True, pair_buckets=(61, 67))
+# hybrid-pairs with every finding of cpu-language-model-autoresearch that changes the layers (learn.py's "layers")
+LAYERS = dict(PAIRS, attention_local=True, attention_norm=True, mlp_norm=True, mlp_shift=True, branch_tanh=True,
+              head_slope=True)
 
 
 def tiny(**changes):
@@ -21,10 +24,14 @@ def tiny(**changes):
                 block.attn.temporal.normal_(0, 0.5)
         if model.pairs is not None:
             model.pairs.weight.normal_(0, 0.5)
+        for name, parameter in model.named_parameters():  # the findings' small weights away from where they start
+            if name.endswith(("qkv_temporal", "time_mix", "log_slope")) or "_norm." in name:
+                parameter.add_(torch.randn_like(parameter) * 0.3)
     return model
 
 
-@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS], ids=["attention", "hybrid", "hybrid-pairs"])
+@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, LAYERS],
+                         ids=["attention", "hybrid", "hybrid-pairs", "hybrid-pairs-with-layer-findings"])
 def test_the_head_gives_a_distribution_whose_loss_matches_the_training_loss(changes):
     model = tiny(**changes)
     x = torch.randint(0, 64, (2, 40))
@@ -35,14 +42,16 @@ def test_the_head_gives_a_distribution_whose_loss_matches_the_training_loss(chan
     assert torch.allclose(model(x, y, reduction="none").view(2, 40), picked, atol=1e-5)
 
 
-@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS], ids=["attention", "hybrid", "hybrid-pairs"])
+@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, LAYERS],
+                         ids=["attention", "hybrid", "hybrid-pairs", "hybrid-pairs-with-layer-findings"])
 def test_long_inputs_read_in_chunks_give_the_same_predictions_as_short_ones(changes):
     model = tiny(**changes)
     x = torch.randint(0, 64, (1, 40))
     assert torch.allclose(model(x)[:, :16], model(x[:, :16]), atol=1e-5)
 
 
-@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS], ids=["attention", "hybrid", "hybrid-pairs"])
+@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, LAYERS],
+                         ids=["attention", "hybrid", "hybrid-pairs", "hybrid-pairs-with-layer-findings"])
 def test_each_prediction_reads_only_the_tokens_before_it(changes):
     model = tiny(**changes)
     x = torch.randint(0, 64, (2, 40))

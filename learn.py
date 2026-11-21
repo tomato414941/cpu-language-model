@@ -100,8 +100,17 @@ FINDINGS = {
                          "each, are projected apart where they conflict (PCGrad), before Muon takes their sum",
     "lookahead": "668ab61: slow weights move halfway to the model's every five updates, and the model takes them "
                  "(Lookahead); a point measures the model just after such a step",
+    "attention-local": "1b14440: each query, key and value channel mixed with its two earlier positions'",
+    "attention-norm": "18e5029: the attention's output normalized before its projection",
+    "mlp-norm": "5010a03: a SiLU-gated MLP's hidden products normalized before its projection",
+    "mlp-shift": "14a959c: an MLP's input mixed with the position before's, by a learned share of each channel",
+    "branch-tanh": "b89f71a: each branch reads a learned tanh(a x) * w + b instead of its input normalized",
+    "head-slope": "bb1dd86: the head's in-group logits below zero scaled by a learned slope",
 }
-FINDING_GROUPS = {"optimizer": ["muon-beta2", "source-projection", "lookahead"]}
+FINDING_GROUPS = {"optimizer": ["muon-beta2", "source-projection", "lookahead"],
+                  "layers": ["attention-local", "attention-norm", "mlp-norm", "mlp-shift", "branch-tanh", "head-slope"]}
+# the findings that are the model's (a field of GPTConfig of the same name), not its training's
+MODEL_FINDINGS = FINDING_GROUPS["layers"]
 
 
 def chosen_findings(names):
@@ -398,6 +407,8 @@ def build(name, vocab, args, bos=0):
         # heads of 128 dimensions of the model's width (or as wide as the recipe says), one head below that
         heads = max(1, args.width // recipe.get("head_width", 128))
         architecture = recipe.get("architecture", lambda width: {})(args.width)
+        architecture.update({name.replace("-", "_"): True for name in chosen_findings(getattr(args, "findings", []))
+                             if name in MODEL_FINDINGS})
         if args.window_pattern:
             architecture.update(window_pattern=args.window_pattern, long_window=args.long_window)
         # windows shorter than a row are attended in chunks of 128 queries above the recipe's row length

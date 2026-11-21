@@ -279,3 +279,23 @@ def test_lookahead_brings_the_weights_halfway_back_every_five_updates_and_keeps_
     resumed.load_state_dict(saved)
     resumed.synchronize()   # four updates since the last step: halfway from 0 to 4
     assert torch.equal(resumed.parameters[0].detach(), torch.full((3,), 2.0))
+
+
+def test_the_layer_findings_build_into_the_model_and_a_point_gives_them_back(tmp_path, monkeypatch):
+    import types
+
+    import score
+    settings = dict(width=64, layers=2, window_pattern=None, long_window=0, ngram_orders=[], ngram_rows=0,
+                    ngram_width=0, match_table=0, state_heads=0, state_keys=256, state_dims=16, findings=["layers"])
+    torch.manual_seed(0)
+    model = build("hybrid-pairs", 512, argparse.Namespace(**settings))
+    model.init_weights()
+    assert model.config.attention_local and model.config.branch_tanh and model.config.head_slope
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.add_(torch.randn_like(parameter) * 0.01)
+    save_scored(tmp_path, model, [], Gate(64, []), shared=False, kind="hybrid-pairs", hours=1.0, cooldown=0.0)
+    monkeypatch.setattr(score.Tokenizer, "load", lambda path: types.SimpleNamespace(vocab=512, bos=0))
+    _, loaded, _, _, _ = score.load_point(tmp_path)
+    x = torch.randint(0, 512, (1, 30))
+    assert torch.allclose(loaded(x), model(x), atol=1e-6)
