@@ -1,14 +1,14 @@
-"""The short-run loop's model at commit b89f71a of cpu-language-model-autoresearch, for the line to train as long as
-it trains its own: --model loop in learn.py.
+"""The model of cpu-language-model-autoresearch at commit b89f71a, for learn.py to train for as long as it trains
+its other models: --model loop.
 
 The code between the two banners below is the loop's train.py as it was at that commit, unchanged: the model (hashed
 tables of token pairs in the input, normalized spellings and byte trigrams of each token's spelling, input-gated
 recurrent memories and attention taking turns, MLPs mixing the previous position, saturating tanh maps before each
 branch, a two-level output with a learned slope), its optimizer (Muon, Adam and sparse Adam) and the projection
 that resolves conflicting gradients of the four sources of an update within each mixer and MLP. The constants it
-reads are the loop's own at that commit. The line's interface follows the second banner: the whole distribution or
-the targets' losses with the final hidden states, the weights that are not tables, and the token features made from
-the line's tokenizer.
+reads are the loop's own at that commit. What learn.py and score.py call follows the second banner: the whole
+distribution or the targets' losses with the final hidden states, the weights that are not tables, and the token
+features made from this repository's tokenizer.
 """
 import itertools
 import math
@@ -863,7 +863,7 @@ class ModuleGradientProjection:
 
 
 # ---------------------------------------------------------------------------
-# The line's interface
+# What learn.py and score.py call
 # ---------------------------------------------------------------------------
 
 def loop_config(vocab_size, width, layers, sequence_len):
@@ -875,16 +875,16 @@ def loop_config(vocab_size, width, layers, sequence_len):
 
 
 def vocabulary_pieces(tokenizer):
-    """Each token's exact bytes, and the special tokens' ids, of the line's tokenizer."""
+    """Each token's exact bytes, and the special tokens' ids, of this repository's tokenizer (tokenizer.py)."""
     encoding = tokenizer.encoding
     pieces = [encoding.decode_single_token_bytes(token) for token in range(tokenizer.vocab)]
     return pieces, {encoding.encode_single_token(name) for name in encoding.special_tokens_set}
 
 
 class LoopGPT(GPT):
-    """The loop's model as the line's models are used: forward gives the whole distribution's log-probabilities or
-    the targets' losses, with the final normalized hidden states when asked; the token features that the loop makes
-    from its tokenizer are made from the line's (configure), before any weights are loaded, since they are saved
+    """The loop's model as gpt.GPT is used: forward gives the whole distribution's log-probabilities or the
+    targets' losses, with the final normalized hidden states when asked; the token features that the loop makes from
+    its tokenizer are made from this repository's (configure), before any weights are loaded, since they are saved
     with them."""
 
     def configure(self, tokenizer):
