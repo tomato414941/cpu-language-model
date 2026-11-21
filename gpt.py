@@ -218,9 +218,9 @@ class MLP(nn.Module):
 
 # the weights with sparse gradients that learn by RowAdagrad
 TABLES = ("ngrams.", "match_rows.", "state_tables.rows.", "suggested.")
-# every weight with sparse gradients: those, and the tables of token pairs and the memory's rows, which learn by
-# Adam in the optimizer
-SPARSE = (*TABLES, "pairs.", "memory.values.")
+# every weight with sparse gradients: those, and the tables of token pairs (the loop model's too, loop.py) and the
+# memory's rows, which learn by Adam in the optimizer
+SPARSE = (*TABLES, "pairs.", "bigram_embed.", "memory.values.")
 
 
 class ProductKeyMemory(nn.Module):

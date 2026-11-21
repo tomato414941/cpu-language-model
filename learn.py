@@ -4,7 +4,9 @@
 n-gram tables and parts); --model hybrid, the same with the loop's later best model (7b4429f: gated causal
 convolutions between the attention layers); --model hybrid-pairs, with its best model after that (dfc078c: narrower
 layers, hashed tables of token pairs in the input, rows of 1,024 and 16,384 tokens per update; give it --width 256);
---model original trains karpathy/autoresearch's model as it is (original.py), the baseline.
+--model loop trains the loop's model and optimizer at a later commit as they are (loop.py, b89f71a: recurrent memories
+in place of the convolutions, spellings in the input, conflicting gradients of an update's sources resolved; give it
+--width 256); --model original trains karpathy/autoresearch's model as it is (original.py), the baseline.
 --mix chooses the training data: sources taken in turn, each as many times as its weight.
 
 The learning rates stay at their peak, so a run can stop and go on any number of times: training for an hour and then
@@ -49,6 +51,7 @@ import torch
 from corpus_index import suggester
 from corpus_index_server import open_corpus_index
 from gpt import GPT, GPTConfig, SPARSE, TABLES, current_names
+from loop import LoopGPT, loop_config
 from evaluation import SELECTION
 from olmes import RC_SUITES, SUITES
 from olmes import evaluate as evaluate_olmes
@@ -83,6 +86,11 @@ RECIPES = {
                                                          mlp_hidden=width // 2, conv_hidden=width // 2,
                                                          shared_decays=True, short_window=1024,
                                                          pair_buckets=(262336, 263104, 264128, 264512))),
+    # the loop's model and optimizer at b89f71a (loop.py), with its learning rates: rows of 1,024, 16,384 tokens per
+    # update, one source a microbatch, as hybrid-pairs (the loop's run reads rows of 256 for its first half)
+    "loop": dict(learning=dict(embedding_lr=0.3, unembedding_lr=0.004, matrix_lr=0.08, scalar_lr=0.5,
+                               weight_decay=0.2, adam_betas=(0.8, 0.95)),
+                 batch=4, length=1024, accumulation=4, momentum=lambda step: 0.85),
     # karpathy/autoresearch's: rows of 2,048 as there, but 8,192 tokens per update instead of 524,288
     "original": dict(learning=dict(embedding_lr=0.6, unembedding_lr=0.004, matrix_lr=0.04, scalar_lr=0.5,
                                    weight_decay=0.2, adam_betas=(0.8, 0.95)),
@@ -277,6 +285,8 @@ def next_point(eval_at, every, after):
 
 def build(name, vocab, args, bos=0):
     recipe = RECIPES[name]
+    if name == "loop":
+        return LoopGPT(loop_config(vocab, args.width, args.layers, EVAL_LENGTH))
     if name != "original":
         # heads of 128 dimensions of the model's width (or as wide as the recipe says), one head below that
         heads = max(1, args.width // recipe.get("head_width", 128))
@@ -407,6 +417,8 @@ def main():
     tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
     model = build(args.model, tokenizer.vocab, args, tokenizer.bos)
     model.init_weights()
+    if hasattr(model, "configure"):  # features made from the tokenizer's vocabulary, saved with the weights
+        model.configure(tokenizer)
     if args.index_suggestions:
         model.suggest = suggester(args.index_suggestions, tokenizer.vocab, tokenizer.bos)
     optimizer = model.setup_optimizer(**recipe["learning"])
@@ -490,6 +502,8 @@ def main():
         if batch * length % args.length:
             raise ValueError(f"rows of {args.length} do not divide {batch * length} tokens per microbatch")
         batch, length = batch * length // args.length, args.length
+    # the loop's model resolves the conflicts between an update's microbatches, each from one source
+    projection = model.gradient_projection(optimizer, accumulation) if hasattr(model, "gradient_projection") else None
     loop = {}
 
     def start_streams():
@@ -519,18 +533,22 @@ def main():
                 group["momentum"] = recipe["momentum"](state["step"])
         total = mixed_total = 0.0
         weights = torch.zeros(1 + len(parts))
-        for _ in range(accumulation):
+        for micro in range(accumulation):
             x, y = next(loop["batches"])
             if not parts:
                 loss = model(x, y) / accumulation
                 loss.backward()
                 total += loss.item()
-                continue
-            own, mixed, log_weights, objective = batch_losses(model, gate, parts, x, y, args.mixture_loss)
-            (objective / accumulation).backward()
-            total += (own / accumulation).item()
-            mixed_total += (mixed / accumulation).item()
-            weights += log_weights.detach().exp().mean((0, 1)) / accumulation
+            else:
+                own, mixed, log_weights, objective = batch_losses(model, gate, parts, x, y, args.mixture_loss)
+                (objective / accumulation).backward()
+                total += (own / accumulation).item()
+                mixed_total += (mixed / accumulation).item()
+                weights += log_weights.detach().exp().mean((0, 1)) / accumulation
+            if projection:
+                projection.capture(micro)
+        if projection:
+            projection.finish()
         if args.learn != "tables":
             optimizer.step()
             with torch.no_grad():
