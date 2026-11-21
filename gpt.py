@@ -508,7 +508,7 @@ class GPT(nn.Module):
         return [p for name, p in self.named_parameters() if not name.startswith(SPARSE)]
 
     def setup_optimizer(self, unembedding_lr, embedding_lr, matrix_lr, weight_decay, adam_betas, scalar_lr,
-                        router_lr_scale=1.0, equilibrate=False):
+                        router_lr_scale=1.0, equilibrate=False, muon_beta2=0.80):
         scale = (self.config.n_embd / 768) ** -0.5  # AdamW learning rates scale with 1/sqrt(width), tuned at 768
         adam = dict(kind="adamw", betas=adam_betas, eps=1e-10, weight_decay=0.0)
         if router_lr_scale == 1.0:  # one group for the head, as in the checkpoints made before the router's own rate
@@ -535,7 +535,7 @@ class GPT(nn.Module):
             matrices += [self.memory.query.weight, self.memory.keys_first, self.memory.keys_second]
         for shape in sorted({p.shape for p in matrices}):
             groups.append(dict(kind="muon", params=[p for p in matrices if p.shape == shape], lr=matrix_lr,
-                               momentum=0.95, ns_steps=5, beta2=0.80, weight_decay=weight_decay,
+                               momentum=0.95, ns_steps=5, beta2=muon_beta2, weight_decay=weight_decay,
                                equilibrate=equilibrate))
         assert sum(len(group["params"]) for group in groups) == \
             len(self.dense_parameters()) + (self.pairs is not None) + (self.memory is not None)

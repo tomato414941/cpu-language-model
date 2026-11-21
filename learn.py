@@ -38,6 +38,7 @@ import json
 import math
 import os
 import platform
+import random
 import resource
 import shutil
 import signal
@@ -89,6 +90,122 @@ RECIPES = {
                      batch=1, length=2048, accumulation=4,
                      momentum=lambda step: 0.85 + 0.10 * min(step / 300, 1)),
 }
+
+
+# What cpu-language-model-autoresearch found after dfc078c, the commit that hybrid-pairs follows, by the commit that
+# adopted each there. --findings takes them by name or by group; each changes the model's training here.
+FINDINGS = {
+    "muon-beta2": "030f949: Muon averages its second moments over more updates, beta2 0.95 instead of 0.80",
+    "source-projection": "28fe9d0: within each mixer and MLP, the gradients of an update's microbatches, one source "
+                         "each, are projected apart where they conflict (PCGrad), before Muon takes their sum",
+    "lookahead": "668ab61: slow weights move halfway to the model's every five updates, and the model takes them "
+                 "(Lookahead); a point measures the model just after such a step",
+}
+FINDING_GROUPS = {"optimizer": ["muon-beta2", "source-projection", "lookahead"]}
+
+
+def chosen_findings(names):
+    """The findings that these names of findings or groups choose, in FINDINGS's order."""
+    chosen = set()
+    for name in names:
+        if name not in FINDINGS and name not in FINDING_GROUPS:
+            raise ValueError(f"no finding or group of findings is called {name}")
+        chosen.update(FINDING_GROUPS.get(name, [name]))
+    return [name for name in FINDINGS if name in chosen]
+
+
+class SourceProjection:
+    """The gradients of an update's microbatches, each from one source, projected apart where they conflict, within
+    each block's mixer and MLP: of the Muon weights there, each microbatch's gradient is kept (capture), and at the
+    end of the update (finish) each module's gradients are summed after PCGrad (Yu et al. 2020) has taken from each
+    the part that points against another's, the others taken in a random order. Muon then steps on that sum. The
+    other weights' gradients add up over the microbatches as before. As cpu-language-model-autoresearch's
+    ModuleGradientProjection at 28fe9d0."""
+
+    def __init__(self, model, optimizer, microbatches):
+        muon = {id(p) for group in optimizer.param_groups if group["kind"] == "muon" for p in group["params"]}
+        self.params, self.modules, offset = [], [], 0
+        for layer in range(model.config.n_layer):
+            for part in ("attn", "mlp"):
+                prefix = f"transformer.h.{layer}.{part}."
+                params = [p for name, p in model.named_parameters() if name.startswith(prefix) and id(p) in muon]
+                if params:
+                    self.modules.append((offset, offset + sum(p.numel() for p in params)))
+                    self.params += params
+                    offset = self.modules[-1][1]
+        self.microbatches, self.captured = microbatches, 0
+        self.gradients = torch.empty(microbatches, offset)
+        self.combined = torch.empty(offset)
+        self.rng = random.Random(42)
+
+    @torch.no_grad()
+    def capture(self, micro):
+        """Keep the microbatch's gradients of the projected weights, and clear them for the next."""
+        if micro != self.captured:
+            raise RuntimeError("microbatches are captured in order")
+        torch.cat([p.grad.reshape(-1) for p in self.params], out=self.gradients[micro])
+        for p in self.params:
+            p.grad = None
+        self.captured += 1
+
+    @torch.no_grad()
+    def finish(self):
+        """Give the projected weights their update's gradients: in each module, the sum after PCGrad."""
+        if self.captured != self.microbatches:
+            raise RuntimeError("every microbatch is captured before the projection")
+        orders = []
+        for i in range(self.microbatches):
+            order = [j for j in range(self.microbatches) if j != i]
+            self.rng.shuffle(order)
+            orders.append(order)
+        for start, end in self.modules:
+            values = self.gradients[:, start:end]
+            gram = (values.double() @ values.double().T).tolist()
+            weights = [0.0] * self.microbatches  # each gradient's share of the sum after the projections
+            for i, order in enumerate(orders):
+                own = [float(k == i) for k in range(self.microbatches)]
+                for j in order:
+                    inner = math.fsum(own[k] * gram[k][j] for k in range(self.microbatches))
+                    if gram[j][j] > 0 and inner < 0:
+                        own[j] -= inner / gram[j][j]
+                weights = [w + o for w, o in zip(weights, own)]
+            torch.mv(values.T, values.new_tensor(weights), out=self.combined[start:end])
+        offset = 0
+        for p in self.params:
+            p.grad = self.combined[offset:offset + p.numel()].view_as(p)
+            offset += p.numel()
+        self.captured = 0
+
+
+class Lookahead:
+    """Slow weights that move `alpha` of the way to the model's weights every `every` updates, the model then taking
+    them (Zhang et al. 2019), over all of its weights, the tables' rows that no batch read included."""
+
+    def __init__(self, parameters, every=5, alpha=0.5):
+        self.parameters = list(parameters)
+        self.slow = [p.detach().clone() for p in self.parameters]
+        self.every, self.alpha, self.pending = every, alpha, 0
+
+    @torch.no_grad()
+    def synchronize(self):
+        """Move the slow weights and give them to the model, if the model has stepped since the last time."""
+        if self.pending:
+            torch._foreach_lerp_(self.slow, self.parameters, self.alpha)
+            torch._foreach_copy_(self.parameters, self.slow)
+            self.pending = 0
+
+    def step(self):
+        self.pending += 1
+        if self.pending == self.every:
+            self.synchronize()
+
+    def state_dict(self):
+        return dict(slow=self.slow, pending=self.pending)
+
+    @torch.no_grad()
+    def load_state_dict(self, state):
+        torch._foreach_copy_(self.slow, state["slow"])
+        self.pending = state["pending"]
 
 
 class RowAdagrad:
@@ -394,7 +511,13 @@ def main():
     parser.add_argument("--points-only", action="store_true",
                         help="keep each point's weights unscored, for score.py to score elsewhere")
     parser.add_argument("--log-steps", type=int, default=200)
+    parser.add_argument("--findings", nargs="*", default=[], metavar="NAME",
+                        help="what cpu-language-model-autoresearch found, by name or group: " +
+                             "; ".join(f"{name} ({description})" for name, description in FINDINGS.items()) +
+                             "; groups: " + "; ".join(f"{group}: {' '.join(names)}"
+                                                      for group, names in FINDING_GROUPS.items()))
     args = parser.parse_args()
+    findings = chosen_findings(args.findings)
     if args.decay_over is not None and args.cooldown:
         parser.error("--decay-over plans the run's own fall; --cooldown cools a copy of a run at its rates")
     os.makedirs(args.out, exist_ok=True)
@@ -409,7 +532,11 @@ def main():
     model.init_weights()
     if args.index_suggestions:
         model.suggest = suggester(args.index_suggestions, tokenizer.vocab, tokenizer.bos)
-    optimizer = model.setup_optimizer(**recipe["learning"])
+    learning = dict(recipe["learning"])
+    if "muon-beta2" in findings:
+        learning["muon_beta2"] = 0.95
+    optimizer = model.setup_optimizer(**learning)
+    lookahead = Lookahead(model.parameters()) if "lookahead" in findings else None
     # the tables' own optimizers, by the tables' names
     tables = {name: RowAdagrad(weight, args.state_lr if name.startswith("state_tables.") else args.ngram_lr)
               for name, weight in model.named_parameters() if name.startswith(TABLES)}
@@ -429,6 +556,7 @@ def main():
 
     def save(path):
         torch.save(dict(model=model.state_dict(), optimizer=optimizer.state_dict(), average=average, state=state,
+                        lookahead=lookahead.state_dict() if lookahead else None,
                         table_sums={name: table.sums for name, table in tables.items()}, gate=gate.state_dict(),
                         part_states={part.name: part.state_dict() for part in parts if hasattr(part, "state_dict")}),
                    path + ".part")
@@ -457,6 +585,10 @@ def main():
             if part.name in saved.get("part_states", {}):
                 part.load_state_dict(saved["part_states"][part.name])
         average[:] = [value.clone() for value in saved["average"]]
+        if lookahead and saved.get("lookahead"):
+            lookahead.load_state_dict(saved["lookahead"])
+        elif lookahead:  # a run that takes Lookahead up starts its slow weights where it stands
+            lookahead.slow = [p.detach().clone() for p in lookahead.parameters]
         state.clear()
         state.update(saved["state"])
         if "last_eval" not in state:  # checkpoints from before measurement schedules
@@ -490,6 +622,7 @@ def main():
         if batch * length % args.length:
             raise ValueError(f"rows of {args.length} do not divide {batch * length} tokens per microbatch")
         batch, length = batch * length // args.length, args.length
+    projection = SourceProjection(model, optimizer, accumulation) if "source-projection" in findings else None
     loop = {}
 
     def start_streams():
@@ -519,18 +652,22 @@ def main():
                 group["momentum"] = recipe["momentum"](state["step"])
         total = mixed_total = 0.0
         weights = torch.zeros(1 + len(parts))
-        for _ in range(accumulation):
+        for micro in range(accumulation):
             x, y = next(loop["batches"])
             if not parts:
                 loss = model(x, y) / accumulation
                 loss.backward()
                 total += loss.item()
-                continue
-            own, mixed, log_weights, objective = batch_losses(model, gate, parts, x, y, args.mixture_loss)
-            (objective / accumulation).backward()
-            total += (own / accumulation).item()
-            mixed_total += (mixed / accumulation).item()
-            weights += log_weights.detach().exp().mean((0, 1)) / accumulation
+            else:
+                own, mixed, log_weights, objective = batch_losses(model, gate, parts, x, y, args.mixture_loss)
+                (objective / accumulation).backward()
+                total += (own / accumulation).item()
+                mixed_total += (mixed / accumulation).item()
+                weights += log_weights.detach().exp().mean((0, 1)) / accumulation
+            if projection:
+                projection.capture(micro)
+        if projection:
+            projection.finish()
         if args.learn != "tables":
             optimizer.step()
             with torch.no_grad():
@@ -542,6 +679,8 @@ def main():
         if gate_optimizer:
             gate_optimizer.step()
             gate.zero_grad(set_to_none=True)
+        if lookahead:
+            lookahead.step()
         model.zero_grad(set_to_none=True)
         if not math.isfinite(total):
             raise RuntimeError(f"the loss became {total} at step {state['step']}")
@@ -552,6 +691,8 @@ def main():
 
     def measure():
         """Score the run at this point (unless --points-only), keep the point, and go on from where it stood."""
+        if lookahead:  # the point is the model just after a Lookahead step, from which the run goes on
+            lookahead.synchronize()
         checkpoint_now()  # an interrupted measurement starts again from here
         hours = state["seconds"] / 3600
         point = os.path.join(args.out, "points", f"{hours:09.3f}h")
@@ -574,7 +715,7 @@ def main():
         model.eval()  # scoring teaches the model nothing: its state tables' keys stay where they are
         predictor = Mixture(model, parts, gate) if parts else model
         save_scored(point, model, parts, gate, shared=live is not None, kind=args.model, hours=hours,
-                    cooldown=args.cooldown, index_suggestions=args.index_suggestions)
+                    cooldown=args.cooldown, index_suggestions=args.index_suggestions, findings=findings)
         result = {}
         if not args.points_only:
             # one file of task scores per predictor, holding its BPB tasks and its accuracy tasks alike

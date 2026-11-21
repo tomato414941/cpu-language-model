@@ -1,4 +1,5 @@
 import argparse
+import copy
 import math
 
 import pytest
@@ -7,8 +8,8 @@ import torch.nn.functional as F
 
 from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
-from learn import (RowAdagrad, batch_losses, build, cooling_scale, keep, load_scored, next_point, parse_mix,
-                   planned_scale, save_scored, set_rates)
+from learn import (Lookahead, RowAdagrad, SourceProjection, batch_losses, build, chosen_findings, cooling_scale, keep,
+                   load_scored, next_point, parse_mix, planned_scale, save_scored, set_rates)
 from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, mix, part_outputs
 from score import point_parts
@@ -227,3 +228,54 @@ def test_a_kept_checkpoint_stays_as_it_was_when_a_later_one_replaces_the_file_an
     assert kept.read_text() == "as measured" and checkpoint.read_text() == "later"
     keep(str(checkpoint), str(kept))   # the point measured again
     assert kept.read_text() == "later"
+
+
+def test_findings_are_chosen_by_name_or_by_group_in_one_order():
+    assert chosen_findings(["lookahead", "optimizer"]) == ["muon-beta2", "source-projection", "lookahead"]
+    assert chosen_findings([]) == []
+    with pytest.raises(ValueError):
+        chosen_findings(["no-such-finding"])
+
+
+def test_muon_learns_from_the_sum_of_the_microbatches_gradients_with_their_conflicts_projected_apart():
+    model = GPT(GPTConfig(sequence_len=64, vocab_size=64, n_layer=2, n_embd=32, short_window=8, train_length=16,
+                          head_group=16))
+    optimizer = model.setup_optimizer(unembedding_lr=0.004, embedding_lr=0.3, matrix_lr=0.02, weight_decay=0.0,
+                                      adam_betas=(0.8, 0.95), scalar_lr=0.5)
+    projection = SourceProjection(model, optimizer, 2)
+    weight = model.transformer.h[0].mlp.c_fc.weight
+    other = model.lm_head.router.weight  # learns by Adam: its gradients add up as before
+    agreeing = torch.randn_like(weight)
+    for micro, (direction, sign) in enumerate([(agreeing, 1.0), (agreeing, 1.0)]):
+        for p in projection.params:
+            p.grad = torch.zeros_like(p)
+        weight.grad = direction.clone()
+        other.grad = sign * torch.ones_like(other) if micro == 0 else other.grad + sign * torch.ones_like(other)
+        projection.capture(micro)
+    projection.finish()
+    assert torch.allclose(weight.grad, 2 * agreeing) and torch.equal(other.grad, 2 * torch.ones_like(other))
+    for micro, direction in enumerate([agreeing, -agreeing]):  # opposed: each loses the part against the other
+        for p in projection.params:
+            p.grad = torch.zeros_like(p)
+        weight.grad = direction.clone()
+        projection.capture(micro)
+    projection.finish()
+    assert torch.allclose(weight.grad, torch.zeros_like(weight), atol=1e-5)
+
+
+def test_lookahead_brings_the_weights_halfway_back_every_five_updates_and_keeps_its_place_in_a_checkpoint():
+    weight = torch.nn.Parameter(torch.zeros(3))
+    lookahead = Lookahead([weight])
+    for _ in range(4):
+        with torch.no_grad():
+            weight.add_(1.0)
+        lookahead.step()
+    saved = copy.deepcopy(lookahead.state_dict())   # as a checkpoint keeps it
+    with torch.no_grad():
+        weight.add_(1.0)
+    lookahead.step()   # the fifth: halfway between where it was (0) and where it went (5)
+    assert torch.equal(weight.detach(), torch.full((3,), 2.5))
+    resumed = Lookahead([torch.nn.Parameter(torch.full((3,), 4.0))])
+    resumed.load_state_dict(saved)
+    resumed.synchronize()   # four updates since the last step: halfway from 0 to 4
+    assert torch.equal(resumed.parameters[0].detach(), torch.full((3,), 2.0))
