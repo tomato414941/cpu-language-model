@@ -40,7 +40,8 @@ class GPTConfig:
     mlp: str = "relu2"         # relu2: squared ReLU, mlp_ratio * n_embd wide; swiglu: SiLU-gated, n_embd wide
     mlp_hidden: int = 0        # width of a SiLU-gated MLP (0: n_embd)
     attention_dim: int = 0     # width of the attention's queries, keys and values (0: n_embd)
-    mixers: str = "A"          # each layer's token mixer, the pattern repeated: A = attention, C = CausalGatedConv
+    mixers: str = "A"          # each layer's token mixer, the pattern repeated: A = attention, C = CausalGatedConv,
+                               # M = GatedMemory
     conv_hidden: int = 0       # width of a CausalGatedConv (0: three quarters of n_embd)
     shared_decays: bool = False  # a CausalGatedConv's channels have the same eight decay rates, not eight each
     pair_buckets: tuple = ()   # rows of each hashed table of token pairs whose features join the input embedding
@@ -278,7 +279,7 @@ class DynamicTanh(nn.Module):
 def small_block_weight(name):
     """Whether a weight of the blocks (its name within transformer.h) learns by Adam with the per-layer scalars rather
     than by Muon: the convolutions' decay rates, and the findings' channel weights and branch maps."""
-    return name.endswith(("decay_logits", "qkv_temporal", "time_mix")) or ".mixer_norm." in name \
+    return name.endswith(("decay_logits", "forget_bias", "qkv_temporal", "time_mix")) or ".mixer_norm." in name \
         or ".mlp_norm." in name
 
 
@@ -325,6 +326,87 @@ def current_names(weights):
     """A model's saved weights ({name: tensor}) under the names its parameters have now: what was saved before a
     parameter was renamed still loads."""
     return {name.replace(".memory_weights", ".average_weights"): value for name, value in weights.items()}
+
+
+def affine_prefix(a, b):
+    """s[t] = a[t] * s[t-1] + b[t] along the second-to-last dimension (time), s[-1] = 0, for all t at once: the
+    scan of pairs of positions, recursively over the odd ones."""
+    length = b.size(-2)
+    if length <= 1:
+        return b
+    paired = 2 * (length // 2)
+    even_a, odd_a = a[..., :paired:2, :], a[..., 1:paired:2, :]
+    even_b, odd_b = b[..., :paired:2, :], b[..., 1:paired:2, :]
+    odd = affine_prefix(odd_a * even_a, odd_b + odd_a * even_b)
+    previous = F.pad(odd, (0, 0, 1, 0))[..., :(length + 1) // 2, :]
+    result = torch.empty_like(b)
+    result[..., ::2, :] = b[..., ::2, :] + a[..., ::2, :] * previous
+    result[..., 1::2, :] = odd
+    return result
+
+
+class GatedState(torch.autograd.Function):
+    """Each channel's state s[t] = decay[t] * s[t-1] + (1 - decay[t]) * values[t], with the backward pass as the
+    same scan run backwards, so that no step's intermediate is kept (cpu-language-model-autoresearch, ede4d6d)."""
+
+    @staticmethod
+    def forward(ctx, values, decay):
+        states = affine_prefix(decay, (1 - decay) * values)
+        ctx.save_for_backward(values, decay, states)
+        return states
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_output):
+        values, decay, states = ctx.saved_tensors
+        next_decay = F.pad(decay[..., 1:, :], (0, 0, 0, 1))
+        adjoint = affine_prefix(next_decay.flip(-2), grad_output.flip(-2)).flip(-2)
+        previous = F.pad(states[..., :-1, :], (0, 0, 1, 0))
+        return (1 - decay) * adjoint, (previous - values) * adjoint
+
+
+class GatedMemory(nn.Module):
+    """A token mixer of recurrent states that the input opens and closes (cpu-language-model-autoresearch's
+    CausalInputGatedMemory at d99c2e4): each of its channels keeps one state, which at each position moves toward
+    the position's value by a share that the position's input sets through a low-rank gate; its eight bands of
+    channels start forgetting at once, or keeping the past for about 3 to 400 tokens."""
+
+    def __init__(self, config, layer_idx):
+        super().__init__()
+        width = config.n_embd
+        hidden = 5 * width // 64 * 8  # a multiple of the eight bands
+        rank = max(1, width // 8)
+        if hidden < 8:
+            raise ValueError(f"a width of {width} leaves the gated memory no channel in a band")
+        self.c_q = nn.Sequential(nn.Linear(width, rank, bias=False), nn.Linear(rank, hidden, bias=False))
+        self.c_v = nn.Linear(width, hidden, bias=False)
+        self.c_proj = nn.Linear(hidden, width, bias=False)
+        self.forget_bias = nn.Parameter(torch.empty(hidden))
+
+    @torch.no_grad()
+    def init_weights(self, scale):
+        torch.nn.init.uniform_(self.c_q[0].weight, -scale, scale)
+        bound = (3 / self.c_q[0].out_features) ** 0.5
+        torch.nn.init.uniform_(self.c_q[1].weight, -bound, bound)
+        torch.nn.init.uniform_(self.c_v.weight, -scale, scale)
+        bands = torch.tensor([-12.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+        self.forget_bias.copy_(bands.repeat_interleave(self.forget_bias.numel() // 8))
+
+    def gates(self, x, ve):
+        decay = 0.9999 * torch.sigmoid(self.c_q(x) + self.forget_bias)
+        values = self.c_v(x)
+        return (values + ve if ve is not None else values), decay
+
+    def forward(self, x, ve, cos_sin=None, window=None):
+        values, decay = self.gates(x, ve)
+        return self.c_proj(GatedState.apply(values, decay))
+
+    def step(self, x, ve, cache):
+        """forward at a row's next position, x (1, 1, C), from the states that the earlier positions left."""
+        values, decay = self.gates(x, ve)
+        state = (1 - decay) * values + (decay * cache["state"] if "state" in cache else 0)
+        cache["state"] = state
+        return self.c_proj(state)
 
 
 class CausalGatedConv(nn.Module):
@@ -391,7 +473,8 @@ class Block(nn.Module):
     def __init__(self, config, layer_idx):
         super().__init__()
         mixer = config.mixers[layer_idx % len(config.mixers)].upper()
-        self.attn = CausalSelfAttention(config) if mixer == "A" else CausalGatedConv(config, layer_idx)
+        self.attn = {"A": CausalSelfAttention, "C": CausalGatedConv, "M": GatedMemory}[mixer](
+            *((config,) if mixer == "A" else (config, layer_idx)))
         self.mlp = MLP(config)
         self.mixer_norm = DynamicTanh(config.n_embd) if config.branch_tanh else None
         self.mlp_norm = DynamicTanh(config.n_embd) if config.branch_tanh else None
@@ -537,10 +620,15 @@ class GPT(nn.Module):
         s = 3 ** 0.5 * self.config.n_embd ** -0.5
         for block in self.transformer.h:
             mixer = block.attn
-            weights = [mixer.c_q.weight, mixer.c_v.weight, block.mlp.c_fc.weight]
+            if isinstance(mixer, GatedMemory):
+                mixer.init_weights(s)
+                weights = [block.mlp.c_fc.weight]
+            else:  # in the order that the models made before the gated memory drew them
+                weights = [mixer.c_q.weight, mixer.c_v.weight, block.mlp.c_fc.weight]
             if isinstance(mixer, CausalSelfAttention):
                 weights.insert(1, mixer.c_k.weight)
-            else:  # the current value alone at first, with averages over none to about 400 tokens
+            elif isinstance(mixer, CausalGatedConv):
+                # the current value alone at first, with averages over none to about 400 tokens
                 mixer.temporal.zero_()
                 mixer.temporal[-1].fill_(1.0)
                 mixer.average_weights.zero_()

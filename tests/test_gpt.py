@@ -1,13 +1,16 @@
 import pytest
 import torch
 
-from gpt import GPT, CausalGatedConv, GPTConfig, ProductKeyMemory, current_names, muon_step_fused, pair_rows
+from gpt import (GPT, CausalGatedConv, GatedState, GPTConfig, ProductKeyMemory, current_names, muon_step_fused,
+                 pair_rows)
 
 HYBRID = dict(n_layer=4, attention_dim=24, mixers="CACA", mlp="swiglu")
 PAIRS = dict(HYBRID, mlp_hidden=16, conv_hidden=16, shared_decays=True, pair_buckets=(61, 67))
 # hybrid-pairs with every finding of cpu-language-model-autoresearch that changes the layers (learn.py's "layers")
 LAYERS = dict(PAIRS, attention_local=True, attention_norm=True, mlp_norm=True, mlp_shift=True, branch_tanh=True,
               head_slope=True)
+# hybrid-pairs with input-gated recurrent states in place of the convolutions (learn.py's "memory")
+MEMORY = dict(PAIRS, mixers="MAMA")
 
 
 def tiny(**changes):
@@ -25,13 +28,14 @@ def tiny(**changes):
         if model.pairs is not None:
             model.pairs.weight.normal_(0, 0.5)
         for name, parameter in model.named_parameters():  # the findings' small weights away from where they start
-            if name.endswith(("qkv_temporal", "time_mix", "log_slope")) or "_norm." in name:
+            if name.endswith(("qkv_temporal", "time_mix", "log_slope", "forget_bias")) or "_norm." in name:
                 parameter.add_(torch.randn_like(parameter) * 0.3)
     return model
 
 
-@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, LAYERS],
-                         ids=["attention", "hybrid", "hybrid-pairs", "hybrid-pairs-with-layer-findings"])
+@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, LAYERS, MEMORY],
+                         ids=["attention", "hybrid", "hybrid-pairs", "hybrid-pairs-with-layer-findings",
+                              "gated-memory"])
 def test_the_head_gives_a_distribution_whose_loss_matches_the_training_loss(changes):
     model = tiny(**changes)
     x = torch.randint(0, 64, (2, 40))
@@ -42,16 +46,18 @@ def test_the_head_gives_a_distribution_whose_loss_matches_the_training_loss(chan
     assert torch.allclose(model(x, y, reduction="none").view(2, 40), picked, atol=1e-5)
 
 
-@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, LAYERS],
-                         ids=["attention", "hybrid", "hybrid-pairs", "hybrid-pairs-with-layer-findings"])
+@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, LAYERS, MEMORY],
+                         ids=["attention", "hybrid", "hybrid-pairs", "hybrid-pairs-with-layer-findings",
+                              "gated-memory"])
 def test_long_inputs_read_in_chunks_give_the_same_predictions_as_short_ones(changes):
     model = tiny(**changes)
     x = torch.randint(0, 64, (1, 40))
     assert torch.allclose(model(x)[:, :16], model(x[:, :16]), atol=1e-5)
 
 
-@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, LAYERS],
-                         ids=["attention", "hybrid", "hybrid-pairs", "hybrid-pairs-with-layer-findings"])
+@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, LAYERS, MEMORY],
+                         ids=["attention", "hybrid", "hybrid-pairs", "hybrid-pairs-with-layer-findings",
+                              "gated-memory"])
 def test_each_prediction_reads_only_the_tokens_before_it(changes):
     model = tiny(**changes)
     x = torch.randint(0, 64, (2, 40))
@@ -185,7 +191,8 @@ def test_a_model_with_a_memory_at_zero_predicts_as_without_and_learns_only_the_r
     assert remembering.estimate_flops(12) < plain.estimate_flops(12) + 6 * 1000   # its rows cost no compute
 
 
-@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS], ids=["attention", "hybrid", "hybrid-pairs"])
+@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, MEMORY],
+                         ids=["attention", "hybrid", "hybrid-pairs", "gated-memory"])
 def test_a_model_reading_one_token_at_a_time_predicts_as_it_does_reading_the_row_whole(changes):
     model = tiny(**changes).eval()
     x = torch.randint(0, 64, (1, 60))  # longer than the windows (8) and the lags of the second layer (56)
@@ -196,3 +203,20 @@ def test_a_model_reading_one_token_at_a_time_predicts_as_it_does_reading_the_row
         log_probs, state = model.step(int(x[0, t]), cache)
         assert torch.allclose(log_probs, whole[0, t], atol=1e-4), t
         assert torch.allclose(state, hidden[0, t], atol=1e-4), t
+
+
+def test_a_gated_state_moves_toward_each_value_by_its_share_and_learns_as_the_step_by_step_recurrence():
+    torch.manual_seed(0)
+    values = torch.randn(2, 13, 5, dtype=torch.float64, requires_grad=True)
+    decay = torch.rand(2, 13, 5, dtype=torch.float64, requires_grad=True)
+    states = GatedState.apply(values, decay)
+    state, expected = torch.zeros(2, 5, dtype=torch.float64), []
+    for t in range(13):
+        state = decay[:, t] * state + (1 - decay[:, t]) * values[:, t]
+        expected.append(state)
+    expected = torch.stack(expected, 1)
+    assert torch.allclose(states, expected)
+    weights = torch.randn_like(states)
+    got = torch.autograd.grad((states * weights).sum(), (values, decay))
+    want = torch.autograd.grad((expected * weights).sum(), (values, decay))
+    assert all(torch.allclose(g, w) for g, w in zip(got, want))

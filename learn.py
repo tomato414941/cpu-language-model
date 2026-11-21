@@ -109,13 +109,17 @@ FINDINGS = {
     "spelling-groups": "55715f6: tokens spelled alike but for case, accents and spaces read the pair tables' same rows",
     "spelling-trigrams": "93f2b44: the mean of 4,096 learned rows of byte trigrams of each token's spelling joins its "
                          "embedding",
+    "gated-states": "ede4d6d and d99c2e4: recurrent states that the input opens and closes through a low-rank gate "
+                    "(gpt.GatedMemory) in place of the gated convolutions",
 }
 FINDING_GROUPS = {"optimizer": ["muon-beta2", "source-projection", "lookahead"],
                   "layers": ["attention-local", "attention-norm", "mlp-norm", "mlp-shift", "branch-tanh", "head-slope"],
-                  "inputs": ["spelling-groups", "spelling-trigrams"]}
-# the findings that are the model's, with the GPTConfig field and value that each sets; the others are its training's
+                  "inputs": ["spelling-groups", "spelling-trigrams"], "memory": ["gated-states"]}
+# the findings that are the model's, with the GPTConfig field that each sets and its value, or what makes the value
+# from the recipe's; the others are its training's
 MODEL_FINDINGS = {**{name: (name.replace("-", "_"), True) for name in FINDING_GROUPS["layers"]},
-                  "spelling-groups": ("spelling_groups", True), "spelling-trigrams": ("spelling_trigrams", 4096)}
+                  "spelling-groups": ("spelling_groups", True), "spelling-trigrams": ("spelling_trigrams", 4096),
+                  "gated-states": ("mixers", lambda mixers: mixers.replace("C", "M"))}
 
 
 def chosen_findings(names):
@@ -412,8 +416,11 @@ def build(name, vocab, args, bos=0):
         # heads of 128 dimensions of the model's width (or as wide as the recipe says), one head below that
         heads = max(1, args.width // recipe.get("head_width", 128))
         architecture = recipe.get("architecture", lambda width: {})(args.width)
-        architecture.update(MODEL_FINDINGS[name] for name in chosen_findings(getattr(args, "findings", []))
-                            if name in MODEL_FINDINGS)
+        for name in chosen_findings(getattr(args, "findings", [])):
+            if name in MODEL_FINDINGS:
+                field, value = MODEL_FINDINGS[name]
+                architecture[field] = value(architecture.get(field, getattr(GPTConfig, field))) if callable(value) \
+                    else value
         if args.window_pattern:
             architecture.update(window_pattern=args.window_pattern, long_window=args.long_window)
         # windows shorter than a row are attended in chunks of 128 queries above the recipe's row length
