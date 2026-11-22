@@ -1,5 +1,6 @@
 import argparse
 import copy
+import dataclasses
 import math
 
 import pytest
@@ -8,8 +9,9 @@ import torch.nn.functional as F
 
 from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
-from learn import (Lookahead, RowAdagrad, SourceProjection, batch_losses, build, chosen_findings, cooling_scale, keep,
-                   load_scored, next_point, parse_mix, planned_scale, save_scored, set_rates)
+from learn import (FINDING_GROUPS, MODEL_FINDINGS, Lookahead, RowAdagrad, SourceProjection, batch_losses, build,
+                   chosen_findings, cooling_scale, keep, load_scored, next_point, parse_mix, planned_scale, save_scored,
+                   set_rates)
 from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, mix, part_outputs
 from score import point_parts
@@ -176,11 +178,14 @@ def test_a_point_that_reads_suggestions_opens_the_corpus_index_it_learned_with(t
         score.load_point(tmp_path / "point")   # the corpus index it learned with is gone
 
 
-def test_the_later_hybrids_recipe_builds_a_model_of_the_loops_size():
+def test_the_later_hybrids_recipe_builds_the_loops_model_with_the_changes_within_its_layers():
     settings = dict(width=256, layers=4, window_pattern=None, long_window=0, ngram_orders=[], ngram_rows=0,
                     ngram_width=0, match_table=0, state_heads=0, state_keys=256, state_dims=16)
     model = build("hybrid-pairs", 8192, argparse.Namespace(**settings))
-    weights = list(model.parameters())
+    fields = [MODEL_FINDINGS[name][0] for name in FINDING_GROUPS["layers"]]
+    assert all(getattr(model.config, field) for field in fields)
+    loop = GPT(dataclasses.replace(model.config, **dict.fromkeys(fields, False)))
+    weights = list(loop.parameters())
     assert (sum(weight.numel() for weight in weights), len(weights)) == (75_792_408, 51)  # as dfc078c reports
     assert model.config.n_head == 1 and model.windows == [1024] * 4
 

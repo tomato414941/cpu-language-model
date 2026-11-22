@@ -3,7 +3,8 @@
 --model ours trains the line's own model (gpt.py: the short-run loop's best recipe, commit ec63ff0, with optional
 n-gram tables and parts); --model hybrid, the same with the loop's later best model (7b4429f: gated causal
 convolutions between the attention layers); --model hybrid-pairs, with its best model after that (dfc078c: narrower
-layers, hashed tables of token pairs in the input, rows of 1,024 and 16,384 tokens per update; give it --width 256);
+layers, hashed tables of token pairs in the input, rows of 1,024 and 16,384 tokens per update; give it --width 256)
+and the changes within its layers that the loop adopted after that (--findings layers, which it takes by itself);
 --model original trains karpathy/autoresearch's model as it is (original.py), the baseline.
 --mix chooses the training data: sources taken in turn, each as many times as its weight.
 
@@ -75,8 +76,9 @@ RECIPES = {
     # sharing their decay rates, four hashed tables of token pairs in the input, one attention head, Muon with its
     # momentum's rows at one norm; rows of 1,024 with a window as long, 16,384 tokens per update. (The loop's run
     # reads rows of 256 for its first half and lowers its rates to zero over its second: here --length and
-    # --cooldown do that.)
-    "hybrid-pairs": dict(learning=dict(embedding_lr=0.3, unembedding_lr=0.004, matrix_lr=0.08, scalar_lr=0.5,
+    # --cooldown do that.) With it, the changes within the layers that the loop adopted after dfc078c, which gained on
+    # it at 16 hours here (width 384, 8 layers); the loop's other findings did not, alone or together.
+    "hybrid-pairs": dict(findings=["layers"],learning=dict(embedding_lr=0.3, unembedding_lr=0.004, matrix_lr=0.08, scalar_lr=0.5,
                                        weight_decay=0.2, adam_betas=(0.8, 0.95), router_lr_scale=2.0,
                                        equilibrate=True),
                          batch=4, length=1024, accumulation=4, momentum=lambda step: 0.85, head_width=256,
@@ -130,6 +132,11 @@ def chosen_findings(names):
             raise ValueError(f"no finding or group of findings is called {name}")
         chosen.update(FINDING_GROUPS.get(name, [name]))
     return [name for name in FINDINGS if name in chosen]
+
+
+def recipe_findings(recipe, names):
+    """The findings that a run of `recipe` takes with --findings `names`: the recipe's own and those named."""
+    return chosen_findings([*RECIPES[recipe].get("findings", []), *names])
 
 
 class SourceProjection:
@@ -416,9 +423,9 @@ def build(name, vocab, args, bos=0):
         # heads of 128 dimensions of the model's width (or as wide as the recipe says), one head below that
         heads = max(1, args.width // recipe.get("head_width", 128))
         architecture = recipe.get("architecture", lambda width: {})(args.width)
-        for name in chosen_findings(getattr(args, "findings", [])):
-            if name in MODEL_FINDINGS:
-                field, value = MODEL_FINDINGS[name]
+        for finding in recipe_findings(name, getattr(args, "findings", [])):
+            if finding in MODEL_FINDINGS:
+                field, value = MODEL_FINDINGS[finding]
                 architecture[field] = value(architecture.get(field, getattr(GPTConfig, field))) if callable(value) \
                     else value
         if args.window_pattern:
@@ -538,9 +545,11 @@ def main():
                         help="what cpu-language-model-autoresearch found, by name or group: " +
                              "; ".join(f"{name} ({description})" for name, description in FINDINGS.items()) +
                              "; groups: " + "; ".join(f"{group}: {' '.join(names)}"
-                                                      for group, names in FINDING_GROUPS.items()))
+                                                      for group, names in FINDING_GROUPS.items()) +
+                             "; " + "; ".join(f"--model {name} takes {' '.join(recipe['findings'])} by itself"
+                                              for name, recipe in RECIPES.items() if recipe.get("findings")))
     args = parser.parse_args()
-    findings = chosen_findings(args.findings)
+    findings = recipe_findings(args.model, args.findings)
     if args.decay_over is not None and args.cooldown:
         parser.error("--decay-over plans the run's own fall; --cooldown cools a copy of a run at its rates")
     os.makedirs(args.out, exist_ok=True)
