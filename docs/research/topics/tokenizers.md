@@ -11,6 +11,17 @@ Which tokenizer the line's models should read, as measured in bits per byte, whi
 
 For stories, a tokenizer made on the training stories gains 3% to 4% at 4 hours over the line's ([stories](../experiments/stories.md)); `tokenizer.py --source` makes one on any training source.
 
-A model that reads bytes and learns its own chunks ([H-Net](https://github.com/tomato414941/language-model-research/blob/main/docs/research/topics/h-net.md)) would free the line from a tokenizer; it is not tried here.
-
 Whether to use: v2 at 16,384 tokens for models made from now on. A model and a corpus index read with one tokenizer, so changing it means building both again.
+
+## H-Net
+
+A model that reads bytes and learns its own chunks ([H-Net](https://github.com/tomato414941/language-model-research/blob/main/docs/research/topics/h-net.md)) would free the line from a tokenizer. Looked at for CPUs on 2026-11-24; not tried here.
+
+- Chunk counts that differ from row to row cost a GPU waits and padding, part of what slowed `language-model-research`'s H-Net. A CPU loses little to them.
+- What bytes would save is small here. The line's output is already two-level (a router over 32 groups, then one group's 512 tokens): 3% of a token's computation at width 384 with 8 layers (4.2e7 FLOPs).
+- The outer layers run on every byte. In the first stage of a small reimplementation ([hnet-research](https://github.com/bigwolfeman/hnet-research): four Mamba-2 blocks of width 256 on each side), they alone would take about twice the line's whole computation a token, if a token is about 4 bytes.
+- It wins only with more computation than the line has. In that reimplementation (42M parameters, 12.58B bytes, 8e17 FLOPs), two stages beat BPE by 1.8% at the same FLOPs a byte, and one stage lost by 4.0%. The line's 128-hour run took 7.0e16 FLOPs.
+- The line's tables of token pairs, its corpus indexes and its caches are keyed by tokens. H-Net's chunks are vectors without ids, so the tables do not attach as they are, and the indexes and caches would have to predict bytes.
+- On a CPU, in `language-model-research`'s try of 2026-11-05, an H-Net with causal convolutions as its outer layers read about half as much text a second as a BPE model of 5M parameters.
+
+Whether to use: not at the line's budgets. A first check, if wanted: how many bytes a second an H-Net whose outer layers are the line's convolutions reads on 2 vCPUs, against the line's model.
