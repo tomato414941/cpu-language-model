@@ -1,6 +1,6 @@
 # Training on CPUs
 
-How far training on CPUs alone can go, and what lets it compete with training on GPUs: the aim of this project.
+What is known about training language models on CPUs alone: the stance the line takes, what others have trained on CPUs, the sizes and data a CPU budget allows, and what the line has found. The project's aim is in the [README](../../../README.md).
 
 ## The stance
 
@@ -11,7 +11,7 @@ How far training on CPUs alone can go, and what lets it compete with training on
 - [fastText](../sources/fasttext.md): a simple text classifier, often as accurate as deep classifiers, trains on more than a billion words in under ten minutes on a multicore CPU. It classifies text rather than modelling language.
 - [SLIDE](../sources/slide.md): with randomized algorithms that cut the computation, a 44-core CPU trained more than 3.5 times faster than TensorFlow on a V100. The networks were large fully connected recommendation models, not language models.
 - [Fugaku-LLM](../sources/fugaku-llm.md): a 13-billion-parameter language model trained from scratch on CPUs alone, by porting GPU-era software (Megatron-DeepSpeed) to 13,824 nodes. It shows that CPU-only training works at scale, not that it costs less than GPUs or that a method shaped for CPUs helps.
-- None of the works read trains a language model on CPUs alone and compares it with training on GPUs. That comparison is the new part of this project.
+- None of the works read trains a language model on CPUs alone and compares it with training on GPUs.
 
 ## Size and data for a CPU budget
 
