@@ -4,7 +4,7 @@ Can a model trained on CPUs alone write coherent stories, and where does it stan
 
 ## At 4 hours
 
-Run on 2026-11-16. Six runs at once on one 12-vCPU server, two processors each, 4 hours, rate 0.25 of the recipe falling from the start, the line's model (hybrid-pairs: at width 256, 8.3M dense parameters and 67M in hashed tables), width 256 with 4 layers unless the row says otherwise:
+Run on 2026-11-16. Six runs learned at once on one 12-vCPU server, two processors each, for 4 hours at rate 0.25 of the recipe falling from the start. Each is hybrid-pairs at width 256 with 4 layers (8.3M dense parameters and 67M in hashed tables) unless the row says otherwise:
 
 | run | tokens read | bits per byte |
 |---|---|---|
@@ -29,11 +29,11 @@ TinyStories' models (GPT-Neo, trained on GPUs on the first TinyStories, whose st
 | TinyStories-28M | 52.0M | 0.464 |
 | TinyStories-33M | 68.5M | 0.473 |
 
-Revisions: 1M 77f1b168, 3M cfaf26ec, 8M 8612e3b1, 28M 52dabea9, 33M 2ad0a164; the tokenizer 21def018.
+Revisions: 1M 77f1b168, 3M cfaf26ec, 8M 8612e3b1, 28M 52dabea9, 33M 2ad0a164, and the tokenizer 21def018.
 
 ## Findings
 
 - In 4 hours on two processors, the line's model reaches the published 8M model (0.523 to 0.545 against 0.538), short of the 28M and 33M models (0.464 and 0.473). How much computation the published models took is not recorded here.
 - A tokenizer made on the stories gains 3% to 4%. A wider model gains even at 4 hours (width 512: 1.9%, though it reads a third as many tokens). Doubling the rate changes nothing.
-- The line's models write grammatical stories that stay on their subject but lose track of who is who ("The little bird saw the bird"); the published 8M to 33M models keep their stories consistent.
-- The published models learned from stories that GPT-3.5 also wrote, and the measure reads GPT-4 stories alone, as the line's models learned from; this may favour the line's models.
+- The line's models write grammatical stories that stay on their subject but lose track of who is who ("The little bird saw the bird"). The published 8M to 33M models keep their stories consistent.
+- The published models learned from stories that GPT-3.5 also wrote. The measure reads GPT-4 stories alone, as the line's models learned from, which may favour the line's models.

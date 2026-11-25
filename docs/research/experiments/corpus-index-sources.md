@@ -2,7 +2,7 @@
 
 Run on 2026-11-14. Which of the Common Pile's other sets pay as a corpus index?
 
-Each of 19 sets as one corpus index of 1.6B tokens (the whole set where it is smaller), beside the line's 16-hour model (rate 0.5) with the continuous caches, at a prior weight of 0.1. The evaluation's measure on the selection, on the model with the caches: knowledge-en-part-2 (the five categories of what a model answers, and Paloma's text read as one aggregate, which counts as much as the five together; [model-size](model-size.md)), scored again from the recording and the saved predictions on 2026-11-19. Under the eleven categories' mean rate used before, the gains differ by 0.33 points at most; the same five sets lead.
+Each of 19 sets became one corpus index of 1.6B tokens, or the whole set where it is smaller. Each index was mixed at a prior weight of 0.1 beside the line's 16-hour model (rate 0.5) with the continuous caches. Gains are the evaluation's on the selection, on the model with the caches ([terms](../README.md#terms)).
 
 | set | gain | where most |
 |---|---|---|
@@ -27,5 +27,5 @@ Each of 19 sets as one corpus index of 1.6B tokens (the whole set where it is sm
 | regulations | +0.18% | |
 
 - Each set helps most the categories that read text like its own. None helps math by more than 0.3%.
-- data-provenance holds instruction data that overlaps the evaluation's question tasks, and its gain comes from the questions: it is left out of training and indexes ([instruction-data](instruction-data.md)).
+- data-provenance holds instruction data that overlaps the evaluation's question tasks, and its gain comes from the questions. It is left out of training and indexes ([instruction-data](instruction-data.md)).
 - The FineWeb-Edu slice of [corpus-index-one-slice](corpus-index-one-slice.md) (+2.68%) was measured beside 4-hour models, so the two lists do not share a base.
