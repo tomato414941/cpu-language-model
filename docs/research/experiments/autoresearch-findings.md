@@ -55,22 +55,24 @@ The layers gain alone in math (+1.3%), code (+1.5%), gen_qa (+0.9%) and news (+1
 
 ## The optimizer's changes one by one
 
-Run on 2026-11-25 and 26. PCGrad between the sources' gradients (`source-projection`) and Lookahead (`lookahead`) each learned in the same way, beside a run without findings. The three runs learned at once on the 8-vCPU server, two processors each.
+Run on 2026-11-25 and 26 on the 8-vCPU server, two processors for each run. Each change learned in the same way as above, beside a run without findings. PCGrad between the sources' gradients (`source-projection`) and Lookahead (`lookahead`) learned at once with their run without findings. Muon's beta2 (`muon-beta2`) learned after them, beside a run without findings of its own.
 
 | finding | tokens | peak memory | with the caches | model alone | the form that writes |
 |---|---|---|---|---|---|
-| none | 134M | 4.3 GB | base | base | base |
+| none (first) | 134M | 4.3 GB | base | base | base |
 | source-projection | 133M | 4.4 GB | -0.09% | -0.17% | -0.10% |
 | lookahead | 134M | 4.9 GB | -2.68% | -3.09% | -2.79% |
+| none (second) | 131M | 4.4 GB | base | base | base |
+| muon-beta2 | 132M | 4.4 GB | +0.21% | +0.18% | +0.18% |
 
-On the reserve, source-projection gains -0.10%, -0.18% and -0.19% in the same three columns, and lookahead -2.59%, -3.02% and -2.76%.
+On the reserve, in the same three columns, source-projection gains -0.10%, -0.18% and -0.19%, lookahead -2.59%, -3.02% and -2.76%, and muon-beta2 -0.06%, -0.07% and -0.11%.
 
-The model alone with Lookahead loses in every category, most in stem_qa (-7.6%), nonstem_qa (-6.2%) and code (-4.7%). With source-projection, it loses most in stem_qa (-1.3%) and gains in code (+0.7%) and news (+0.5%).
+The model alone with Lookahead loses in every category, most in stem_qa (-7.6%), nonstem_qa (-6.2%) and code (-4.7%). With source-projection, it loses most in stem_qa (-1.3%) and gains in code (+0.7%) and news (+0.5%). With Muon's beta2, it gains most in stem_qa (+1.1%).
 
 ## Findings
 
 - The loop's four changes from b89f71a to 55279f6 gain more at 16 hours than at one hour in its own model. For these, the one-hour runs chose changes that help a long training.
 - In the line's model, only the changes within the layers gain, by 0.16% to 0.49% (0.01% to 0.44% on the reserve), though they read 8% fewer tokens and take 0.7 GB more memory. The optimizer's changes lose 1.46% to 1.75%, the recurrent states 0.89% to 1.19%, and the input changes 0.16% to 0.52%.
-- Of the optimizer's changes, Lookahead alone loses 2.6% to 3.1%, more than the three together did on the rented servers. PCGrad between the sources' gradients loses 0.1% to 0.2%.
+- Of the optimizer's changes, only Muon's beta2 gains, by 0.18% to 0.21% (-0.06% to -0.11% on the reserve). Lookahead alone loses 2.6% to 3.1%, more than the three together did on the rented servers. PCGrad between the sources' gradients loses 0.1% to 0.2%.
 - Together, the four groups gain less than the layers do with the caches and for the model alone, and more in the form that writes. This compares runs against different runs without findings. Without the layers, the other three gain next to nothing.
-- Since 4d8358b, hybrid-pairs takes the changes within the layers by itself, and none of the others.
+- hybrid-pairs takes the changes within the layers and Muon's beta2 by itself (`learn.py`), and none of the others.
