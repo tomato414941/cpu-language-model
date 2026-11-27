@@ -113,16 +113,19 @@ FINDINGS = {
     "spelling-groups": "55715f6: tokens spelled alike but for case, accents and spaces read the pair tables' same rows",
     "spelling-trigrams": "93f2b44: the mean of 4,096 learned rows of byte trigrams of each token's spelling joins its "
                          "embedding",
+    "output-spelling": "d97bc55: the head's groups hold the tokens in the order of their bytes, not of their ids",
     "gated-states": "ede4d6d and d99c2e4: recurrent states that the input opens and closes through a low-rank gate "
                     "(gpt.GatedMemory) in place of the gated convolutions",
 }
 FINDING_GROUPS = {"optimizer": ["muon-beta2", "source-projection", "lookahead"],
                   "layers": ["attention-local", "attention-norm", "mlp-norm", "mlp-shift", "branch-tanh", "head-slope"],
-                  "inputs": ["spelling-groups", "spelling-trigrams"], "memory": ["gated-states"]}
+                  "inputs": ["spelling-groups", "spelling-trigrams"], "outputs": ["output-spelling"],
+                  "memory": ["gated-states"]}
 # the findings that are the model's, with the GPTConfig field that each sets and its value, or what makes the value
 # from the recipe's; the others are its training's
 MODEL_FINDINGS = {**{name: (name.replace("-", "_"), True) for name in FINDING_GROUPS["layers"]},
                   "spelling-groups": ("spelling_groups", True), "spelling-trigrams": ("spelling_trigrams", 4096),
+                  "output-spelling": ("output_spelling", True),
                   "gated-states": ("mixers", lambda mixers: mixers.replace("C", "M"))}
 
 

@@ -1,6 +1,7 @@
-"""What a model can know of its tokens' spellings before it learns: which tokens are spelled alike, and the byte
-trigrams of each token's spelling. Both are cpu-language-model-autoresearch's findings (55715f6 and 93f2b44), made
-here from the tokenizer that the model reads (tokenizer.py), not from autoresearch's."""
+"""What a model can know of its tokens' spellings before it learns: which tokens are spelled alike, the byte
+trigrams of each token's spelling, and where its head places each token. All are cpu-language-model-autoresearch's
+findings (55715f6, 93f2b44 and d97bc55), made here from the tokenizer that the model reads (tokenizer.py), not from
+autoresearch's."""
 import hashlib
 import re
 import unicodedata
@@ -51,3 +52,13 @@ def spelling_bags(pieces, special=(), buckets=4096):
                 rows.append(int.from_bytes(digest, "little") % buckets)
         offsets.append(len(rows))
     return rows, offsets
+
+
+def output_places(pieces, special=()):
+    """For each token, its place in a head of groups (gpt.HierarchicalHead) when the tokens that are not special stand
+    in the order of their bytes, so that each group holds tokens that begin alike; the special tokens keep theirs."""
+    slots = [token for token in range(len(pieces)) if token not in special]
+    places = list(range(len(pieces)))
+    for slot, token in zip(slots, sorted(slots, key=lambda token: (pieces[token], token))):
+        places[token] = slot
+    return places

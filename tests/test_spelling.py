@@ -7,7 +7,7 @@ import score
 from gpt import GPT, GPTConfig
 from learn import save_scored
 from parts import Gate
-from spelling import spelling_bags, spelling_groups
+from spelling import output_places, spelling_bags, spelling_groups
 
 LETTERS = [bytes([97 + i]) for i in range(26)]
 PIECES = LETTERS + [letter.upper() for letter in LETTERS] + [b" the", b"The", b"\xc3"] + \
@@ -40,6 +40,14 @@ def test_each_tokens_spelling_is_a_bag_of_its_byte_trigrams_with_its_start_and_e
     assert offsets[1] - offsets[0] == 1 and offsets[53] - offsets[52] == 4   # "a": 1 trigram; " the": 4
     assert offsets[64] == offsets[63]   # the special token has none
     assert all(0 <= row < 4096 for row in rows)
+
+
+def test_the_heads_groups_hold_tokens_in_the_order_of_their_bytes_and_a_special_token_keeps_its_place():
+    places = output_places(PIECES, {63})
+    assert sorted(places) == list(range(64))
+    assert places[52] == 0 and places[55:63] == list(range(1, 9))   # " the", then the digits
+    assert places[45] + 1 == places[53] == places[46] - 1            # "The" between "T" and "U"
+    assert places[54] == 62 and places[63] == 63                     # a partial character last, the special token kept
 
 
 def spelled_model(**changes):
@@ -77,8 +85,19 @@ def test_a_model_with_spellings_predicts_only_from_earlier_tokens_and_its_output
     assert torch.allclose(model(x)[:, :25], model(changed)[:, :25], atol=1e-5)
 
 
-def test_a_point_with_spellings_gives_back_its_predictions_without_the_tokenizer(tmp_path, monkeypatch):
-    model = spelled_model()
+def test_a_head_that_places_tokens_by_their_bytes_gives_each_token_the_probability_of_its_place():
+    model = spelled_model(output_spelling=True)
+    plain = spelled_model()
+    plain.load_state_dict({name: value for name, value in model.state_dict().items() if name != "lm_head.places"})
+    x, y = torch.randint(0, 63, (2, 40)), torch.randint(0, 63, (2, 40))
+    logp = model(x)
+    assert torch.allclose(logp, plain(x)[..., torch.tensor(output_places(PIECES, {63}))], atol=1e-6)
+    assert torch.allclose(-logp.gather(-1, y[..., None])[..., 0].view(-1), model(x, y, reduction="none"), atol=1e-5)
+
+
+@pytest.mark.parametrize("changes", [{}, dict(output_spelling=True)], ids=["inputs", "inputs-and-outputs"])
+def test_a_point_with_spellings_gives_back_its_predictions_without_the_tokenizer(tmp_path, monkeypatch, changes):
+    model = spelled_model(**changes)
     save_scored(tmp_path, model, [], Gate(32, []), shared=False, kind="hybrid-pairs", hours=1.0, cooldown=0.0)
     monkeypatch.setattr(score.Tokenizer, "load", lambda path: types.SimpleNamespace(vocab=64, bos=63))
     _, loaded, _, _, _ = score.load_point(tmp_path)

@@ -70,6 +70,7 @@ class GPTConfig:
     spelling_groups: bool = False  # tokens spelled alike (spelling.py) read the pair tables' same rows (55715f6)
     spelling_trigrams: int = 0     # rows of a table of byte trigrams whose mean over a token's spelling joins its
                                    # embedding (93f2b44; 0: none)
+    output_spelling: bool = False  # the head's groups hold the tokens in the order of their bytes (d97bc55)
 
 
 def norm(x):
@@ -497,11 +498,16 @@ class HierarchicalHead(nn.Module):
     """A normalized two-level vocabulary distribution: a router over groups of tokens, then a softmax within the
     group; training computes each target's group only."""
 
-    def __init__(self, width, vocab_size, group_size, slope=False):
+    def __init__(self, width, vocab_size, group_size, slope=False, places=False):
         super().__init__()
         assert vocab_size % group_size == 0
         self.vocab_size = vocab_size
         self.group_size = group_size
+        # with places, each token's place among the groups (GPT.configure), at first its id
+        if places:
+            self.register_buffer("places", torch.arange(vocab_size))
+        else:
+            self.places = None
         self.router = nn.Linear(width, vocab_size // group_size, bias=False)
         self.tails = nn.ModuleList([nn.Linear(width, group_size, bias=False)
                                     for _ in range(vocab_size // group_size)])
@@ -522,10 +528,14 @@ class HierarchicalHead(nn.Module):
             root = F.log_softmax(router, dim=-1)
             logp = torch.cat([root[:, group:group + 1] + F.log_softmax(self.tail_logits(tail, flat), dim=-1)
                               for group, tail in enumerate(self.tails)], dim=-1)
+            if self.places is not None:
+                logp = logp.index_select(-1, self.places)
             return logp.reshape(*hidden.shape[:-1], self.vocab_size)
         target = targets.reshape(-1)
         if torch.any((target < -1) | (target >= self.vocab_size)):
             raise ValueError("target outside the vocabulary")
+        if self.places is not None:
+            target = self.places[target.clamp_min(0)].masked_fill(target == -1, -1)
         groups = torch.div(target, self.group_size, rounding_mode="floor")
         losses = F.cross_entropy(router, groups, ignore_index=-1, reduction="none")
         for group, tail in enumerate(self.tails):
@@ -554,7 +564,8 @@ class GPT(nn.Module):
             "wte": nn.Embedding(config.vocab_size, config.n_embd),
             "h": nn.ModuleList([Block(config, i) for i in range(config.n_layer)]),
         })
-        self.lm_head = HierarchicalHead(config.n_embd, config.vocab_size, config.head_group, config.head_slope)
+        self.lm_head = HierarchicalHead(config.n_embd, config.vocab_size, config.head_group, config.head_slope,
+                                        config.output_spelling)
         # Hashed tables of token pairs (the token before and the token), one after another in one table: each gives
         # its share of the features that are added to the token's embedding before it is normalized. They start at
         # zero and their gradients are sparse.
@@ -740,9 +751,9 @@ class GPT(nn.Module):
 
     def configure(self, tokenizer):
         """Make what the model knows of its tokens' spellings from the tokenizer's vocabulary (spelling.py): which
-        tokens the pair tables read as one, and each token's byte trigrams. Done before weights are loaded, which
-        bring them with them."""
-        if not (self.config.spelling_groups or self.config.spelling_trigrams):
+        tokens the pair tables read as one, each token's byte trigrams, and each token's place in the head's groups.
+        Done before weights are loaded, which bring them with them."""
+        if not (self.config.spelling_groups or self.config.spelling_trigrams or self.config.output_spelling):
             return
         pieces, special = spelling.vocabulary(tokenizer)
         if self.config.spelling_groups:
@@ -751,6 +762,8 @@ class GPT(nn.Module):
             rows, offsets = spelling.spelling_bags(pieces, special, self.config.spelling_trigrams)
             self.spelling_rows = torch.tensor(rows, dtype=torch.long)
             self.spelling_offsets.copy_(torch.tensor(offsets))
+        if self.config.output_spelling:
+            self.lm_head.places.copy_(torch.tensor(spelling.output_places(pieces, special)))
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         # the trigrams of a vocabulary are as many as it has: the buffer takes the saved size
