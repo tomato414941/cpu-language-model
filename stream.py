@@ -217,6 +217,16 @@ def packed_rows(documents, tokenizer, batch, length):
         yield tokens[:-1].view(batch, length), tokens[1:].view(batch, length)
 
 
+def interleaved_rows(batches, packets=8):
+    """The batches regrouped `packets` at a time (cpu-language-model-autoresearch 4c46465): each takes a block of rows
+    from each of several of them in turn, so that a batch's rows go into as many batches as it has rows, up to
+    `packets`. Every row comes out once, with its targets. Yields (inputs, targets)."""
+    while True:
+        taken = [next(batches) for _ in range(packets)]
+        x, y = (torch.stack(part).transpose(0, 1).reshape(packets, *part[0].shape) for part in zip(*taken))
+        yield from zip(x, y)
+
+
 def mixture(*loaders):
     """Batches taken from the loaders in turn."""
     for loader in itertools.cycle(loaders):

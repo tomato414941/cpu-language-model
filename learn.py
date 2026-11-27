@@ -57,7 +57,7 @@ from olmes import RC_SUITES, SUITES
 from olmes import evaluate as evaluate_olmes
 from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, Mixture, mix, part_outputs
-from stream import best_fit_rows, held_out, mixture, packed_rows, source
+from stream import best_fit_rows, held_out, interleaved_rows, mixture, packed_rows, source
 from tokenizer import Tokenizer
 
 EVAL_LENGTH = 2048  # the longest input read when scoring
@@ -114,13 +114,15 @@ FINDINGS = {
     "spelling-trigrams": "93f2b44: the mean of 4,096 learned rows of byte trigrams of each token's spelling joins its "
                          "embedding",
     "output-spelling": "d97bc55: the head's groups hold the tokens in the order of their bytes, not of their ids",
+    "interleaved-rows": "4c46465: each source's batches regrouped eight at a time, so that a batch's rows go into "
+                        "several updates (stream.interleaved_rows)",
     "gated-states": "ede4d6d and d99c2e4: recurrent states that the input opens and closes through a low-rank gate "
                     "(gpt.GatedMemory) in place of the gated convolutions",
 }
 FINDING_GROUPS = {"optimizer": ["muon-beta2", "source-projection", "lookahead"],
                   "layers": ["attention-local", "attention-norm", "mlp-norm", "mlp-shift", "branch-tanh", "head-slope"],
                   "inputs": ["spelling-groups", "spelling-trigrams"], "outputs": ["output-spelling"],
-                  "memory": ["gated-states"]}
+                  "data": ["interleaved-rows"], "memory": ["gated-states"]}
 # the findings that are the model's, with the GPTConfig field that each sets and its value, or what makes the value
 # from the recipe's; the others are its training's
 MODEL_FINDINGS = {**{name: (name.replace("-", "_"), True) for name in FINDING_GROUPS["layers"]},
@@ -668,6 +670,8 @@ def main():
         streams = {name: source(args.data, name, state["consumed"].get(name, 0)) for name, _ in sources}
         loaders = {name: (best_fit_rows if name == "fineweb-edu" else packed_rows)(stream, tokenizer, batch, length)
                    for name, stream in streams.items()}
+        if "interleaved-rows" in findings:
+            loaders = {name: interleaved_rows(loader) for name, loader in loaders.items()}
         loop["streams"] = streams
         loop["batches"] = mixture(*[loaders[name] for name, weight in sources for _ in range(weight)])
 

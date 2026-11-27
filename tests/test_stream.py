@@ -7,7 +7,8 @@ import gzip
 import json
 
 from helpers import PARAGRAPH, QUESTION, told
-from stream import PIECE, Documents, best_fit_rows, count, in_turn, packed_rows, pieces, read_parquet, source
+from stream import (PIECE, Documents, best_fit_rows, count, in_turn, interleaved_rows, packed_rows, pieces,
+                    read_parquet, source)
 
 
 class Bytes:
@@ -61,6 +62,21 @@ def test_packed_rows_continue_the_token_stream_across_batches():
     stream = [0, *[b + 1 for b in b"abcdef"]]
     assert x1.view(-1).tolist() == stream[:4] and y1.view(-1).tolist() == stream[1:5]
     assert x2[0, 0].item() == y1[0, -1].item()
+
+
+def test_interleaved_rows_spread_each_batchs_rows_over_several_batches_and_give_every_row_once():
+    # eight batches of four rows, row r holding the token r, its target r + 100
+    batches = iter((torch.arange(4 * i, 4 * i + 4).view(4, 1), torch.arange(4 * i, 4 * i + 4).view(4, 1) + 100)
+                   for i in range(8))
+    rows = interleaved_rows(batches)
+    regrouped = [next(rows) for _ in range(8)]
+    assert regrouped[0][0].view(-1).tolist() == [0, 4, 8, 12]
+    assert sorted(row for x, _ in regrouped for row in x.view(-1).tolist()) == list(range(32))
+    assert all(torch.equal(y, x + 100) for x, y in regrouped)
+    # each batch holds rows of four batches, and the four rows of a batch go into four batches
+    assert all(len({row // 4 for row in x.view(-1).tolist()}) == 4 for x, _ in regrouped)
+    where = {row: index for index, (x, _) in enumerate(regrouped) for row in x.view(-1).tolist()}
+    assert all(len({where[row] for row in range(4 * i, 4 * i + 4)}) == 4 for i in range(8))
 
 
 def test_documents_skip_what_a_previous_run_consumed():
