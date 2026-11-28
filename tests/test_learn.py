@@ -178,13 +178,13 @@ def test_a_point_that_reads_suggestions_opens_the_corpus_index_it_learned_with(t
         score.load_point(tmp_path / "point")   # the corpus index it learned with is gone
 
 
-def test_the_later_hybrids_recipe_builds_the_loops_model_with_the_changes_within_its_layers_and_inputs():
+def test_the_later_hybrids_recipe_builds_the_loops_model_with_the_changes_within_its_layers_inputs_and_mixers():
     settings = dict(width=256, layers=4, window_pattern=None, long_window=0, ngram_orders=[], ngram_rows=0,
                     ngram_width=0, match_table=0, state_heads=0, state_keys=256, state_dims=16)
     model = build("hybrid-pairs", 8192, argparse.Namespace(**settings))
     fields = [MODEL_FINDINGS[name][0] for name in FINDING_GROUPS["layers"] + FINDING_GROUPS["inputs"]]
-    assert all(getattr(model.config, field) for field in fields)
-    loop = GPT(dataclasses.replace(model.config, **dict.fromkeys(fields, False)))
+    assert all(getattr(model.config, field) for field in fields) and model.config.mixers == "MAMA"
+    loop = GPT(dataclasses.replace(model.config, mixers="CACA", **dict.fromkeys(fields, False)))
     weights = list(loop.parameters())
     assert (sum(weight.numel() for weight in weights), len(weights)) == (75_792_408, 51)  # as dfc078c reports
     assert model.config.n_head == 1 and model.windows == [1024] * 4

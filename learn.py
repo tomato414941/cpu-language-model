@@ -4,8 +4,8 @@
 n-gram tables and parts); --model hybrid, the same with the loop's later best model (7b4429f: gated causal
 convolutions between the attention layers); --model hybrid-pairs, with its best model after that (dfc078c: narrower
 layers, hashed tables of token pairs in the input, rows of 1,024 and 16,384 tokens per update; give it --width 256)
-and the loop's later findings that gained on it here (--findings layers, muon-beta2 and inputs, which it takes by
-itself);
+and the loop's later findings that gained on it here (--findings layers, muon-beta2, inputs and memory, which it takes
+by itself);
 --model original trains karpathy/autoresearch's model as it is (original.py), the baseline.
 --mix chooses the training data: sources taken in turn, each as many times as its weight.
 
@@ -78,9 +78,9 @@ RECIPES = {
     # momentum's rows at one norm; rows of 1,024 with a window as long, 16,384 tokens per update. (The loop's run
     # reads rows of 256 for its first half and lowers its rates to zero over its second: here --length and
     # --cooldown do that.) With it, the findings that the loop adopted after dfc078c and that gained on it at 16 hours
-    # here (width 384, 8 layers): the changes within the layers, Muon's beta2 0.95, and the two from tokens' spelling.
-    # The loop's other findings lost.
-    "hybrid-pairs": dict(findings=["layers", "muon-beta2", "inputs"],learning=dict(embedding_lr=0.3, unembedding_lr=0.004, matrix_lr=0.08, scalar_lr=0.5,
+    # here (width 384, 8 layers): the changes within the layers, Muon's beta2 0.95, the two from tokens' spelling, and
+    # the gated recurrent states. The loop's other findings lost.
+    "hybrid-pairs": dict(findings=["layers", "muon-beta2", "inputs", "memory"],learning=dict(embedding_lr=0.3, unembedding_lr=0.004, matrix_lr=0.08, scalar_lr=0.5,
                                        weight_decay=0.2, adam_betas=(0.8, 0.95), router_lr_scale=2.0,
                                        equilibrate=True),
                          batch=4, length=1024, accumulation=4, momentum=lambda step: 0.85, head_width=256,

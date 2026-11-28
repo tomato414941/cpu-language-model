@@ -17,7 +17,7 @@ The project's aim and frame are in the repository's README, which only the user 
 The notes use these words in these senses only.
 
 - The line: this repository's models and the way they learn (`learn.py`). Each sibling repository has a line of its own.
-- hybrid-pairs: the line's model (`learn.py --model hybrid-pairs`). It mixes attention with convolutions and adds hashed tables of token pairs to its input ([tables](topics/tables.md)).
+- hybrid-pairs: the line's model (`learn.py --model hybrid-pairs`). It mixes attention with convolutions (from 2026-11-28, with gated recurrent states in their place) and adds hashed tables of token pairs to its input ([tables](topics/tables.md)). It takes by itself the loop's findings that gained on it ([autoresearch-findings](experiments/autoresearch-findings.md)).
 - The recipe: the settings that `learn.py` keeps for a model (`RECIPES`). Rate R runs the recipe's learning rates at R times their size (`--rate R`).
 - The loop: `cpu-language-model-autoresearch`, which changes the line's model and keeps a change that gains in a one-hour run.
 - v1 and v2x16k: the line's tokenizers ([tokenizers](topics/tokenizers.md)).

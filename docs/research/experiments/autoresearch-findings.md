@@ -83,11 +83,29 @@ On the reserve, in the same three columns, spelling-groups gains +0.32%, +0.34% 
 
 The model alone with spelling-groups gains most in nonstem_qa (+1.2%), code (+1.0%) and news (+0.9%), and loses in stem_qa (-0.5%). With spelling-trigrams, it gains most in nonstem_qa (+2.6%), gen_qa (+0.9%) and news (+0.5%), and loses a little in posts (-0.2%).
 
+## The recurrent states and the output order
+
+Run on 2026-11-27 and 28 on the 8-vCPU server, two processors for each run. Here hybrid-pairs is as `learn.py` had it then, with the changes within the layers, Muon's beta2 and the two input changes. The recurrent states (`gated-states`) learned at once with a run without findings. The output order by spelling (`output-spelling`, the loop's d97bc55) started two and a half hours after them and is compared with the same run without findings.
+
+| finding | tokens | peak memory | with the caches | model alone | the form that writes |
+|---|---|---|---|---|---|
+| none | 131M | 4.5 GB | base | base | base |
+| gated-states | 133M | 4.4 GB | +0.17% | +0.12% | +0.15% |
+| output-spelling | 131M | 4.3 GB | -0.06% | -0.34% | -0.36% |
+
+On the reserve, in the same three columns, gated-states gains +0.18%, +0.15% and +0.22%, and output-spelling -0.07%, -0.30% and -0.36%.
+
+The model alone with gated-states gains most in gen_qa (+1.6%) and loses in stem_qa (-0.6%). With output-spelling, it gains in code (+1.5%) and loses most in stem_qa (-4.2%) and nonstem_qa (-0.8%).
+
+The run without findings here has the two input changes, and the one of the section above has neither. Over that one it gains +0.64%, +0.82% and +0.76% (+0.74%, +0.88% and +0.80% on the reserve), most in nonstem_qa (+2.6%), math (+1.3%) and news (+1.3%). The two runs learned on different days.
+
 ## Findings
 
 - The loop's four changes from b89f71a to 55279f6 gain more at 16 hours than at one hour in its own model. For these, the one-hour runs chose changes that help a long training.
 - In the line's model, only the changes within the layers gain, by 0.16% to 0.49% (0.01% to 0.44% on the reserve), though they read 8% fewer tokens and take 0.7 GB more memory. The optimizer's changes lose 1.46% to 1.75%, the recurrent states 0.89% to 1.19%, and the input changes 0.16% to 0.52%.
 - Of the optimizer's changes, only Muon's beta2 gains, by 0.18% to 0.21% (-0.06% to -0.11% on the reserve). Lookahead alone loses 2.6% to 3.1%, more than the three together did on the rented servers. PCGrad between the sources' gradients loses 0.1% to 0.2%.
 - Together, the four groups gain less than the layers do with the caches and for the model alone, and more in the form that writes. This compares runs against different runs without findings. Without the layers, the other three gain next to nothing.
-- Added to the changes within the layers and Muon's beta2, both input changes gain: tokens spelled alike reading the same rows by 0.14% to 0.21% (0.28% to 0.34% on the reserve), and byte trigrams of the spelling by 0.40% to 0.49% (0.48% to 0.59%). As a group, without those, they lost on the rented servers. The two have not learned together beside them.
-- hybrid-pairs takes the changes within the layers, Muon's beta2 and the two input changes by itself (`learn.py`), and none of the others.
+- Added to the changes within the layers and Muon's beta2, both input changes gain: tokens spelled alike reading the same rows by 0.14% to 0.21% (0.28% to 0.34% on the reserve), and byte trigrams of the spelling by 0.40% to 0.49% (0.48% to 0.59%). As a group, without those, they lost on the rented servers. Together, they gain 0.64% to 0.82% (0.74% to 0.88%) over a run of another day without them.
+- Added to all of these, the recurrent states gain 0.12% to 0.17% (0.15% to 0.22% on the reserve), where they lost 0.89% to 1.19% on the rented servers without them. A change that loses with one recipe can gain with a later one.
+- The output order by spelling loses 0.06% to 0.36% (0.07% to 0.36%). It gains in code and loses in stem_qa.
+- hybrid-pairs takes the changes within the layers, Muon's beta2, the two input changes and the recurrent states by itself (`learn.py`), and none of the others.
