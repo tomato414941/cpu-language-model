@@ -17,10 +17,10 @@ its points are scored as they stand, and a copy of a point that goes on with the
 fall on that mix.
 
 A run is measured at the training times of --eval-at (hours), then every --eval-every hours, on the line's OLMES
-selection (evaluation.py) and FineWeb-Edu's held-out shard. By default the scored weights are a moving average of the dense weights; with
---cooldown F, a copy trains F times the elapsed time more with the learning rates falling to zero and is scored, and
-the run then goes on from where it stopped (or, with --go-on-cooled, from the cooled copy, so that the cooling is
-part of its training); --cooldown-shape chooses how they fall. --rate runs the whole run at a
+selection (evaluation.py) and FineWeb-Edu's held-out shard. By default the scored weights are a moving average of
+the dense weights; with --cooldown F, a copy trains F times the elapsed time more with the learning rates falling to
+zero and is scored, and the run then goes on from where it stopped (or, with --go-on-cooled, from the cooled copy, so
+that the cooling is part of its training); --cooldown-shape chooses how they fall. --rate runs the whole run at a
 share of the recipe's learning rates. Each measured point keeps its checkpoint (to branch from) and the scored
 weights (to score again on other sets with score.py) in points/; run.json records each start's settings.
 
@@ -81,7 +81,8 @@ RECIPES = {
     # --cooldown do that.) With it, the findings that the loop adopted after dfc078c and that gained on it at 16 hours
     # here (width 384, 8 layers): the changes within the layers, Muon's beta2 0.95, the two from tokens' spelling, and
     # the gated recurrent states. The loop's other findings lost.
-    "hybrid-pairs": dict(findings=["layers", "muon-beta2", "inputs", "memory"],learning=dict(embedding_lr=0.3, unembedding_lr=0.004, matrix_lr=0.08, scalar_lr=0.5,
+    "hybrid-pairs": dict(findings=["layers", "muon-beta2", "inputs", "memory"],
+                         learning=dict(embedding_lr=0.3, unembedding_lr=0.004, matrix_lr=0.08, scalar_lr=0.5,
                                        weight_decay=0.2, adam_betas=(0.8, 0.95), router_lr_scale=2.0,
                                        equilibrate=True),
                          batch=4, length=1024, accumulation=4, momentum=lambda step: 0.85, head_width=256,
