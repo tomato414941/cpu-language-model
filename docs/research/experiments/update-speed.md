@@ -55,10 +55,25 @@ Measured on 2026-11-29 on the same server with nothing else running. An update's
 - In a timing of the updates alone, eight threads on eight microbatches of 2 rows read 7,000 to 7,200 tokens a second on 8 processors. `learn.py` keeps the recipe's four microbatches.
 - With the optimizers' step on one processor, the step took 24% of an update's time, and on all eight 7%.
 
+## A 16-hour run alone on the server
+
+Run on 2026-11-29 on the same server: one run on all 8 processors with `--workers 4`, with `learn.py` as 7c0abe3 has it. It follows the plan of the 16-hour run without changes in [the order of the data](autoresearch-findings.md#the-order-of-the-data), which learned the same model on two processors beside two other runs. Gains are the evaluation's over that run ([terms](../README.md#terms)).
+
+| run | tokens | peak memory | with the caches | model alone | the form that writes |
+|---|---|---|---|---|---|
+| two processors | 134M | 4.5 GB | base | base | base |
+| 8 processors, `--workers 4` | 366M | 7.5 GB | +3.12% | +3.28% | +2.67% |
+
+- On the reserve, in the same three columns, it gains +3.15%, +3.33% and +2.68%.
+- The model alone is better in every category, most in code (+6.3%), math (+4.5%) and books (+4.4%), and least in stem_qa (+0.7%) and nonstem_qa (+1.5%). In the form that writes, it loses 0.6% in stem_qa.
+- It read 2.74 times the tokens on four times the processors. For the model alone, the gain is 2.3% for each doubling of the tokens. At this width, 32 hours gained 2.24% on 16 hours with the model as it was then ([training-length](training-length.md)).
+- Over the 16 hours it read 6,352 tokens a second, 1.2% under the three-minute figure above. Between 3.4 and 4.3 hours into the run, other work ran on the server, this project's tests among it. Five of the 111 logged windows fall there and read 3,811 to 5,927 tokens a second. The other windows read 6,195 to 6,498.
+
 ## Findings
 
 - On two processors, training runs at half to four fifths of the speed of a plain matrix product. No large factor is left in the arithmetic itself.
 - Processors beyond two add less. A run on 8 reads 2.1 times what it reads on 2, so runs of two processors each use a machine best, as the experiments do.
 - A run alone on a machine reads 1.44 times as much on 4 processors, and 1.31 times as much on 8, when its four microbatches are learned at once on threads (`--workers 4`). The gradients are the same, and it takes 3 GB more memory. On 2 processors two threads read 5% more, which is within what two measurements differ by.
+- In 16 hours alone on the server's 8 processors with `--workers 4`, a run reads 2.74 times the tokens of a run on two processors and gains 3.1% to 3.3% over it (2.7% in the form that writes). That is 2.3% for each doubling of the tokens, about what learning twice as long gained at this width.
 - For one run on 8 processors, one microbatch of 16 rows reads a third more than four of 4, for 2.4 GB more memory. On 2 or 4 processors it reads 5% more, which is within what two measurements differ by.
 - torch.compile shows no gain that these short measurements can tell from their own scatter, and reads a third less on 8 processors. The line does not use it.
