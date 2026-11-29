@@ -16,6 +16,7 @@ Measured on 2026-11-28 on the 8-vCPU server (AMD EPYC of the Zen 2 generation) w
 - Three runs at once on two processors each read 2,131 to 2,271 tokens a second, 6,605 together.
 - On two processors the backward pass takes 62% of an update's time, the forward pass 32%, the optimizers 5% and reading the data under 1%. By operation, matrix products take 47% and attention 20%. Elementwise operations take most of the rest.
 - By the model's own count of 4.2e7 FLOPs a token, training on two processors does 98 GFLOP/s. The product of two matrices of 1,024 by 1,024 did 118 to 182 GFLOP/s on the same two processors.
+- On a 4-vCPU OVHcloud VPS with 7.75 GB of memory, on 2026-11-25, the model as it was then read 3,171 tokens a second on four processors and 1,820 on two. Of two runs at once on two processors each, one was killed. Each run held 4.0 to 4.1 GB.
 
 ## One larger microbatch
 
