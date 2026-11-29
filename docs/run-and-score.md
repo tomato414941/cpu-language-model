@@ -16,6 +16,7 @@ taskset -c 0,1 .venv/bin/python -u learn.py --out runs/NAME --model hybrid-pairs
 - `--eval-at` lists the hours at which the run keeps a point in `runs/NAME/points/`. A longer run can keep several, for example `--eval-at 64 128`.
 - `--data data-v2x16k` reads the data made with the v2x16k tokenizer. `--data data` reads v1's.
 - An experiment gives each run two processors unless it says otherwise.
+- A run alone on four or more processors reads more with `--workers 4`, for 3 GB more memory ([update-speed](research/experiments/update-speed.md)).
 
 MIXTURE is the line's mixture, these 24 entries in this order:
 

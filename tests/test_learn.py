@@ -2,6 +2,7 @@ import argparse
 import copy
 import dataclasses
 import math
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
@@ -11,7 +12,7 @@ from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
 from learn import (FINDING_GROUPS, MODEL_FINDINGS, Lookahead, RowAdagrad, SourceProjection, batch_losses, build,
                    chosen_findings, cooling_scale, keep, load_scored, next_point, parse_mix, planned_scale, save_scored,
-                   set_rates)
+                   set_rates, spread)
 from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, mix, part_outputs
 from score import point_parts
@@ -266,6 +267,29 @@ def test_muon_learns_from_the_sum_of_the_microbatches_gradients_with_their_confl
         projection.capture(micro)
     projection.finish()
     assert torch.allclose(weight.grad, torch.zeros_like(weight), atol=1e-5)
+
+
+def test_microbatches_spread_over_threads_give_the_loss_and_gradients_of_one_thread_learning_them_in_turn():
+    torch.manual_seed(0)
+    model = GPT(GPTConfig(sequence_len=64, vocab_size=64, n_layer=2, n_embd=32, short_window=8, train_length=16,
+                          head_group=16, pair_buckets=(64,)))
+    model.init_weights()
+    microbatches = [(torch.randint(64, (2, 16)), torch.randint(64, (2, 16))) for _ in range(3)]
+    in_turn = 0.0
+    for x, y in microbatches:
+        loss = model(x, y) / len(microbatches)
+        loss.backward()
+        in_turn += loss.item()
+    expected = {name: weight.grad.to_dense().clone() for name, weight in model.named_parameters()
+                if weight.grad is not None}
+    model.zero_grad(set_to_none=True)
+    threads = torch.get_num_threads()
+    with ThreadPoolExecutor(3) as pool:
+        total = spread(model, microbatches, pool, 1)
+    torch.set_num_threads(threads)
+    gradients = {name: weight.grad.to_dense() for name, weight in model.named_parameters() if weight.grad is not None}
+    assert total == pytest.approx(in_turn) and gradients.keys() == expected.keys() and "pairs.weight" in gradients
+    assert all(torch.allclose(gradients[name], expected[name], atol=1e-7) for name in expected)
 
 
 def test_lookahead_brings_the_weights_halfway_back_every_five_updates_and_keeps_its_place_in_a_checkpoint():

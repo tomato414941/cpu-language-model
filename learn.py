@@ -45,6 +45,7 @@ import resource
 import shutil
 import signal
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import olmes_measure
 import torch
@@ -144,6 +145,27 @@ def chosen_findings(names):
 def recipe_findings(recipe, names):
     """The findings that a run of `recipe` takes with --findings `names`: the recipe's own and those named."""
     return chosen_findings([*RECIPES[recipe].get("findings", []), *names])
+
+
+def spread(model, microbatches, pool, processors):
+    """An update's microbatches, each learned on its own thread of `pool` with `processors` processors: the mean of
+    their losses, with its gradients left on the model's weights. The gradients are summed in the microbatches' order,
+    so they are the same as when one thread learns them in turn. A run alone on four or more processors reads more
+    this way, since a thread's own processors beyond two add little."""
+    weights = [weight for weight in model.parameters() if weight.requires_grad]
+
+    def gradients(pair):
+        torch.set_num_threads(processors)
+        loss = model(*pair) / len(microbatches)
+        return loss.item(), torch.autograd.grad(loss, weights, allow_unused=True)
+
+    total = 0.0
+    for loss, parts in pool.map(gradients, microbatches):
+        total += loss
+        for weight, part in zip(weights, parts):
+            if part is not None:
+                weight.grad = part if weight.grad is None else weight.grad + part
+    return total
 
 
 class SourceProjection:
@@ -548,6 +570,9 @@ def main():
     parser.add_argument("--points-only", action="store_true",
                         help="keep each point's weights unscored, for score.py to score elsewhere")
     parser.add_argument("--log-steps", type=int, default=200)
+    parser.add_argument("--workers", type=int, default=1,
+                        help="learn an update's microbatches at once on this many threads, which share the "
+                             "processors; the gradients stay the same, and each thread's microbatch takes memory")
     parser.add_argument("--findings", nargs="*", default=[], metavar="NAME",
                         help="what cpu-language-model-autoresearch found, by name or group: " +
                              "; ".join(f"{name} ({description})" for name, description in FINDINGS.items()) +
@@ -664,6 +689,10 @@ def main():
             raise ValueError(f"rows of {args.length} do not divide {batch * length} tokens per microbatch")
         batch, length = batch * length // args.length, args.length
     projection = SourceProjection(model, optimizer, accumulation) if "source-projection" in findings else None
+    if args.workers > 1 and (parts or projection):
+        raise ValueError("--workers learns the model alone, without parts or source-projection")
+    processors = torch.get_num_threads()
+    pool = ThreadPoolExecutor(args.workers) if args.workers > 1 else None
     loop = {}
 
     def start_streams():
@@ -695,20 +724,25 @@ def main():
                 group["momentum"] = recipe["momentum"](state["step"])
         total = mixed_total = 0.0
         weights = torch.zeros(1 + len(parts))
-        for micro in range(accumulation):
-            x, y = next(loop["batches"])
-            if not parts:
-                loss = model(x, y) / accumulation
-                loss.backward()
-                total += loss.item()
-            else:
-                own, mixed, log_weights, objective = batch_losses(model, gate, parts, x, y, args.mixture_loss)
-                (objective / accumulation).backward()
-                total += (own / accumulation).item()
-                mixed_total += (mixed / accumulation).item()
-                weights += log_weights.detach().exp().mean((0, 1)) / accumulation
-            if projection:
-                projection.capture(micro)
+        if pool:
+            total = spread(model, [next(loop["batches"]) for _ in range(accumulation)], pool,
+                           max(1, processors // args.workers))
+            torch.set_num_threads(processors)  # the threads set it for the whole process
+        else:
+            for micro in range(accumulation):
+                x, y = next(loop["batches"])
+                if not parts:
+                    loss = model(x, y) / accumulation
+                    loss.backward()
+                    total += loss.item()
+                else:
+                    own, mixed, log_weights, objective = batch_losses(model, gate, parts, x, y, args.mixture_loss)
+                    (objective / accumulation).backward()
+                    total += (own / accumulation).item()
+                    mixed_total += (mixed / accumulation).item()
+                    weights += log_weights.detach().exp().mean((0, 1)) / accumulation
+                if projection:
+                    projection.capture(micro)
         if projection:
             projection.finish()
         if args.learn != "tables":
