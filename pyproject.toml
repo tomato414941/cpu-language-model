@@ -9,7 +9,6 @@ dependencies = [
     "requests>=2.34.2",
     "rustbpe>=0.1.0",
     "tiktoken>=0.11.0",
-    "tokenizers>=0.20",
     "torch==2.9.1",
 ]
 
