@@ -4,8 +4,8 @@ Methods that look up a table from the token or the few tokens before it, and add
 
 ## Counted tables
 
-- [N-gram Is Back](../sources/ngram-is-back.md): a neural model learns the residual of an n-gram model. The residual model of the first experiment (`train.py --kind residual`) follows it: a 4-gram model counted on the CPU, and a small Transformer whose logits are added to the n-gram log-probabilities with a learned weight.
-- A table counted from the text that training reads predicts that text better than new text ([measured](https://github.com/tomato414941/language-model-research/blob/main/docs/research/experiments/count-table-check.md) in `language-model-research`). The residual model takes each counted position's own occurrence out of the counts.
+- [N-gram Is Back](../sources/ngram-is-back.md): a neural model learns the residual of an n-gram model. The line's first experiment followed it: a 4-gram model counted on the CPU, and a small Transformer whose logits were added to the n-gram log-probabilities with a learned weight.
+- A table counted from the text that training reads predicts that text better than new text ([measured](https://github.com/tomato414941/language-model-research/blob/main/docs/research/experiments/count-table-check.md) in `language-model-research`). That residual model took each counted position's own occurrence out of the counts.
 - [Infini-gram](https://github.com/tomato414941/language-model-research/blob/main/docs/research/sources/infini-gram.md): an n-gram model that uses the longest matching history, of any length, agrees with the next token 47% of the time. Mixed with large models it lowers their perplexity, less so for a model trained on the same text as the reference. The line's corpus indexes follow it (below).
 - [COUNT](https://github.com/tomato414941/language-model/blob/main/docs/research/sources/count-ngram.md) keeps counted n-gram tables in main memory and adds the output embeddings of likely next tokens, weighted by frequency, to the input. It adds no learned parameters. At 60M–1B parameters, its gain in validation loss equals 46–89% more compute. It is the published work closest to hybrid-pairs' input-side tables.
 
@@ -13,7 +13,7 @@ Methods that look up a table from the token or the few tokens before it, and add
 
 - [Over-Tokenized Transformer](../sources/over-tokenized-transformer.md): training loss falls log-linearly as the input vocabulary of multi-gram tokens grows, and a model matches a baseline twice its size at no extra cost. It is the basis of the input-side tables that hybrid-pairs reads: hashed tables of token pairs, 101M parameters at width 384 with 8 layers. The tables buy capacity with lookups instead of computation.
 - [N-Grammer](../sources/n-grammer.md): earlier evidence that adding n-grams helps a Transformer. It builds its n-grams from a discrete latent representation instead of the raw tokens.
-- [SCONE](../sources/scone.md) gives embeddings only to frequent n-grams. The exact counting of `ngram.py` can choose those n-grams without hash collisions.
+- [SCONE](../sources/scone.md) gives embeddings only to frequent n-grams. Exact counting can choose those n-grams without hash collisions.
 - [Engram](https://github.com/tomato414941/language-model-research/blob/main/docs/research/sources/engram.md) hashes the preceding two or three tokens to look up a learned table, and adds the result through a gate. A table of 100 billion parameters kept off the GPU slows it by 1.9% and 2.8%. hybrid-pairs' input-side tables follow its lookup. In a CPU-only system, the whole model already lives in host memory.
 
 ## Memory layers

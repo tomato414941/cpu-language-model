@@ -39,9 +39,8 @@ from tokenizer import Tokenizer
 @torch.no_grad()
 def text_bits_per_byte(predictor, tokenizer, path, documents=2000, context=EVAL_LENGTH):
     """Bits per byte over the first `documents` whole documents of a file that separates them with <|endoftext|>
-    (TinyStories' form), as the first experiment (train.py) measured its validation stories: each document read after
-    a BOS and closed by one, every target scored once with at most `context` tokens of its own document before it,
-    and the closing token counting one byte."""
+    (TinyStories' form): each document read after a BOS and closed by one, every target scored once with at most
+    `context` tokens of its own document before it, and the closing token counting one byte."""
     nats, size = 0.0, 0
     for text in itertools.islice(read_stories(path), documents):
         ids = [tokenizer.bos, *tokenizer.encode([text])[0], tokenizer.bos]
