@@ -40,8 +40,8 @@ predictions of what learning could change made again; `models` scores it beside 
 `remember` carries a document across its rows without learning: the continuous caches of a row remember the hidden
 states of the document's earlier rows.
 
-Other predictors keep their predictions of a recording's positions in the same form (part_predictions), and
-`score --beside` mixes those files' predictions in, each at a prior weight: beside the recording's predictors, or with
+A file that keeps predictions of a recording's positions in the same form, as a corpus index's are kept, is mixed in
+by `score --beside`, each file's predictions at a prior weight: beside the recording's predictors, or with
 --corpus-indexes and --together, beside the corpus indexes as well. `models --beside` mixes them in beside each set of
 models: a corpus index's predictions do not depend on the model, so one file serves every model's recording.
 """
@@ -296,28 +296,6 @@ def remembering_recording(recording, model, encode, bos, selection, memory=8192)
                 kept = torch.cat([kept, F.normalize(hidden[0].float(), dim=-1)])[-memory:]
                 remembered = torch.cat([remembered, following])[-memory:]
     return dict(recording, log_probs=log_probs)
-
-
-def recording_of(point, data="data", selection=None):
-    """A point's recording (the action record), with its selection's directory and its name."""
-    selection = selection or os.path.join(data, SELECTION)
-    named = os.path.basename(os.path.normpath(selection))
-    return torch.load(os.path.join(point, f"mixing-{named}.pt"), weights_only=False), selection, named
-
-
-def part_predictions(recording, parts, encode, bos, selection, suites=SUITES, batch_tokens=1 << 16):
-    """The predictions of `parts` (anything with a name, features and target_log_probs) at a recording's positions,
-    and their features there: names, (N, parts) and (N, all their features). They predict about `batch_tokens`
-    tokens at a time."""
-
-    def predict(inputs, targets, model):
-        outputs = [part.target_log_probs(inputs, targets) for part in parts]
-        return torch.cat([torch.stack([log_probs for log_probs, _ in outputs], -1)]
-                         + [features for _, features in outputs], -1)
-
-    values = predict_again(recording, predict, encode, bos, selection, batch_tokens=batch_tokens, suites=suites)
-    return dict(names=[part.name for part in parts], log_probs=values[:, :len(parts)].clone(),
-                features=values[:, len(parts):].clone())
 
 
 def ungated(recording, predictors):
