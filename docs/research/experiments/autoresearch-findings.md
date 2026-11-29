@@ -99,6 +99,21 @@ The model alone with gated-states gains most in gen_qa (+1.6%) and loses in stem
 
 The run without findings here has the two input changes, and the one of the section above has neither. Over that one it gains +0.64%, +0.82% and +0.76% (+0.74%, +0.88% and +0.80% on the reserve), most in nonstem_qa (+2.6%), math (+1.3%) and news (+1.3%). The two runs learned on different days.
 
+## The order of the data
+
+Run on 2026-11-28 and 29 on the 8-vCPU server, two processors for each run. Here hybrid-pairs is as `learn.py` has it at 75fa6c5, with the recurrent states too. Two changes learned at once with a run without them: each source's batches regrouped eight at a time (`interleaved-rows`, the loop's 4c46465), and the line's mixture given twice, the second time with the two math sources swapped (counterbalanced, the loop's 5a89a8b, given as `--mix`). The gated-states run of the section above has the same settings as the run without changes here. It learned a day earlier and is scored against that run as a second run of the same settings.
+
+| change | tokens | peak memory | with the caches | model alone | the form that writes |
+|---|---|---|---|---|---|
+| none | 134M | 4.5 GB | base | base | base |
+| interleaved-rows | 134M | 4.5 GB | -0.01% | -0.12% | -0.09% |
+| counterbalanced | 133M | 4.4 GB | +0.06% | -0.02% | +0.04% |
+| none, a day earlier | 133M | 4.4 GB | +0.11% | +0.07% | +0.11% |
+
+On the reserve, in the same three columns, interleaved-rows gains -0.13%, -0.26% and -0.26%, counterbalanced -0.04%, -0.18% and -0.20%, and the earlier run +0.04%, -0.04% and -0.02%.
+
+The model alone with interleaved-rows loses most in nonstem_qa (-1.3%). With the counterbalanced mixture, it gains in gen_qa (+0.8%) and nonstem_qa (+0.5%) and loses in math (-0.6%) and news (-0.5%). The earlier run of the same settings differs by as much: +0.8% in gen_qa and -0.4% in math.
+
 ## Findings
 
 - The loop's four changes from b89f71a to 55279f6 gain more at 16 hours than at one hour in its own model. For these, the one-hour runs chose changes that help a long training.
@@ -108,4 +123,6 @@ The run without findings here has the two input changes, and the one of the sect
 - Added to the changes within the layers and Muon's beta2, both input changes gain: tokens spelled alike reading the same rows by 0.14% to 0.21% (0.28% to 0.34% on the reserve), and byte trigrams of the spelling by 0.40% to 0.49% (0.48% to 0.59%). As a group, without those, they lost on the rented servers. Together, they gain 0.64% to 0.82% (0.74% to 0.88%) over a run of another day without them.
 - Added to all of these, the recurrent states gain 0.12% to 0.17% (0.15% to 0.22% on the reserve), where they lost 0.89% to 1.19% on the rented servers without them. A change that loses with one recipe can gain with a later one.
 - The output order by spelling loses 0.06% to 0.36% (0.07% to 0.36%). It gains in code and loses in stem_qa.
+- Neither change to the order of the data gains. Regrouping each source's batches loses 0.01% to 0.12% (0.13% to 0.26% on the reserve). The counterbalanced mixture moves by -0.02% to +0.06% (-0.04% to -0.20%), less than a second run of the same settings does.
+- Two runs of the same settings a day apart differ by 0.07% to 0.11% (-0.04% to +0.04% on the reserve), and by up to 0.8% in one category. The gains of Muon's beta2, of tokens spelled alike reading the same rows and of the recurrent states are of that size.
 - hybrid-pairs takes the changes within the layers, Muon's beta2, the two input changes and the recurrent states by itself (`learn.py`), and none of the others.
