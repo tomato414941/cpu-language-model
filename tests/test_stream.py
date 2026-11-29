@@ -58,7 +58,7 @@ def test_best_fit_rows_keep_of_a_buffered_document_only_what_a_row_can_take():
 
 def test_packed_rows_continue_the_token_stream_across_batches():
     batches = packed_rows(documents(["abcdef"]), Bytes(), 1, 4)
-    (x1, y1), (x2, y2) = next(batches), next(batches)
+    (x1, y1), (x2, _) = next(batches), next(batches)
     stream = [0, *[b + 1 for b in b"abcdef"]]
     assert x1.view(-1).tolist() == stream[:4] and y1.view(-1).tolist() == stream[1:5]
     assert x2[0, 0].item() == y1[0, -1].item()

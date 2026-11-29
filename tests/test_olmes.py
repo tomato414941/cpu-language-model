@@ -1,11 +1,9 @@
 import gzip
 import json
-import os
 import tempfile
 from pathlib import Path
 
 import olmes_measure
-import pytest
 import torch
 
 from olmes import answer_reader, evaluate
