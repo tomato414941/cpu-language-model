@@ -1,6 +1,7 @@
 __pycache__/
 .venv/
 data/
+data-v2x16k/
 runs/
 COMMIT
 **/.claude/settings.local.json
