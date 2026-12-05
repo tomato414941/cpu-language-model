@@ -375,6 +375,33 @@ def test_original_recipe_rejects_mlp_blocks():
         build("original", 512, argparse.Namespace(depth=4, mlp_blocks=0, mlp_active=2))
 
 
+def test_exits_and_loops_build_into_the_model_cost_their_share_and_a_point_gives_them_back(tmp_path, monkeypatch):
+    import types
+
+    import score
+    settings = dict(width=64, layers=4, window_pattern=None, long_window=0, ngram_orders=[], ngram_rows=0,
+                    ngram_width=0, match_table=0, state_heads=0, state_keys=256, state_dims=16)
+    torch.manual_seed(0)
+    plain = build("hybrid-pairs", 512, argparse.Namespace(**settings))
+    model = build("hybrid-pairs", 512, argparse.Namespace(**settings, exit_layer=2, exit_share=0.5, deep_loops=2))
+    model.init_weights()
+    halved = build("hybrid-pairs", 512, argparse.Namespace(**settings, exit_layer=2, exit_share=0.5, deep_loops=1))
+    router = 6 * (model.config.n_embd + 1)   # its weights and its bias
+    # half the tokens through the last two blocks twice: as much as every token through them once
+    assert model.estimate_flops(1024) == pytest.approx(plain.estimate_flops(1024) + router)
+    assert halved.estimate_flops(1024) < plain.estimate_flops(1024)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.add_(torch.randn_like(parameter) * 0.01)
+        model.exit_bias.fill_(0.3)
+    save_scored(tmp_path, model, [], Gate(64, []), shared=True, kind="hybrid-pairs", hours=1.0, cooldown=0.0)
+    torch.save(dict(model=model.state_dict()), tmp_path / "checkpoint.pt")   # what a shared point reads its tables from
+    monkeypatch.setattr(score.Tokenizer, "load", lambda path: types.SimpleNamespace(vocab=512, bos=0))
+    _, loaded, _, _, _ = score.load_point(tmp_path)
+    x = torch.randint(0, 512, (1, 30))
+    assert float(loaded.exit_bias) == pytest.approx(0.3) and torch.allclose(loaded(x), model(x), atol=1e-6)
+
+
 def test_current_commit_prefers_git_over_stamp(tmp_path):
     import subprocess
     from learn import current_commit

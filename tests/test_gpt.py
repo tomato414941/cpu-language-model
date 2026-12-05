@@ -1,6 +1,5 @@
 import pytest
 import torch
-
 import torch.nn.functional as F
 
 from gpt import (GPT, MLP, CausalGatedConv, GatedState, GPTConfig, HashedMLP, ProductKeyMemory, current_names,
@@ -16,6 +15,9 @@ MEMORY = dict(PAIRS, mixers="MAMA")
 # hybrid-pairs with its layer findings and hashed MLPs of 16 blocks, two of which each token uses (learn.py's
 # --mlp-blocks 16 --mlp-active 2)
 HASHED = dict(LAYERS, mlp_blocks=16, mlp_active=2)
+# hybrid-pairs as learn.py builds it (its layer findings and gated states), whose tokens may leave after two of its
+# four blocks, the others reading the last two twice (learn.py's --exit-layer 2 --deep-loops 2)
+EXITS = dict(LAYERS, mixers="MAMA", exit_layer=2, deep_loops=2)
 
 
 def tiny(**changes):
@@ -38,9 +40,9 @@ def tiny(**changes):
     return model
 
 
-@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, LAYERS, MEMORY, HASHED],
+@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, LAYERS, MEMORY, HASHED, EXITS],
                          ids=["attention", "hybrid", "hybrid-pairs", "hybrid-pairs-with-layer-findings",
-                              "gated-memory", "hashed-mlps"])
+                              "gated-memory", "hashed-mlps", "exits-and-loops"])
 def test_the_head_gives_a_distribution_whose_loss_matches_the_training_loss(changes):
     model = tiny(**changes)
     x = torch.randint(0, 64, (2, 40))
@@ -51,18 +53,18 @@ def test_the_head_gives_a_distribution_whose_loss_matches_the_training_loss(chan
     assert torch.allclose(model(x, y, reduction="none").view(2, 40), picked, atol=1e-5)
 
 
-@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, LAYERS, MEMORY, HASHED],
+@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, LAYERS, MEMORY, HASHED, EXITS],
                          ids=["attention", "hybrid", "hybrid-pairs", "hybrid-pairs-with-layer-findings",
-                              "gated-memory", "hashed-mlps"])
+                              "gated-memory", "hashed-mlps", "exits-and-loops"])
 def test_long_inputs_read_in_chunks_give_the_same_predictions_as_short_ones(changes):
     model = tiny(**changes)
     x = torch.randint(0, 64, (1, 40))
     assert torch.allclose(model(x)[:, :16], model(x[:, :16]), atol=1e-5)
 
 
-@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, LAYERS, MEMORY, HASHED],
+@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, LAYERS, MEMORY, HASHED, EXITS],
                          ids=["attention", "hybrid", "hybrid-pairs", "hybrid-pairs-with-layer-findings",
-                              "gated-memory", "hashed-mlps"])
+                              "gated-memory", "hashed-mlps", "exits-and-loops"])
 def test_each_prediction_reads_only_the_tokens_before_it(changes):
     model = tiny(**changes)
     x = torch.randint(0, 64, (2, 40))
@@ -196,8 +198,11 @@ def test_a_model_with_a_memory_at_zero_predicts_as_without_and_learns_only_the_r
     assert remembering.estimate_flops(12) < plain.estimate_flops(12) + 6 * 1000   # its rows cost no compute
 
 
-@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, MEMORY, dict(PAIRS, mlp_blocks=16, mlp_active=2, mlp_norm=True)],
-                         ids=["attention", "hybrid", "hybrid-pairs", "gated-memory", "hashed-mlps"])
+@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, MEMORY, dict(PAIRS, mlp_blocks=16, mlp_active=2, mlp_norm=True),
+                                     dict(MEMORY, exit_layer=2, deep_loops=2),
+                                     dict(PAIRS, exit_layer=1, exit_share=1.0, deep_loops=3)],
+                         ids=["attention", "hybrid", "hybrid-pairs", "gated-memory", "hashed-mlps", "exits-and-loops",
+                              "loops-alone"])
 def test_a_model_reading_one_token_at_a_time_predicts_as_it_does_reading_the_row_whole(changes):
     model = tiny(**changes).eval()
     x = torch.randint(0, 64, (1, 60))  # longer than the windows (8) and the lags of the second layer (56)
@@ -375,3 +380,73 @@ def test_a_model_with_hashed_mlps_and_its_optimizer_go_on_from_a_checkpoint_as_t
     update(resumed, resumed_optimizer)
     assert torch.equal(resumed(x), model(x))
 
+
+
+
+def test_tokens_that_leave_keep_what_the_first_blocks_made_and_the_rest_read_only_the_tokens_that_go_on():
+    model = tiny(**EXITS).eval()
+    x = torch.randint(0, 64, (2, 40))
+    widths = []
+    model.transformer.h[2].register_forward_hook(lambda module, args, out: widths.append(args[0].size(1)))
+    with torch.no_grad():
+        before = model(x)
+        for block in model.transformer.h[2:]:
+            for parameter in block.parameters():
+                parameter.add_(torch.randn_like(parameter) * 0.3)
+        moved = (model(x) - before).abs().amax(-1) > 1e-6
+    assert len(widths) == 4 and len(set(widths)) == 1   # each of the two times through, for both forwards
+    assert 0 < moved.sum() and max(moved.sum(1)) == widths[0] < 40   # the most that went on in a row, and no more
+
+
+def test_the_router_lets_on_the_share_asked_for_once_balanced_and_scoring_moves_nothing():
+    model = tiny(**dict(EXITS, exit_share=0.25)).train()
+    x = torch.randint(0, 64, (4, 64))
+    with torch.no_grad():
+        model.exit_bias.fill_(1.5)   # most tokens go on at first
+        model(x[:, :-1], x[:, 1:])
+        assert model.balance_exits() > 0.6
+        model(x[:, :-1], x[:, 1:])
+        assert model.balance_exits() == pytest.approx(0.25, abs=1 / 252)
+        model.eval()
+        model(x)
+        assert model.balance_exits() is None
+
+
+def test_an_update_in_which_no_token_goes_on_runs_and_teaches_the_last_blocks_nothing():
+    model = tiny(**EXITS)
+    optimizer = model.setup_optimizer(unembedding_lr=0.004, embedding_lr=0.3, matrix_lr=0.02, weight_decay=0.0,
+                                      adam_betas=(0.8, 0.95), scalar_lr=0.5, router_lr_scale=2.0, equilibrate=True)
+    with torch.no_grad():
+        model.exit_bias.fill_(-100.0)
+    deep = [parameter.detach().clone() for parameter in model.transformer.h[2:].parameters()]
+    x = torch.randint(0, 64, (2, 17))
+    model(x[:, :-1], x[:, 1:]).backward()
+    optimizer.step()
+    assert model.balance_exits() == 0.0
+    assert all(torch.equal(p, q) for p, q in zip(model.transformer.h[2:].parameters(), deep))
+
+
+def test_a_model_whose_tokens_leave_and_its_optimizer_go_on_from_a_checkpoint_as_they_would_have(tmp_path):
+    settings = dict(unembedding_lr=0.004, embedding_lr=0.3, matrix_lr=0.02, weight_decay=0.2,
+                    adam_betas=(0.8, 0.95), scalar_lr=0.5, router_lr_scale=2.0, equilibrate=True)
+    model = tiny(**EXITS)
+    optimizer = model.setup_optimizer(**settings)
+    x = torch.randint(0, 64, (2, 17))
+
+    def update(model, optimizer):
+        model(x[:, :-1], x[:, 1:]).backward()
+        optimizer.step()
+        model.zero_grad(set_to_none=True)
+        model.balance_exits()
+
+    update(model, optimizer)
+    assert model.exit_router.weight.grad is None and float(model.exit_bias) != 0.0   # it learned and was balanced
+    torch.save(dict(model=model.state_dict(), optimizer=optimizer.state_dict()), tmp_path / "checkpoint.pt")
+    saved = torch.load(tmp_path / "checkpoint.pt", weights_only=False)
+    resumed = GPT(model.config)
+    resumed.load_state_dict(saved["model"])
+    resumed_optimizer = resumed.setup_optimizer(**settings)
+    resumed_optimizer.load_state_dict(saved["optimizer"])
+    update(model, optimizer)
+    update(resumed, resumed_optimizer)
+    assert torch.equal(resumed(x), model(x))

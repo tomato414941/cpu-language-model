@@ -475,6 +475,8 @@ def build(name, vocab, args, bos=0):
                              memory_topk=getattr(args, "memory_topk", 8),
                              memory_layer=getattr(args, "memory_layer", 1),
                              mlp_blocks=getattr(args, "mlp_blocks", 0), mlp_active=getattr(args, "mlp_active", 1),
+                             exit_layer=getattr(args, "exit_layer", 0), exit_share=getattr(args, "exit_share", 0.5),
+                             deep_loops=getattr(args, "deep_loops", 1),
                              index_suggestions=bool(getattr(args, "index_suggestions", None)),
                              count_table=bool(getattr(args, "count_table", None)),
                              code_syntax=getattr(args, "code_syntax", False), **architecture))
@@ -561,6 +563,14 @@ def main():
                              "uses --mlp-active, chosen by hashing the token (gpt.HashedMLP; 0: one dense MLP)")
     parser.add_argument("--mlp-active", type=int, default=1,
                         help="the blocks that each token uses, each the MLP's width divided by this")
+    parser.add_argument("--exit-layer", type=int, default=0,
+                        help="after this many blocks, a router at each position lets the token on through the other "
+                             "blocks or has it leave with what it has (gpt.GPT.deep; 0: every token reads every block)")
+    parser.add_argument("--exit-share", type=float, default=0.5,
+                        help="the share of the tokens that the router lets on (1: all of them, without a router)")
+    parser.add_argument("--deep-loops", type=int, default=1,
+                        help="the times that the tokens let on read the blocks after --exit-layer, with the same "
+                             "weights")
     parser.add_argument("--index-suggestions", default=None, metavar="DIRECTORY",
                         help="a corpus index whose suggestion at each position (the token that most often followed "
                              "the longest context it holds, by that context's length and the token's share) the "
@@ -804,6 +814,8 @@ def main():
         if lookahead:
             lookahead.step()
         model.zero_grad(set_to_none=True)
+        if hasattr(model, "balance_exits"):  # the router's share of tokens that go on, toward the one asked for
+            loop["deep_share"] = model.balance_exits()
         if not math.isfinite(total):
             raise RuntimeError(f"the loss became {total} at step {state['step']}")
         state["step"] += 1
@@ -917,6 +929,8 @@ def main():
                           rss_mb=resident_mb())
             if args.decay_over is not None:
                 record["rates"] = round(scale, 4)  # the share of the run's rates at this update
+            if loop.get("deep_share") is not None:  # the share of the last update's tokens that went on
+                record["deep_share"] = round(loop["deep_share"], 4)
             if tables:
                 record["table_rows_used"] = [int((table.sums > 0).sum()) for table in tables.values()]
             if parts:

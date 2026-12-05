@@ -197,3 +197,20 @@ def test_a_model_with_hashed_mlps_writes_what_reading_the_row_whole_predicts(cha
             assert token == int(model(torch.tensor([read]))[0, -1].argmax())
         read.append(token)
 
+
+@pytest.mark.parametrize("changes", [dict(mixers="MAMA", exit_layer=2, deep_loops=2),
+                                     dict(mixers="MAMA", exit_layer=2, deep_loops=2, mlp_shift=True,
+                                          attention_local=True)],
+                         ids=["exits-and-loops", "exits-and-loops-with-shifted-channels"])
+def test_a_model_whose_tokens_leave_writes_alike_keeping_each_positions_computation_or_reading_the_row_again(changes):
+    model = hybrid_model(**changes)
+    assert Reader.of(model) is not None
+    prompt = corpus()[5:25]
+    written = list(write(model, prompt, 20, temperature=0))
+    assert written == list(write(model, prompt, 20, temperature=0, cached=False))
+    read = list(prompt)
+    for token in written:
+        with torch.no_grad():
+            assert token == int(model(torch.tensor([read]))[0, -1].argmax())
+        read.append(token)
+
