@@ -27,12 +27,14 @@ from in_context_cache import (
     DEFAULT_MAX_ORDER,
     DEFAULT_MAX_WEIGHT,
     DEFAULT_TOP_K,
+    MAX_ORDER,
     IncrementalSuffixCache,
     cache_features,
+    mix_logprobs,
     mix_target_nll,
     mix_vector_logprobs,
+    scan_targets,
 )
-from native import context_cache_mix_logprobs, context_cache_scan_targets
 from state_tables import StateTables
 from syntax_features import SYNTAX_ROWS, SyntaxVocabulary
 
@@ -726,11 +728,16 @@ class GPT(nn.Module):
             with torch.random.fork_rng(devices=[]):
                 self.syntax_embed = nn.Embedding(SYNTAX_ROWS, config.n_embd)
         if config.in_context_cache:
-            if config.in_context_order < 1:
-                raise ValueError(f"in_context_order must be >= 1, got {config.in_context_order}")
-            if not math.isfinite(config.in_context_max_weight) or not (0.0 <= config.in_context_max_weight < 1.0):
+            if (isinstance(config.in_context_order, bool)
+                    or not isinstance(config.in_context_order, int)
+                    or not (1 <= config.in_context_order <= MAX_ORDER)):
+                raise ValueError(f"in_context_order must be an int in 1..{MAX_ORDER}, got {config.in_context_order!r}")
+            if (isinstance(config.in_context_max_weight, bool)
+                    or not isinstance(config.in_context_max_weight, (int, float))
+                    or not math.isfinite(config.in_context_max_weight)
+                    or not (0.0 <= config.in_context_max_weight < 1.0)):
                 raise ValueError(
-                    f"in_context_max_weight must be finite and in [0.0, 1.0), got {config.in_context_max_weight}"
+                    f"in_context_max_weight must be finite and in [0.0, 1.0), got {config.in_context_max_weight!r}"
                 )
             with torch.random.fork_rng(devices=[]):  # keep RNG alignment with baseline models
                 self.in_context_resid_gates = nn.Parameter(torch.zeros(3))
@@ -1057,7 +1064,7 @@ class GPT(nn.Module):
         ic_payload = None
         if self.in_context_resid_gates is not None:
             with torch.no_grad():
-                order, total, top, _, target_prob, cand_toks, cand_probs = context_cache_scan_targets(
+                order, total, top, _, target_prob, cand_toks, cand_probs = scan_targets(
                     idx, self.config.in_context_bos, self.config.in_context_order, y=targets, top_k=DEFAULT_TOP_K
                 )
                 ic_feats = cache_features(order, total, top, self.config.in_context_order)
@@ -1164,25 +1171,30 @@ class GPT(nn.Module):
             out = self.lm_head(x, targets, reduction)
             return (out, x) if hidden else out
         x, (order, ic_feats, target_prob) = self._states(idx, targets=targets)
-        lam = ((order > 0).to(x.dtype) * self.config.in_context_max_weight
-               * torch.sigmoid(self.in_context_gate(torch.cat([x, ic_feats.to(x.dtype)], dim=-1))[..., 0]))
-        if targets is None:
-            base_logp = self.lm_head(x, None, reduction)
-            out = context_cache_mix_logprobs(idx, lam, base_logp, self.config.in_context_bos,
-                                             self.config.in_context_order)
-        else:
-            if reduction not in ("none", "sum", "mean"):
-                raise ValueError(f"unsupported reduction: {reduction!r}")
-            target_grid = targets.view(idx.shape)
-            nll = self.lm_head(x, target_grid, reduction="none").view(idx.shape)
-            valid = target_grid != -1
-            losses = mix_target_nll(nll, lam, target_prob, valid=valid).reshape(-1)
-            if reduction == "none":
-                out = losses
-            elif reduction == "sum":
-                out = losses.sum()
+        with torch.autocast(x.device.type, enabled=False):
+            head_dtype = self.lm_head.router.weight.dtype
+            x_head = x.to(head_dtype)
+            mix_dtype = torch.float64 if head_dtype == torch.float64 else torch.float32
+            lam = ((order > 0).to(head_dtype) * self.config.in_context_max_weight
+                   * torch.sigmoid(self.in_context_gate(torch.cat([x_head, ic_feats.to(head_dtype)], dim=-1))[..., 0]))
+            lam_mix = lam.to(mix_dtype)
+            if targets is None:
+                base_logp = self.lm_head(x_head, None, reduction).to(mix_dtype)
+                out = mix_logprobs(idx, lam_mix, base_logp, self.config.in_context_bos,
+                                   self.config.in_context_order)
             else:
-                out = losses.sum() / valid.sum()
+                if reduction not in ("none", "sum", "mean"):
+                    raise ValueError(f"unsupported reduction: {reduction!r}")
+                target_grid = targets.view(idx.shape)
+                nll = self.lm_head(x_head, target_grid, reduction="none").to(mix_dtype).view(idx.shape)
+                valid = target_grid != -1
+                losses = mix_target_nll(nll, lam_mix, target_prob, valid=valid).reshape(-1)
+                if reduction == "none":
+                    out = losses
+                elif reduction == "sum":
+                    out = losses.sum()
+                else:
+                    out = losses.sum() / valid.sum()
         return (out, x) if hidden else out
 
     @torch.no_grad()
@@ -1285,12 +1297,17 @@ class GPT(nn.Module):
         x = norm(x)
         cache["position"], cache["previous"] = position + 1, token
         h = x[0, 0]
-        logp = self.lm_head(x)[0, 0]
-        if ic_match is not None and ic_match.order > 0:
-            feats = ic_match.features(self.config.in_context_order).to(h.dtype)
-            lam = float(self.config.in_context_max_weight
-                        * torch.sigmoid(self.in_context_gate(torch.cat([h, feats], dim=-1)))[0].item())
-            logp = mix_vector_logprobs(logp, lam, ic_match.counts, ic_match.total)
+        if self.in_context_gate is None:
+            return self.lm_head(x)[0, 0], h
+        with torch.autocast(x.device.type, enabled=False):
+            x_head = x.to(self.lm_head.router.weight.dtype)
+            logp = self.lm_head(x_head)[0, 0].float()
+            if ic_match is not None and ic_match.order > 0:
+                h_gate = x_head[0, 0]
+                feats = ic_match.features(self.config.in_context_order).to(h_gate.dtype)
+                lam = float(self.config.in_context_max_weight
+                            * torch.sigmoid(self.in_context_gate(torch.cat([h_gate, feats], dim=-1)))[0].item())
+                logp = mix_vector_logprobs(logp, lam, ic_match.counts, ic_match.total)
         return logp, h
 
 

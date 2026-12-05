@@ -1,13 +1,15 @@
 """Write text with a measured point's model: continue a prompt one token at a time, each drawn from what score.py
-scores with the same options (score.predictor_of): the model and its parts, and with --online, --continuous-caches
-or --corpus-indexes, those mixed in beside it under the mixing that goes on learning as it reads
-(parts.OnlineMixture), which learns from and remembers the prompt alone, not the tokens it writes. Nothing is
-predicted beforehand: each corpus index is read here, held in this process's memory or asked of the server that
-keeps it, so the time and the memory that it reports at the end are those of all that it mixes. It stops at the end
-of a document (a BOS token) or after --tokens tokens. A model that can (GPT.steps), alone or mixed with corpus indexes
-beside it and no continuous caches, reads each token once and keeps what each position computed for the next (its
-attention's keys and values, its convolutions' running sums: a KV cache), which gives the same log-probabilities as
-reading the whole row again for each token; --recompute reads the row again, as before.
+scores with the same options (score.predictor_of): the model and its parts, and with --online, --continuous-caches,
+--corpus-indexes, or post-hoc --in-context-cache / --in-context-cache-gates, those mixed in beside it. Adaptive
+post-hoc mixtures (parts.OnlineMixture and post-hoc InContextCachePredictor) learn from and remember the prompt alone,
+not the tokens they write, avoiding repetition loops; built-in GPT(in_context_cache=True) is part of the trained model
+itself and reads the full generated context just like attention and convolutions. Nothing is predicted beforehand: each
+corpus index is read here, held in this process's memory or asked of the server that keeps it, so the time and the
+memory that it reports at the end are those of all that it mixes. It stops at the end of a document (a BOS token) or
+after --tokens tokens. A model that can (GPT.steps), alone or mixed with corpus indexes beside it and no continuous
+caches, reads each token once and keeps what each position computed for the next (its attention's keys and values, its
+convolutions' running sums: a KV cache), which gives the same log-probabilities as reading the whole row again for each
+token; --recompute reads the row again, as before.
 
     python write.py runs/main/points/00016.000h "The history of the city"
     python write.py POINT "PROMPT" --online 0.3 --continuous-caches 5 10 20   # with the caches, as the line scores
@@ -36,10 +38,8 @@ from parts import Mixture, OnlineMixture, mix
 from score import predictor_of
 
 
-def _uses_online_following(predictor):
-    return isinstance(predictor, OnlineMixture) or (
-        isinstance(predictor, InContextCachePredictor) and isinstance(predictor.base, OnlineMixture)
-    )
+def _uses_following(predictor):
+    return isinstance(predictor, (OnlineMixture, InContextCachePredictor))
 
 
 class Reader:
@@ -54,6 +54,7 @@ class Reader:
         self.in_context = in_context
         self.ic_state = (IncrementalSuffixCache(in_context.gate_table.max_order, in_context.bos)
                          if in_context is not None else None)
+        self._ic_learn = False
 
     @classmethod
     def of(cls, predictor):
@@ -94,7 +95,8 @@ class Reader:
                 self.bias = self.bias + online.rate * (share - weights.exp())
             log_probs = mix(weights.float().view(1, 1, -1), [lp.view(1, 1, -1) for lp in parts_lp])[0, 0]
         if self.in_context is not None:
-            state = self.ic_state.advance(token)
+            state = self.ic_state.advance(token, learn=self._ic_learn)
+            self._ic_learn = following >= 0
             lam = self.in_context.gate_table.weight(state.order, state.total, state.top_count)
             log_probs = mix_vector_logprobs(log_probs, lam, state.counts, state.total)
         return log_probs
@@ -104,10 +106,12 @@ class Reader:
 def write(predictor, prompt, tokens, context=EVAL_LENGTH, temperature=1.0, top_k=0, generator=None, cached=True):
     """The tokens that `predictor` draws one after another after `prompt` (token ids), each from its log-probabilities
     of the next token given at most `context` tokens before it: at `temperature` (0: always the likeliest one), and
-    only among the `top_k` likeliest if that is given. A mixing that goes on learning (parts.OnlineMixture) learns
-    from and remembers the prompt's tokens alone: taught by the tokens it drew itself, its caches and its mixer would
-    count each of its choices as right, and it would repeat them. With `cached`, a predictor that can (Reader.of)
-    reads each token once while the row is no longer than `context`; the rest read the row again for each token."""
+    only among the `top_k` likeliest if that is given. Adaptive post-hoc mixtures (parts.OnlineMixture and post-hoc
+    InContextCachePredictor) learn from and remember the prompt's tokens alone: taught by the tokens they drew
+    themselves, their caches and mixer would count each of their choices as right, and repeat them. Built-in
+    GPT(in_context_cache=True) reads the full generated context like attention and convolutions. With `cached`, a
+    predictor that can (Reader.of) reads each token once while the row is no longer than `context`; the rest read the
+    row again for each token."""
     read, given = list(prompt), len(prompt)
     reader = Reader.of(predictor) if cached and given <= context else None
     unread = list(read)  # the tokens that the reader has yet to read
@@ -124,7 +128,7 @@ def write(predictor, prompt, tokens, context=EVAL_LENGTH, temperature=1.0, top_k
             unread = []
         if reader is None:
             x = torch.tensor([read[-context:]])
-            if _uses_online_following(predictor):
+            if _uses_following(predictor):
                 start, following = len(read) - x.shape[1], torch.full_like(x, -1)
                 known = max(0, min(x.shape[1] - 1, given - 1 - start))  # the positions followed by a prompt's token
                 following[0, :known] = x[0, 1:known + 1]
@@ -181,6 +185,13 @@ def main():
     parser.add_argument("--recompute", action="store_true",
                         help="read the whole row again for each token instead of keeping each position's computation")
     args = parser.parse_args()
+    if (args.in_context_cache_order is not None or args.in_context_cache_max_weight is not None) and not (
+        args.in_context_cache or args.in_context_cache_gates
+    ):
+        parser.error(
+            "--in-context-cache-order and --in-context-cache-max-weight require "
+            "--in-context-cache or --in-context-cache-gates"
+        )
     start = time.time()
     _, predictor, _, tokenizer, _ = predictor_of(
         args.point, args.data, [] if args.model_alone else None, args.online, args.continuous_caches,

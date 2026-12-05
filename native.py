@@ -1,6 +1,7 @@
 """Native kernels (native/*.c), built by native/build.sh for x86-64 CPUs with AVX2 (x86-64-v3), and called through
 ctypes with the tensors' data pointers, so that they depend on neither Python's nor PyTorch's headers."""
 import ctypes
+from functools import cache
 import os
 
 import torch
@@ -178,32 +179,102 @@ def count_lookup(idx, bos, k, keys, tokens, scores, tokens0, scores0, levels):
     return out_tokens, out_weights
 
 
-_native.context_cache_scan_targets.argtypes = [
-    _pointer, _pointer, _int, _int, _int64, _int, _int,
-    _pointer, _pointer, _pointer, _pointer,
-    _pointer, _pointer, _pointer,
-]
-_native.context_cache_scan_targets.restype = None
-
-_native.context_cache_mix_logprobs.argtypes = [
-    _pointer, _pointer, _pointer, _int, _int, _int, _int64, _int, _pointer,
-]
-_native.context_cache_mix_logprobs.restype = None
+_CTX_MAX_ORDER = 64
+_INT32_MAX = (1 << 31) - 1
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
 
 
-def context_cache_scan_targets(idx, bos, max_order=16, y=None, top_k=0):
+@cache
+def _context_cache_kernels():
+    try:
+        scan = _native.context_cache_scan_targets
+        mix = _native.context_cache_mix_logprobs
+    except (AttributeError, OSError) as error:
+        raise RuntimeError(
+            "in-context cache requires rebuilding the native kernels with native/build.sh"
+        ) from error
+    scan.argtypes = [
+        _pointer, _pointer, _pointer, _int, _int, _int64, _int, _int,
+        _pointer, _pointer, _pointer, _pointer,
+        _pointer, _pointer, _pointer,
+    ]
+    scan.restype = _int
+    mix.argtypes = [
+        _pointer, _pointer, _pointer, _pointer, _int, _int, _int, _int64, _int, _pointer,
+    ]
+    mix.restype = _int
+    return scan, mix
+
+
+def _validate_context_cache_args(B, T, bos, max_order, top_k=0, vocab=None):
+    if isinstance(max_order, bool) or not isinstance(max_order, int) or not (1 <= max_order <= _CTX_MAX_ORDER):
+        raise ValueError(f"max_order must be an int in 1..{_CTX_MAX_ORDER}, got {max_order!r}")
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 0:
+        raise ValueError(f"top_k must be a non-negative int, got {top_k!r}")
+    if isinstance(bos, bool) or not isinstance(bos, int):
+        raise ValueError(f"bos must be an int, got {bos!r}")
+    if not (_INT64_MIN <= bos <= _INT64_MAX):
+        raise OverflowError(f"bos out of int64 range: {bos}")
+    if B > _INT32_MAX or T > _INT32_MAX or top_k > _INT32_MAX:
+        raise OverflowError("context cache dimensions exceed 32-bit C int bounds")
+    if vocab is not None:
+        if vocab > _INT32_MAX:
+            raise OverflowError(f"vocab exceeds 32-bit C int bounds: {vocab}")
+        if B > 0 and T > 0 and vocab <= 0:
+            raise ValueError(f"vocab must be positive, got {vocab}")
+    if T > 1:
+        eff_order = min(max_order, T - 1)
+        if (T - 1) * eff_order > _INT32_MAX:
+            raise OverflowError(f"context cache table size overflow for T={T}, max_order={max_order}")
+
+
+def _prepare_learn_mask(learn_mask, shape):
+    if learn_mask is None:
+        return None, None
+    mask = torch.as_tensor(learn_mask)
+    if mask.device.type != "cpu":
+        raise ValueError("learn_mask must be a CPU tensor")
+    if mask.shape != shape:
+        raise ValueError(f"learn_mask must have shape {shape}, got {tuple(mask.shape)}")
+    mask_u8 = mask.detach().to(torch.bool).to(torch.uint8).contiguous()
+    return mask_u8, mask_u8.data_ptr()
+
+
+def _check_context_cache_status(status):
+    if status == 0:
+        return
+    if status == 1:
+        raise ValueError("invalid arguments to native context cache kernel")
+    if status == 2:
+        raise OverflowError("native context cache size overflow")
+    if status == 3:
+        raise MemoryError("native context cache failed to allocate scratch memory")
+    if status == 4:
+        raise ValueError("token id out of range for vocabulary size")
+    raise RuntimeError(f"native context cache failed with status {status}")
+
+
+def context_cache_scan_targets(idx, bos, max_order=16, y=None, top_k=0, learn_mask=None):
     """Scan causal in-context suffix matches for every position of idx (B, T) (native/context_cache.c).
     Returns (order, total, top, types, target_prob, cand_toks, cand_probs); target_prob is None when y is None, and
-    cand_toks/cand_probs are None when top_k <= 0."""
+    cand_toks/cand_probs are None when top_k <= 0. When `learn_mask` (B, T) is given, transitions ending at position t
+    are inserted only where learn_mask[b, t] is truthy, while every non-BOS position still queries the table."""
+    if idx.device.type != "cpu":
+        raise ValueError("idx must be a CPU tensor")
     idx = _tokens(idx)
     if idx.ndim != 2:
         raise ValueError(f"idx must be 2D (B, T), got shape {tuple(idx.shape)}")
     B, T = idx.shape
+    _validate_context_cache_args(B, T, bos, max_order, top_k=top_k)
+    mask_u8, mask_ptr = _prepare_learn_mask(learn_mask, (B, T))
     order = torch.empty((B, T), dtype=torch.int32)
     total = torch.empty((B, T), dtype=torch.int32)
     top = torch.empty((B, T), dtype=torch.int32)
     types = torch.empty((B, T), dtype=torch.int32)
     if y is not None:
+        if y.device.type != "cpu":
+            raise ValueError("y must be a CPU tensor")
         y = _tokens(y)
         if y.numel() != B * T:
             raise ValueError(f"y must have {B * T} elements, got shape {tuple(y.shape)}")
@@ -220,17 +291,22 @@ def context_cache_scan_targets(idx, bos, max_order=16, y=None, top_k=0):
     else:
         cand_toks, cand_probs = None, None
         ct_ptr, cp_ptr = None, None
-    _native.context_cache_scan_targets(
-        idx.data_ptr(), y_ptr, B, T, int(bos), int(max_order), int(top_k),
+    scan, _ = _context_cache_kernels()
+    status = scan(
+        idx.data_ptr(), y_ptr, mask_ptr, B, T, bos, max_order, top_k,
         order.data_ptr(), total.data_ptr(), top.data_ptr(), types.data_ptr(),
         tp_ptr, ct_ptr, cp_ptr,
     )
+    del mask_u8
+    _check_context_cache_status(status)
     return order, total, top, types, target_prob, cand_toks, cand_probs
 
 
-def context_cache_mix_logprobs(idx, lam, base_logp, bos, max_order=16):
+def context_cache_mix_logprobs(idx, lam, base_logp, bos, max_order=16, learn_mask=None):
     """Mix base log-probabilities (B, T, V) with causal in-context suffix continuations weighted by lam (B, T)
     (native/context_cache.c). Returns a fresh float32 tensor of shape (B, T, V)."""
+    if idx.device.type != "cpu" or lam.device.type != "cpu" or base_logp.device.type != "cpu":
+        raise ValueError("context_cache_mix_logprobs requires CPU tensors")
     idx = _tokens(idx)
     if idx.ndim != 2:
         raise ValueError(f"idx must be 2D (B, T), got shape {tuple(idx.shape)}")
@@ -242,9 +318,14 @@ def context_cache_mix_logprobs(idx, lam, base_logp, bos, max_order=16):
     if base_logp.ndim != 3 or base_logp.shape[:2] != (B, T):
         raise ValueError(f"base_logp must have shape ({B}, {T}, V), got {tuple(base_logp.shape)}")
     vocab = base_logp.shape[2]
+    _validate_context_cache_args(B, T, bos, max_order, vocab=vocab)
+    mask_u8, mask_ptr = _prepare_learn_mask(learn_mask, (B, T))
     out = torch.empty_like(base_logp)
-    _native.context_cache_mix_logprobs(
-        idx.data_ptr(), lam.data_ptr(), base_logp.data_ptr(),
-        B, T, vocab, int(bos), int(max_order), out.data_ptr(),
+    _, mix = _context_cache_kernels()
+    status = mix(
+        idx.data_ptr(), mask_ptr, lam.data_ptr(), base_logp.data_ptr(),
+        B, T, vocab, bos, max_order, out.data_ptr(),
     )
+    del mask_u8
+    _check_context_cache_status(status)
     return out

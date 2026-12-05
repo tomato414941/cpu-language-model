@@ -12,6 +12,13 @@
 #define HASH_SEED UINT64_C(0x9E3779B97F4A7C15)
 #define MAX_TABLE_CAP ((size_t)1 << 20)
 #define MIN_TABLE_CAP ((size_t)256)
+#define CTX_MAX_ORDER 64
+
+#define CTX_OK 0
+#define CTX_ERR_INVALID 1
+#define CTX_ERR_OVERFLOW 2
+#define CTX_ERR_NOMEM 3
+#define CTX_ERR_TOKEN_OOB 4
 
 typedef struct {
     uint64_t hash;
@@ -62,14 +69,14 @@ static size_t next_pow2(size_t n) {
 static int table_init(SuffixTable *tbl, size_t max_nodes) {
     memset(tbl, 0, sizeof(*tbl));
     if (max_nodes == 0 || max_nodes > (size_t)INT32_MAX) {
-        return 0;
+        return CTX_ERR_OVERFLOW;
     }
-    size_t target = max_nodes * 2;
+    if (max_nodes > SIZE_MAX / sizeof(SuffixNode) || max_nodes > SIZE_MAX / sizeof(SuffixEdge)) {
+        return CTX_ERR_OVERFLOW;
+    }
+    size_t target = (max_nodes > MAX_TABLE_CAP / 2) ? MAX_TABLE_CAP : (max_nodes * 2);
     if (target < MIN_TABLE_CAP) {
         target = MIN_TABLE_CAP;
-    }
-    if (target > MAX_TABLE_CAP) {
-        target = MAX_TABLE_CAP;
     }
     size_t cap = next_pow2(target);
 
@@ -83,14 +90,14 @@ static int table_init(SuffixTable *tbl, size_t max_nodes) {
         free(tbl->buckets);
         free(tbl->dirty);
         memset(tbl, 0, sizeof(*tbl));
-        return 0;
+        return CTX_ERR_NOMEM;
     }
     for (size_t i = 0; i < cap; i++) {
         tbl->buckets[i] = -1;
     }
     tbl->cap = cap;
     tbl->mask = (uint64_t)(cap - 1);
-    return 1;
+    return CTX_OK;
 }
 
 static void table_free(SuffixTable *tbl) {
@@ -279,9 +286,10 @@ static void zero_scan_outputs(
     }
 }
 
-void context_cache_scan_targets(
+int context_cache_scan_targets(
     const int64_t *idx,
     const int64_t *y,
+    const uint8_t *learn_mask,
     int B,
     int T,
     int64_t bos,
@@ -295,34 +303,50 @@ void context_cache_scan_targets(
     int64_t *out_cand_toks,
     float *out_cand_probs
 ) {
-    if (B <= 0 || T <= 0) {
-        return;
+    if (B < 0 || T < 0 || top_k < 0 || max_order < 1 || max_order > CTX_MAX_ORDER) {
+        return CTX_ERR_INVALID;
+    }
+    if (B == 0 || T == 0) {
+        return CTX_OK;
+    }
+    if (idx == NULL) {
+        return CTX_ERR_INVALID;
+    }
+    if ((size_t)B > SIZE_MAX / (size_t)T) {
+        return CTX_ERR_OVERFLOW;
     }
     size_t n_pos = (size_t)B * (size_t)T;
     int want_cands = (out_cand_toks != NULL && out_cand_probs != NULL && top_k > 0);
-    if (max_order <= 0 || T <= 1) {
+    if (want_cands && n_pos > SIZE_MAX / (size_t)top_k) {
+        return CTX_ERR_OVERFLOW;
+    }
+    if (T <= 1) {
         zero_scan_outputs(n_pos, top_k, out_order, out_total, out_top, out_types,
                           out_target_prob, out_cand_toks, out_cand_probs);
-        return;
+        return CTX_OK;
     }
 
     int eff_order = (max_order < T - 1) ? max_order : (T - 1);
+    if ((size_t)(T - 1) > (size_t)INT32_MAX / (size_t)eff_order) {
+        return CTX_ERR_OVERFLOW;
+    }
     size_t max_nodes = (size_t)(T - 1) * (size_t)eff_order;
     SuffixTable tbl;
-    if (!table_init(&tbl, max_nodes)) {
-        zero_scan_outputs(n_pos, top_k, out_order, out_total, out_top, out_types,
-                          out_target_prob, out_cand_toks, out_cand_probs);
-        return;
+    int rc = table_init(&tbl, max_nodes);
+    if (rc != CTX_OK) {
+        return rc;
     }
 
     int32_t *top_cnt_buf = NULL;
     if (want_cands) {
+        if ((size_t)top_k > SIZE_MAX / sizeof(int32_t)) {
+            table_free(&tbl);
+            return CTX_ERR_OVERFLOW;
+        }
         top_cnt_buf = (int32_t *)malloc((size_t)top_k * sizeof(int32_t));
         if (!top_cnt_buf) {
             table_free(&tbl);
-            zero_scan_outputs(n_pos, top_k, out_order, out_total, out_top, out_types,
-                              out_target_prob, out_cand_toks, out_cand_probs);
-            return;
+            return CTX_ERR_NOMEM;
         }
     }
 
@@ -341,7 +365,7 @@ void context_cache_scan_targets(
                 if (ins_k > eff_order) {
                     ins_k = eff_order;
                 }
-                if (ins_k > 0) {
+                if (ins_k > 0 && (learn_mask == NULL || learn_mask[at] != 0)) {
                     table_insert(&tbl, row, (int32_t)(t - 1), (int32_t)ins_k, row[t]);
                 }
                 int qry_k = t - start + 1;
@@ -398,10 +422,12 @@ void context_cache_scan_targets(
 
     free(top_cnt_buf);
     table_free(&tbl);
+    return CTX_OK;
 }
 
-void context_cache_mix_logprobs(
+int context_cache_mix_logprobs(
     const int64_t *idx,
+    const uint8_t *learn_mask,
     const float *lam,
     const float *base_logp,
     int B,
@@ -411,26 +437,44 @@ void context_cache_mix_logprobs(
     int max_order,
     float *out_logp
 ) {
-    if (B <= 0 || T <= 0 || vocab <= 0) {
-        return;
+    if (B < 0 || T < 0 || vocab < 0 || max_order < 1 || max_order > CTX_MAX_ORDER) {
+        return CTX_ERR_INVALID;
+    }
+    if (B == 0 || T == 0) {
+        return CTX_OK;
+    }
+    if (vocab <= 0 || idx == NULL || lam == NULL || base_logp == NULL || out_logp == NULL) {
+        return CTX_ERR_INVALID;
+    }
+    if ((size_t)B > SIZE_MAX / (size_t)T) {
+        return CTX_ERR_OVERFLOW;
     }
     size_t n_pos = (size_t)B * (size_t)T;
     size_t v_size = (size_t)vocab;
-    if (max_order <= 0 || T <= 1) {
+    if (n_pos > SIZE_MAX / v_size || (n_pos * v_size) > SIZE_MAX / sizeof(float)) {
+        return CTX_ERR_OVERFLOW;
+    }
+    for (size_t i = 0; i < n_pos; i++) {
+        if (idx[i] < 0 || idx[i] >= (int64_t)vocab) {
+            return CTX_ERR_TOKEN_OOB;
+        }
+    }
+    if (T <= 1) {
         if (out_logp != base_logp) {
             memcpy(out_logp, base_logp, n_pos * v_size * sizeof(float));
         }
-        return;
+        return CTX_OK;
     }
 
     int eff_order = (max_order < T - 1) ? max_order : (T - 1);
+    if ((size_t)(T - 1) > (size_t)INT32_MAX / (size_t)eff_order) {
+        return CTX_ERR_OVERFLOW;
+    }
     size_t max_nodes = (size_t)(T - 1) * (size_t)eff_order;
     SuffixTable tbl;
-    if (!table_init(&tbl, max_nodes)) {
-        if (out_logp != base_logp) {
-            memcpy(out_logp, base_logp, n_pos * v_size * sizeof(float));
-        }
-        return;
+    int rc = table_init(&tbl, max_nodes);
+    if (rc != CTX_OK) {
+        return rc;
     }
 
     for (int b = 0; b < B; b++) {
@@ -448,7 +492,7 @@ void context_cache_mix_logprobs(
                 if (ins_k > eff_order) {
                     ins_k = eff_order;
                 }
-                if (ins_k > 0) {
+                if (ins_k > 0 && (learn_mask == NULL || learn_mask[at] != 0)) {
                     table_insert(&tbl, row, (int32_t)(t - 1), (int32_t)ins_k, row[t]);
                 }
                 int qry_k = t - start + 1;
@@ -480,15 +524,14 @@ void context_cache_mix_logprobs(
             }
             for (int32_t e = best->edge_head; e != -1; e = tbl.edges[e].next) {
                 int64_t tok = tbl.edges[e].token;
-                if (tok >= 0 && tok < (int64_t)vocab) {
-                    double a = (dst == src) ? (double)dst[tok] : ((double)src[tok] + log_keep);
-                    double b_term = log_w + log((double)tbl.edges[e].count * inv_total);
-                    double m = (a > b_term) ? a : b_term;
-                    dst[tok] = (float)(m + log1p(exp(-fabs(a - b_term))));
-                }
+                double a = (dst == src) ? (double)dst[tok] : ((double)src[tok] + log_keep);
+                double b_term = log_w + log((double)tbl.edges[e].count * inv_total);
+                double m = (a > b_term) ? a : b_term;
+                dst[tok] = (float)(m + log1p(exp(-fabs(a - b_term))));
             }
         }
     }
 
     table_free(&tbl);
+    return CTX_OK;
 }

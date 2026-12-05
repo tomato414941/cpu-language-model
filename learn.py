@@ -55,7 +55,7 @@ from count_table import CountTable
 from corpus_index import suggester
 from corpus_index_server import open_corpus_index
 from gpt import GPT, GPTConfig, SPARSE, TABLES, current_names
-from in_context_cache import DEFAULT_MAX_ORDER, DEFAULT_MAX_WEIGHT
+from in_context_cache import DEFAULT_MAX_ORDER, DEFAULT_MAX_WEIGHT, MAX_ORDER
 from evaluation import SELECTION
 from olmes import RC_SUITES, SUITES
 from olmes import evaluate as evaluate_olmes
@@ -453,6 +453,10 @@ def next_point(eval_at, every, after):
 def build(name, vocab, args, bos=0):
     recipe = RECIPES[name]
     in_context_cache = bool(getattr(args, "in_context_cache", False))
+    raw_ic_order = getattr(args, "in_context_order", None)
+    raw_ic_max_weight = getattr(args, "in_context_max_weight", None)
+    in_context_order = DEFAULT_MAX_ORDER if raw_ic_order is None else raw_ic_order
+    in_context_max_weight = DEFAULT_MAX_WEIGHT if raw_ic_max_weight is None else raw_ic_max_weight
     if name != "original":
         # heads of 128 dimensions of the model's width (or as wide as the recipe says), one head below that
         heads = max(1, args.width // recipe.get("head_width", 128))
@@ -483,9 +487,9 @@ def build(name, vocab, args, bos=0):
                              count_table=bool(getattr(args, "count_table", None)),
                              code_syntax=getattr(args, "code_syntax", False),
                              in_context_cache=in_context_cache,
-                             in_context_order=getattr(args, "in_context_order", DEFAULT_MAX_ORDER),
+                             in_context_order=in_context_order,
                              in_context_bos=bos,
-                             in_context_max_weight=getattr(args, "in_context_max_weight", DEFAULT_MAX_WEIGHT),
+                             in_context_max_weight=in_context_max_weight,
                              **architecture))
     if getattr(args, "mlp_blocks", 0) or getattr(args, "mlp_active", 1) != 1:
         raise ValueError("--mlp-blocks requires a GPT recipe")
@@ -494,7 +498,7 @@ def build(name, vocab, args, bos=0):
     if (getattr(args, "exit_layer", 0) or getattr(args, "exit_share", 0.5) != 0.5
             or getattr(args, "deep_loops", 1) != 1):
         raise ValueError("--exit-layer, --exit-share and --deep-loops require a GPT recipe")
-    if in_context_cache:
+    if in_context_cache or raw_ic_order is not None or raw_ic_max_weight is not None:
         raise ValueError("--in-context-cache is supported only for the line's GPT models, not --model original")
     # the original's own size knob: width = 64 * depth rounded up to heads of 128 (depth 8: width 512, 4 heads)
     width = -(-64 * args.depth // 128) * 128
@@ -610,10 +614,12 @@ def main():
     parser.add_argument("--in-context-cache", action="store_true",
                         help="enable causal in-context higher-order suffix working memory (residual hint and gated "
                              "output mixture; in_context_cache.py)")
-    parser.add_argument("--in-context-order", type=int, default=DEFAULT_MAX_ORDER,
-                        help="longest in-context suffix length tracked per document")
-    parser.add_argument("--in-context-max-weight", type=float, default=DEFAULT_MAX_WEIGHT,
-                        help="upper bound on the in-context cache output mixture weight")
+    parser.add_argument("--in-context-order", type=int, default=None,
+                        help=f"longest in-context suffix length tracked per document (1..{MAX_ORDER}, "
+                             f"default: {DEFAULT_MAX_ORDER})")
+    parser.add_argument("--in-context-max-weight", type=float, default=None,
+                        help=f"upper bound on the in-context cache output mixture weight "
+                             f"(default: {DEFAULT_MAX_WEIGHT:g})")
     parser.add_argument("--ngram-orders", type=int, nargs="*", default=[])
     parser.add_argument("--ngram-rows", type=int, default=1 << 19)
     parser.add_argument("--ngram-width", type=int, default=0,
@@ -671,6 +677,16 @@ def main():
         parser.error("--exit-share is in (0, 1], --deep-loops at least 1 and --exit-layer at least 0")
     if args.deep_loops != 1 and not args.exit_layer:
         parser.error("--deep-loops loops the blocks after --exit-layer")
+    if (args.in_context_order is not None or args.in_context_max_weight is not None) and not args.in_context_cache:
+        parser.error("--in-context-order and --in-context-max-weight require --in-context-cache")
+    if args.in_context_cache and args.model == "original":
+        parser.error("--in-context-cache requires a GPT recipe")
+    if args.in_context_order is not None and not (1 <= args.in_context_order <= MAX_ORDER):
+        parser.error(f"--in-context-order must be in 1..{MAX_ORDER}")
+    if args.in_context_max_weight is not None and (
+        not math.isfinite(args.in_context_max_weight) or not (0.0 <= args.in_context_max_weight < 1.0)
+    ):
+        parser.error("--in-context-max-weight must be finite and in [0.0, 1.0)")
     if args.decay_over is not None and args.cooldown:
         parser.error("--decay-over plans the run's own fall; --cooldown cools a copy of a run at its rates")
     os.makedirs(args.out, exist_ok=True)

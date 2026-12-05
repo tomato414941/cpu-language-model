@@ -124,6 +124,13 @@ def predictor_of(point, data="data", names=None, online=0.0, continuous_caches=(
     if online or continuous_caches or beside:
         predictor = OnlineMixture(Mixture(model, parts, gate), online, continuous_caches, continuous_cache_prior,
                                   corpus_indexes=beside, corpus_index_prior=corpus_index_prior)
+    if (in_context_cache_order is not None or in_context_cache_max_weight is not None) and not (
+        in_context_cache or in_context_cache_gates
+    ):
+        raise ValueError(
+            "in_context_cache_order and in_context_cache_max_weight require "
+            "in_context_cache or in_context_cache_gates"
+        )
     if in_context_cache or in_context_cache_gates:
         if getattr(model.config, "in_context_cache", False):
             raise ValueError("point already has built-in in_context_cache; omit --in-context-cache to avoid double-mixing")
@@ -189,6 +196,13 @@ def main():
     parser.add_argument("--in-context-cache-gates", default=None, metavar="FILE",
                         help="JSON file of fitted in-context cache gate weights (enables --in-context-cache)")
     args = parser.parse_args()
+    if (args.in_context_cache_order is not None or args.in_context_cache_max_weight is not None) and not (
+        args.in_context_cache or args.in_context_cache_gates
+    ):
+        parser.error(
+            "--in-context-cache-order and --in-context-cache-max-weight require "
+            "--in-context-cache or --in-context-cache-gates"
+        )
     saved, predictor, parts, tokenizer, corpus_indexes = predictor_of(
         args.point, args.data, [] if args.model_alone else args.parts, args.online, args.continuous_caches,
         args.continuous_cache_prior, args.corpus_indexes, args.corpus_index_prior, args.corpus_index_lowest,
@@ -205,9 +219,10 @@ def main():
     ic_meta, ic_suffix = {}, ""
     if use_ic_cache:
         gt = predictor.gate_table
+        ic_hash = gt.fingerprint()
         ic_meta = dict(in_context_cache=True, in_context_cache_order=gt.max_order,
-                       in_context_cache_max_weight=gt.max_weight)
-        ic_suffix = f"-in-context-cache{gt.max_order}-w{gt.max_weight:g}"
+                       in_context_cache_max_weight=gt.max_weight, in_context_cache_hash=ic_hash)
+        ic_suffix = f"-in-context-cache{gt.max_order}-w{gt.max_weight:g}-{ic_hash}"
         if args.in_context_cache_gates:
             gate_name = os.path.basename(args.in_context_cache_gates)
             ic_meta["in_context_cache_gates"] = gate_name

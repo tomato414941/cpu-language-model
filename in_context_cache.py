@@ -6,6 +6,8 @@ mix its predictions with exact in-context repeats without extra RAM or mutating 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
+import inspect
 import json
 import math
 from pathlib import Path
@@ -14,8 +16,7 @@ from typing import Iterable, Sequence
 import torch
 import torch.nn as nn
 
-from native import context_cache_mix_logprobs, context_cache_scan_targets
-
+MAX_ORDER = 64
 DEFAULT_MAX_ORDER = 16
 DEFAULT_MAX_WEIGHT = 0.55
 DEFAULT_TOP_K = 8
@@ -27,25 +28,107 @@ DEFAULT_FIT_GRID: tuple[float, ...] = tuple(i / 100.0 for i in range(100))
 _ORDER_BUCKETS = 9
 _COUNT_BUCKETS = 4
 _PURITY_BUCKETS = 3
+_ORDER_BUCKET_MAP: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 5, 6, 6, 6, 7, 7, 7, 8)
+_ORDER_BUCKET_LUT = torch.tensor(_ORDER_BUCKET_MAP, dtype=torch.long)
+
+
+def _validate_max_order(max_order: int, name: str = "max_order") -> int:
+    if isinstance(max_order, bool) or not isinstance(max_order, int) or not (1 <= max_order <= MAX_ORDER):
+        raise ValueError(f"{name} must be an int in 1..{MAX_ORDER}, got {max_order!r}")
+    return max_order
+
+
+def _validate_max_weight(max_weight: float, name: str = "max_weight") -> float:
+    if isinstance(max_weight, bool) or not isinstance(max_weight, (int, float)):
+        raise ValueError(f"{name} must be a finite float in [0.0, 1.0), got {max_weight!r}")
+    val = float(max_weight)
+    if not math.isfinite(val) or not (0.0 <= val < 1.0):
+        raise ValueError(f"{name} must be finite and in [0.0, 1.0), got {max_weight!r}")
+    return val
+
+
+def _native_missing_error(error: Exception) -> RuntimeError:
+    return RuntimeError("in-context cache requires rebuilding the native kernels with native/build.sh")
+
+
+def scan_targets(
+    idx: torch.Tensor,
+    bos: int,
+    max_order: int = DEFAULT_MAX_ORDER,
+    y: torch.Tensor | None = None,
+    top_k: int = 0,
+    learn_mask: torch.Tensor | None = None,
+):
+    """Lazily invoke native.context_cache_scan_targets."""
+    _validate_max_order(max_order)
+    try:
+        from native import context_cache_scan_targets
+    except (AttributeError, OSError) as error:
+        raise _native_missing_error(error) from error
+    return context_cache_scan_targets(idx, bos, max_order=max_order, y=y, top_k=top_k, learn_mask=learn_mask)
+
+
+def _native_mix_logprobs(
+    idx: torch.Tensor,
+    lam: torch.Tensor,
+    base_logp: torch.Tensor,
+    bos: int,
+    max_order: int = DEFAULT_MAX_ORDER,
+    learn_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Lazily invoke native.context_cache_mix_logprobs."""
+    _validate_max_order(max_order)
+    try:
+        from native import context_cache_mix_logprobs
+    except (AttributeError, OSError) as error:
+        raise _native_missing_error(error) from error
+    return context_cache_mix_logprobs(idx, lam, base_logp, bos, max_order=max_order, learn_mask=learn_mask)
+
+
+def _gate_buckets(order: int, total: int, top_count: int) -> tuple[int, int, int]:
+    if order <= 0:
+        order_bucket = 0
+    else:
+        order_bucket = _ORDER_BUCKET_MAP[min(order, len(_ORDER_BUCKET_MAP) - 1)]
+    count_bucket = 0 if total < 1 else min(int(math.log2(total)), _COUNT_BUCKETS - 1)
+    purity = 2 if top_count == total else (1 if 2 * top_count > total else 0)
+    return order_bucket, count_bucket, purity
 
 
 def gate_key(order: int, total: int, top_count: int) -> str:
     """Discretize suffix match statistics (order, total, top_count) into a compact lookup key."""
-    if order <= 0:
-        order_bucket = 0
-    elif order <= 5:
-        order_bucket = order
-    elif order <= 6:
-        order_bucket = 5
-    elif order <= 9:
-        order_bucket = 6
-    elif order <= 12:
-        order_bucket = 7
-    else:
-        order_bucket = 8
-    count_bucket = 0 if total < 1 else min(int(math.log2(total)), 3)
-    purity = 2 if top_count == total else (1 if 2 * top_count > total else 0)
-    return f"{order_bucket},{count_bucket},{purity}"
+    ob, cb, pb = _gate_buckets(order, total, top_count)
+    return f"{ob},{cb},{pb}"
+
+
+def _parse_gate_key(raw_key: object) -> tuple[int, int, int, str]:
+    if not isinstance(raw_key, str):
+        raise ValueError(f"gate key must be a string 'ob,cb,pb', got {raw_key!r}")
+    parts = raw_key.split(",")
+    if len(parts) != 3:
+        raise ValueError(f"malformed gate key {raw_key!r}: expected 'ob,cb,pb'")
+    nums: list[int] = []
+    for part in parts:
+        cleaned = part.strip()
+        if not cleaned.isdigit():
+            raise ValueError(f"malformed gate key {raw_key!r}: expected non-negative integers 'ob,cb,pb'")
+        nums.append(int(cleaned))
+    ob, cb, pb = nums
+    if not (1 <= ob < _ORDER_BUCKETS and 0 <= cb < _COUNT_BUCKETS and 0 <= pb < _PURITY_BUCKETS):
+        raise ValueError(
+            f"gate key {raw_key!r} out of bucket bounds "
+            f"(1..{_ORDER_BUCKETS - 1}, 0..{_COUNT_BUCKETS - 1}, 0..{_PURITY_BUCKETS - 1})"
+        )
+    return ob, cb, pb, f"{ob},{cb},{pb}"
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, val in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        out[key] = val
+    return out
 
 
 def default_gate_weight(
@@ -64,28 +147,8 @@ def default_gate_weight(
 
 
 def _order_bucket_tensor(order: torch.Tensor) -> torch.Tensor:
-    order_i = order.to(torch.long)
-    return torch.where(
-        order_i <= 0,
-        torch.zeros_like(order_i),
-        torch.where(
-            order_i <= 5,
-            order_i,
-            torch.where(
-                order_i <= 6,
-                torch.full_like(order_i, 5),
-                torch.where(
-                    order_i <= 9,
-                    torch.full_like(order_i, 6),
-                    torch.where(
-                        order_i <= 12,
-                        torch.full_like(order_i, 7),
-                        torch.full_like(order_i, 8),
-                    ),
-                ),
-            ),
-        ),
-    )
+    lut = _ORDER_BUCKET_LUT.to(device=order.device)
+    return lut[order.to(torch.long).clamp(0, len(_ORDER_BUCKET_MAP) - 1)]
 
 
 def _count_bucket_tensor(total: torch.Tensor) -> torch.Tensor:
@@ -113,29 +176,34 @@ class GateTable:
     _lookup: torch.Tensor | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if self.max_order < 1:
-            raise ValueError(f"max_order must be >= 1, got {self.max_order}")
-        if not math.isfinite(self.max_weight) or not (0.0 <= self.max_weight < 1.0):
-            raise ValueError(f"max_weight must be finite and in [0.0, 1.0), got {self.max_weight}")
+        max_order = _validate_max_order(self.max_order)
+        max_weight = _validate_max_weight(self.max_weight)
+        object.__setattr__(self, "max_order", max_order)
+        object.__setattr__(self, "max_weight", max_weight)
         if self.gates is not None:
+            if not isinstance(self.gates, dict):
+                raise ValueError(f"gates must be a mapping or None, got {type(self.gates).__name__}")
             normalized: dict[str, float] = {}
             lookup = torch.zeros((_ORDER_BUCKETS, _COUNT_BUCKETS, _PURITY_BUCKETS), dtype=torch.float32)
             for raw_key, raw_val in self.gates.items():
-                val = float(raw_val)
-                if not math.isfinite(val) or not (0.0 <= val < 1.0):
-                    raise ValueError(f"gate weight for {raw_key!r} must be finite and in [0.0, 1.0), got {raw_val!r}")
-                key = str(raw_key)
-                normalized[key] = val
-                parts = key.split(",")
-                if len(parts) == 3:
-                    try:
-                        ob, cb, pb = int(parts[0]), int(parts[1]), int(parts[2])
-                    except ValueError:
-                        continue
-                    if 0 <= ob < _ORDER_BUCKETS and 0 <= cb < _COUNT_BUCKETS and 0 <= pb < _PURITY_BUCKETS:
-                        lookup[ob, cb, pb] = float(min(self.max_weight, max(0.0, val)))
+                ob, cb, pb, canonical = _parse_gate_key(raw_key)
+                if canonical in normalized:
+                    raise ValueError(f"duplicate canonical gate key {canonical!r} (from {raw_key!r})")
+                val = _validate_max_weight(raw_val, name=f"gate weight for {raw_key!r}")
+                normalized[canonical] = val
+                lookup[ob, cb, pb] = float(min(max_weight, val))
             object.__setattr__(self, "gates", normalized)
             object.__setattr__(self, "_lookup", lookup)
+
+    def fingerprint(self) -> str:
+        """Short SHA-256 hex digest of the normalized (max_order, max_weight, gates) configuration."""
+        payload = {
+            "max_order": self.max_order,
+            "max_weight": self.max_weight,
+            "gates": self.gates,
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()[:8]
 
     def weight(self, order: int, total: int, top_count: int) -> float:
         """Scalar mixture weight for a single suffix match."""
@@ -143,8 +211,9 @@ class GateTable:
             return 0.0
         if self.gates is None:
             return default_gate_weight(order, total, top_count, self.max_weight)
-        raw = self.gates.get(gate_key(order, total, top_count), 0.0)
-        return min(self.max_weight, max(0.0, raw))
+        assert self._lookup is not None
+        ob, cb, pb = _gate_buckets(order, total, top_count)
+        return float(self._lookup[ob, cb, pb].item())
 
     def weights_tensor(
         self,
@@ -184,12 +253,15 @@ class GateTable:
         max_weight: float | None = None,
     ) -> "GateTable":
         with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+            data = json.load(f, object_pairs_hook=_reject_duplicate_json_keys)
+        if not isinstance(data, dict):
+            raise ValueError(f"gate table JSON root must be an object, got {type(data).__name__}")
         resolved_order = data.get("max_order", DEFAULT_MAX_ORDER) if max_order is None else max_order
         resolved_weight = data.get("max_weight", DEFAULT_MAX_WEIGHT) if max_weight is None else max_weight
         raw_gates = data.get("gates", None)
-        gates = None if raw_gates is None else {str(k): float(v) for k, v in raw_gates.items()}
-        return cls(max_order=int(resolved_order), max_weight=float(resolved_weight), gates=gates)
+        if raw_gates is not None and not isinstance(raw_gates, dict):
+            raise ValueError(f"gates must be a JSON object or null, got {type(raw_gates).__name__}")
+        return cls(max_order=resolved_order, max_weight=resolved_weight, gates=raw_gates)
 
     def save(self, path: str | Path) -> None:
         dest = Path(path)
@@ -211,8 +283,7 @@ def cache_features(
     max_order: int,
 ) -> torch.Tensor:
     """Normalized 4-feature summary [matched, log1p(order)/log1p(max_order), log1p(total)/4, purity]."""
-    if max_order < 1:
-        raise ValueError(f"max_order must be >= 1, got {max_order}")
+    _validate_max_order(max_order)
     valid = (order > 0) & (total > 0)
     matched = valid.to(torch.float32)
     zeros = torch.zeros(order.shape, dtype=torch.float64, device=order.device)
@@ -252,8 +323,7 @@ class MatchState:
 
     def features(self, max_order: int) -> torch.Tensor:
         """4-element float32 feature vector matching cache_features()."""
-        if max_order < 1:
-            raise ValueError(f"max_order must be >= 1, got {max_order}")
+        _validate_max_order(max_order)
         if self.order <= 0 or self.total <= 0:
             return torch.zeros(CACHE_FEATURES, dtype=torch.float32)
         return torch.tensor(
@@ -271,9 +341,7 @@ class IncrementalSuffixCache:
     """Streaming per-document causal suffix table with exact semantics matching native/context_cache.c."""
 
     def __init__(self, max_order: int = DEFAULT_MAX_ORDER, bos: int = 0) -> None:
-        if max_order < 1:
-            raise ValueError(f"max_order must be >= 1, got {max_order}")
-        self.max_order = int(max_order)
+        self.max_order = _validate_max_order(max_order)
         self.bos = int(bos)
         self._history: list[int] = []
         self._tables: list[dict[tuple[int, ...], list[object]]] = []
@@ -283,8 +351,12 @@ class IncrementalSuffixCache:
         self._history = []
         self._tables = [{} for _ in range(self.max_order + 1)]
 
-    def advance(self, token: int) -> MatchState:
-        """Consume `token` causally and return an immutable snapshot of the longest matching suffix ending at it."""
+    def advance(self, token: int, learn: bool = True) -> MatchState:
+        """Consume `token` causally and return an immutable snapshot of the longest matching suffix ending at it.
+
+        When `learn` is False, transitions into `token` are not inserted into the suffix tables, while `token` still
+        extends the active query suffix (used by post-hoc generation so only prompt transitions are learned).
+        """
         tok = int(token)
         if tok == self.bos:
             self.reset()
@@ -293,21 +365,22 @@ class IncrementalSuffixCache:
 
         hist = self._history
         hist_len = len(hist)
-        ins_max = self.max_order if self.max_order < hist_len else hist_len
-        for k in range(1, ins_max + 1):
-            ctx = tuple(hist[hist_len - k :])
-            table = self._tables[k]
-            entry = table.get(ctx)
-            if entry is None:
-                table[ctx] = [{tok: 1}, 1, 1]
-            else:
-                counts = entry[0]
-                assert isinstance(counts, dict)
-                c = counts.get(tok, 0) + 1
-                counts[tok] = c
-                entry[1] = int(entry[1]) + 1
-                if c > int(entry[2]):
-                    entry[2] = c
+        if learn:
+            ins_max = self.max_order if self.max_order < hist_len else hist_len
+            for k in range(1, ins_max + 1):
+                ctx = tuple(hist[hist_len - k :])
+                table = self._tables[k]
+                entry = table.get(ctx)
+                if entry is None:
+                    table[ctx] = [{tok: 1}, 1, 1]
+                else:
+                    counts = entry[0]
+                    assert isinstance(counts, dict)
+                    c = counts.get(tok, 0) + 1
+                    counts[tok] = c
+                    entry[1] = int(entry[1]) + 1
+                    if c > int(entry[2]):
+                        entry[2] = c
 
         hist.append(tok)
         hist_len += 1
@@ -336,62 +409,6 @@ class IncrementalSuffixCache:
             types=len(counts),
             counts=dict(counts),
         )
-
-
-def scan_reference(
-    idx: torch.Tensor,
-    bos: int,
-    max_order: int = DEFAULT_MAX_ORDER,
-    y: torch.Tensor | None = None,
-    top_k: int = 0,
-):
-    """Pure-Python reference implementation of native.context_cache_scan_targets."""
-    idx_t = idx.detach().to(torch.int64)
-    if idx_t.ndim != 2:
-        raise ValueError(f"idx must be 2D (B, T), got shape {tuple(idx_t.shape)}")
-    B, T = idx_t.shape
-    order = torch.zeros((B, T), dtype=torch.int32)
-    total = torch.zeros((B, T), dtype=torch.int32)
-    top = torch.zeros((B, T), dtype=torch.int32)
-    types = torch.zeros((B, T), dtype=torch.int32)
-    y_grid = None
-    target_prob = None
-    if y is not None:
-        y_t = y.detach().to(torch.int64)
-        if y_t.numel() != B * T:
-            raise ValueError(f"y must have {B * T} elements, got shape {tuple(y_t.shape)}")
-        y_grid = y_t.reshape(B, T)
-        target_prob = torch.zeros((B, T), dtype=torch.float32)
-    cand_toks = torch.zeros((B, T, top_k), dtype=torch.int64) if top_k > 0 else None
-    cand_probs = torch.zeros((B, T, top_k), dtype=torch.float32) if top_k > 0 else None
-
-    if B == 0 or T == 0 or max_order <= 0:
-        return order, total, top, types, target_prob, cand_toks, cand_probs
-
-    idx_rows = idx_t.tolist()
-    y_rows = None if y_grid is None else y_grid.tolist()
-    for b in range(B):
-        cache = IncrementalSuffixCache(max_order=max_order, bos=int(bos))
-        row = idx_rows[b]
-        y_row = None if y_rows is None else y_rows[b]
-        for t, tok in enumerate(row):
-            state = cache.advance(tok)
-            if state.order > 0:
-                order[b, t] = state.order
-                total[b, t] = state.total
-                top[b, t] = state.top_count
-                types[b, t] = state.types
-                if target_prob is not None and y_row is not None:
-                    yt = y_row[t]
-                    if yt >= 0:
-                        cnt = state.counts.get(yt, 0)
-                        if cnt > 0:
-                            target_prob[b, t] = float(cnt / state.total)
-                if cand_toks is not None and cand_probs is not None:
-                    toks, probs = state.top_k(top_k)
-                    cand_toks[b, t] = torch.tensor(toks, dtype=torch.int64)
-                    cand_probs[b, t] = torch.tensor(probs, dtype=torch.float32)
-    return order, total, top, types, target_prob, cand_toks, cand_probs
 
 
 def mix_target_nll(
@@ -430,7 +447,15 @@ def mix_vector_logprobs(
     src = base_logp.detach().to(dtype=torch.float32)
     if src.ndim != 1:
         raise ValueError(f"base_logp must be 1D (vocab,), got shape {tuple(src.shape)}")
+    vocab = src.shape[0]
     w = float(lam)
+    if not math.isfinite(w):
+        raise ValueError(f"lam must be finite, got {lam!r}")
+    for tok, cnt in counts.items():
+        if tok < 0 or tok >= vocab:
+            raise ValueError(f"token id {tok} out of range [0, {vocab})")
+        if cnt < 0:
+            raise ValueError(f"count for token {tok} must be non-negative, got {cnt}")
     if total <= 0 or not counts or not (w > 0.0):
         return src.clone()
     if w > 1.0 - 1e-7:
@@ -438,15 +463,101 @@ def mix_vector_logprobs(
     log_keep = math.log1p(-w)
     log_w = math.log(w)
     inv_total = 1.0 / float(total)
-    vocab = src.shape[0]
     out = (src.to(torch.float64) + log_keep).to(torch.float32)
     for tok, cnt in counts.items():
-        if 0 <= tok < vocab and cnt > 0:
+        if cnt > 0:
             a = float(src[tok].item()) + log_keep
             b_term = log_w + math.log(float(cnt) * inv_total)
             m = a if a > b_term else b_term
             out[tok] = float(m + math.log1p(math.exp(-abs(a - b_term))))
     return out
+
+
+def mix_logprobs_differentiable(
+    idx: torch.Tensor,
+    lam: torch.Tensor,
+    base_logp: torch.Tensor,
+    bos: int,
+    max_order: int = DEFAULT_MAX_ORDER,
+    learn_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Differentiable PyTorch full-vocab log-probability mixing matching native.context_cache_mix_logprobs."""
+    _validate_max_order(max_order)
+    idx_t = idx.detach().to(torch.int64)
+    if idx_t.ndim != 2:
+        raise ValueError(f"idx must be 2D (B, T), got shape {tuple(idx_t.shape)}")
+    B, T = idx_t.shape
+    if lam.shape != (B, T):
+        raise ValueError(f"lam must have shape {(B, T)}, got {tuple(lam.shape)}")
+    if base_logp.ndim != 3 or base_logp.shape[:2] != (B, T):
+        raise ValueError(f"base_logp must have shape ({B}, {T}, V), got {tuple(base_logp.shape)}")
+    vocab = base_logp.shape[2]
+    if B > 0 and T > 0 and vocab <= 0:
+        raise ValueError(f"vocab must be positive, got {vocab}")
+    if idx_t.numel() > 0 and bool(((idx_t < 0) | (idx_t >= vocab)).any()):
+        raise ValueError(f"token id out of range [0, {vocab})")
+
+    mask_rows = None
+    if learn_mask is not None:
+        mask_t = torch.as_tensor(learn_mask)
+        if mask_t.shape != (B, T):
+            raise ValueError(f"learn_mask must have shape {(B, T)}, got {tuple(mask_t.shape)}")
+        mask_rows = mask_t.detach().to(torch.bool).tolist()
+
+    out_dtype = torch.float64 if base_logp.dtype == torch.float64 else torch.float32
+    if B == 0 or T == 0:
+        return base_logp.to(out_dtype)
+
+    cache_prob = torch.zeros((B, T, vocab), dtype=torch.float64, device=base_logp.device)
+    has_match = torch.zeros((B, T), dtype=torch.bool, device=base_logp.device)
+    idx_rows = idx_t.tolist()
+    for b in range(B):
+        cache = IncrementalSuffixCache(max_order=max_order, bos=int(bos))
+        row = idx_rows[b]
+        m_row = None if mask_rows is None else mask_rows[b]
+        for t, tok in enumerate(row):
+            state = cache.advance(tok, learn=True if m_row is None else m_row[t])
+            if state.order > 0 and state.total > 0:
+                has_match[b, t] = True
+                inv_total = 1.0 / float(state.total)
+                for cont_tok, cnt in state.counts.items():
+                    cache_prob[b, t, cont_tok] = float(cnt) * inv_total
+
+    base_d = base_logp.to(torch.float64)
+    lam_d = lam.to(device=base_logp.device, dtype=torch.float64).clamp(min=0.0, max=1.0 - 1e-7)
+    eff_lam = torch.where(has_match, lam_d, torch.zeros_like(lam_d))[..., None]
+    log_base = base_d + torch.log1p(-eff_lam)
+    cache_mass = eff_lam * cache_prob
+    has_cache = cache_mass > 0.0
+    safe_mass = torch.where(has_cache, cache_mass, torch.ones_like(cache_mass))
+    log_cache = torch.log(safe_mass)
+    mixed = torch.where(has_cache, torch.logaddexp(log_base, log_cache), log_base)
+    return mixed.to(out_dtype)
+
+
+def mix_logprobs(
+    idx: torch.Tensor,
+    lam: torch.Tensor,
+    base_logp: torch.Tensor,
+    bos: int,
+    max_order: int = DEFAULT_MAX_ORDER,
+    learn_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Mix base log-probabilities with causal suffix continuations, using PyTorch when gradients are active."""
+    if torch.is_grad_enabled() and (base_logp.requires_grad or lam.requires_grad):
+        return mix_logprobs_differentiable(idx, lam, base_logp, bos, max_order=max_order, learn_mask=learn_mask)
+    return _native_mix_logprobs(idx, lam, base_logp, bos, max_order=max_order, learn_mask=learn_mask)
+
+
+def _learn_mask_from_following(idx: torch.Tensor, following: torch.Tensor | None) -> torch.Tensor | None:
+    if following is None:
+        return None
+    if following.shape != idx.shape:
+        raise ValueError(f"following must have shape {tuple(idx.shape)}, got {tuple(following.shape)}")
+    mask = torch.zeros(idx.shape, dtype=torch.uint8)
+    if idx.shape[1] > 1:
+        mask[:, 1:] = (following[:, :-1] >= 0).to(torch.uint8)
+    return mask
 
 
 class InContextCachePredictor(nn.Module):
@@ -466,20 +577,41 @@ class InContextCachePredictor(nn.Module):
         self.bos = int(bos)
         self.gate_table = GateTable() if gate_table is None else gate_table
         self.max_context = int(max_context)
+        sig = inspect.signature(base.forward)
+        self._base_accepts_following = (
+            "following" in sig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        )
 
-    def forward(self, idx: torch.Tensor, targets: torch.Tensor | None = None, reduction: str = "mean", **kwargs):
+    def forward(
+        self,
+        idx: torch.Tensor,
+        targets: torch.Tensor | None = None,
+        reduction: str = "mean",
+        following: torch.Tensor | None = None,
+        **kwargs,
+    ):
+        learn_mask = _learn_mask_from_following(idx, following)
+        base_kwargs = dict(kwargs)
+        if following is not None and self._base_accepts_following:
+            base_kwargs["following"] = following
+
         if targets is None:
-            base_logp = self.base(idx, **kwargs)
-            order, total, top, _, _, _, _ = context_cache_scan_targets(idx, self.bos, self.gate_table.max_order)
+            base_logp = self.base(idx, **base_kwargs)
+            order, total, top, _, _, _, _ = scan_targets(
+                idx, self.bos, self.gate_table.max_order, learn_mask=learn_mask
+            )
             lam = self.gate_table.weights_tensor(order, total, top)
-            return context_cache_mix_logprobs(idx, lam, base_logp, self.bos, self.gate_table.max_order)
+            return mix_logprobs(
+                idx, lam, base_logp, self.bos, self.gate_table.max_order, learn_mask=learn_mask
+            )
 
         if reduction not in ("none", "sum", "mean"):
             raise ValueError(f"unsupported reduction: {reduction!r}")
         target_grid = targets.view(idx.shape)
-        nll = self.base(idx, target_grid, reduction="none", **kwargs).view(idx.shape)
-        order, total, top, _, target_prob, _, _ = context_cache_scan_targets(
-            idx, self.bos, self.gate_table.max_order, y=target_grid
+        nll = self.base(idx, target_grid, reduction="none", **base_kwargs).view(idx.shape)
+        order, total, top, _, target_prob, _, _ = scan_targets(
+            idx, self.bos, self.gate_table.max_order, y=target_grid, learn_mask=learn_mask
         )
         lam = self.gate_table.weights_tensor(order, total, top)
         valid = target_grid != -1
@@ -511,15 +643,15 @@ def fit_gates(
     grid: Sequence[float] = DEFAULT_FIT_GRID,
 ) -> dict[str, float]:
     """Fit per-gate_key mixture weights minimizing NLL over (key, model_prob, cache_prob) observations."""
-    if not math.isfinite(max_weight) or not (0.0 <= max_weight < 1.0):
-        raise ValueError(f"max_weight must be finite and in [0.0, 1.0), got {max_weight}")
+    max_weight = _validate_max_weight(max_weight)
     candidates = sorted({float(w) for w in grid if math.isfinite(w) and 0.0 <= float(w) <= max_weight and float(w) < 1.0})
     if not candidates:
         candidates = [0.0]
 
     grouped: dict[str, list[tuple[float, float]]] = {}
     for key, model_prob, cache_prob in observations:
-        grouped.setdefault(str(key), []).append((float(model_prob), float(cache_prob)))
+        _, _, _, canonical = _parse_gate_key(str(key))
+        grouped.setdefault(canonical, []).append((float(model_prob), float(cache_prob)))
 
     ws = torch.tensor(candidates, dtype=torch.float64)[:, None]
     fitted: dict[str, float] = {}
