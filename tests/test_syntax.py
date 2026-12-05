@@ -22,7 +22,7 @@ from write import Reader, write
 @pytest.fixture
 def tokenizer():
     pieces = [bytes([byte]) for byte in range(256)]
-    pieces += [b"//", b"/*", b"*/", b"\r\n"] + [b"v" + bytes([byte]) for byte in range(248)]
+    pieces += [b"//", b"/*", b"*/", b"\r\n", b"```"] + [b"v" + bytes([byte]) for byte in range(247)]
     return Tokenizer(tiktoken.Encoding(
         name="syntax-test", pat_str=SPLIT_PATTERN,
         mergeable_ranks={piece: token for token, piece in enumerate(pieces)},
@@ -38,7 +38,7 @@ def test_brackets_quotes_comments_and_indentation_change_the_syntax_state(tokeni
     syntax = SyntaxVocabulary(tokenizer)
 
     def last(data):
-        return syntax.rows(torch.tensor([byte_ids(tokenizer, data)]))[0, -1].item()
+        return tuple(syntax.rows(torch.tensor([byte_ids(tokenizer, data)]))[0, -1].tolist())
 
     assert len({last(b"x ("), last(b"x ["), last(b"x {"), last(b"x")}) == 4
     assert last(b"x ([[{}]])") == last(b"x")
@@ -52,13 +52,75 @@ def test_brackets_quotes_comments_and_indentation_change_the_syntax_state(tokeni
     assert last(b"x // [") == last(b"x // z")
     assert last(b"x # {\r\n") == last(b"\n")
     assert last(b"x # {") != last(b"x")
+    assert last(b"# {") == last(b"# z")
+    assert last(b"x;#{") == last(b"x;#z")
     assert last(b"\n\t") == last(b"\n        ")
     assert len({last(b"x\n"), last(b"\n  "), last(b"\n  x")}) == 3
+
+
+def test_syntax_fields_have_disjoint_embedding_rows(tokenizer):
+    syntax = SyntaxVocabulary(tokenizer)
+    samples = [
+        b"(((((((([[[[[[[[{{{{{{{{",
+        b" " * 33 + b"x",
+        b"/ // line\n/* block */",
+        b"x '''triple''' " + b'"""triple"""',
+        b'x "escaped\\"quote" ' + b"'single' `inline`",
+    ]
+    rows = torch.cat([syntax.rows(torch.tensor([byte_ids(tokenizer, data)]))[0] for data in samples])
+    fields = [set(ids.tolist()) for ids in rows.unbind(dim=-1)]
+    assert [len(ids) for ids in fields] == [8, 8, 8, 32, 2, 9, 4]
+    assert set.union(*fields) == set(range(71))
+
+
+@pytest.mark.parametrize("line", [b"range(n // 2)\n", b"{ color: #fff; }\n"], ids=["python-division", "css-color"])
+def test_unindented_code_recovers_bracket_depth_after_an_ambiguous_comment(tokenizer, line):
+    syntax = SyntaxVocabulary(tokenizer)
+    suffix = byte_ids(tokenizer, b"next({[")
+    prior = byte_ids(tokenizer, line * 3)
+    combined = syntax.rows(torch.tensor([prior + suffix]))
+    assert torch.equal(combined[:, len(prior):], syntax.rows(torch.tensor([suffix])))
+
+
+@pytest.mark.parametrize("line, reference", [(b"(don't)", b"(word)"), (b"${#arr[@]}", b"${arr[@]}")],
+                         ids=["prose-apostrophe", "bash-array-length"])
+def test_apostrophe_and_hash_inside_words_preserve_bracket_closers(tokenizer, line, reference):
+    syntax = SyntaxVocabulary(tokenizer)
+    rows = [syntax.rows(torch.tensor([byte_ids(tokenizer, data)]))[:, -1] for data in (line, reference)]
+    assert torch.equal(*rows)
+
+
+def test_brackets_carry_across_indented_lines_and_unindented_closers(tokenizer):
+    syntax = SyntaxVocabulary(tokenizer)
+
+    def last(data):
+        return syntax.rows(torch.tensor([byte_ids(tokenizer, data)]))[:, -1]
+
+    assert not torch.equal(last(b"(\n  x"), last(b"\n  x"))
+    assert torch.equal(last(b"([\n]"), last(b"("))
+
+
+def test_markdown_fences_leave_the_code_inside_and_after_them_lexically_active(tokenizer):
+    syntax = SyntaxVocabulary(tokenizer)
+
+    def last(data):
+        return syntax.rows(torch.tensor([byte_ids(tokenizer, data)]))[:, -1]
+
+    ticks = b"```"
+    assert torch.equal(last(ticks), last(b"x"))
+    merged = torch.tensor([[tokenizer.encoding.encode_single_token(ticks), ord("[")]])
+    assert torch.equal(syntax.rows(merged), syntax.rows(torch.tensor([byte_ids(tokenizer, ticks + b"[")]))[:, 2:])
+
+    fence = ticks + b"python\n"
+    for code in (b"[", b'["[', b"{ /* [", b"( # ]"):
+        assert torch.equal(last(fence + code), last(code))
+    assert torch.equal(last(fence + b"[x]\n```\n{"), last(b"{"))
 
 
 def test_syntax_uses_only_the_bytes_already_read_and_resets_at_bos_and_row_starts(tokenizer):
     syntax = SyntaxVocabulary(tokenizer)
     data = '  x = ["é\\\"(", /* [ */ {"λ": x}]\r\n\t// )\r\n'.encode()
+    data += b"```python\n[1, 2]\n```\n"
     prefix = [tokenizer.bos, *byte_ids(tokenizer, data)]
     a = torch.tensor([prefix + byte_ids(tokenizer, b' "(')])
     b = torch.tensor([prefix + byte_ids(tokenizer, b"{}\n")])
@@ -201,13 +263,12 @@ def test_syntax_adds_less_than_three_percent_to_a_training_step(tokenizer):
         assert torch.isfinite(loss)
         return wall_time / repetitions, cpu_time / repetitions
 
-    repetitions = 2
     for enabled in (False, True):
-        time_steps(enabled, repetitions)
-    for sample in range(7):
+        time_steps(enabled, 2)
+    for sample in range(9):
         first = bool(sample % 2)
         for enabled in (first, not first):
-            wall_time, cpu_time = time_steps(enabled, repetitions)
+            wall_time, cpu_time = time_steps(enabled, 1)
             wall[enabled].append(wall_time)
             cpu[enabled].append(cpu_time)
     elapsed = perf_counter() - started
@@ -220,6 +281,6 @@ def test_syntax_adds_less_than_three_percent_to_a_training_step(tokenizer):
         paired = [after / before - 1 for before, after in zip(times[False], times[True])]
         overheads[clock] = median(paired)
         print(f"{clock} paired median overhead: {overheads[clock]:+.2%}")
-    print(f"{len(paired)} pairs of {repetitions} steps ({elapsed:.2f} s with warm-up)")
+    print(f"{len(paired)} paired steps ({elapsed:.2f} s with warm-up)")
     assert overheads["wall"] < 0.03
     assert elapsed <= 10

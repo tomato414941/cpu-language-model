@@ -11,13 +11,23 @@ enum Progress {
     NO_PROGRESS, ONE_QUOTE, TWO_QUOTES, ESCAPED,
 };
 
+enum {
+    DEPTH_BUCKETS = 8,
+    INDENT_BUCKETS = 32,
+    INDENT_OFFSET = 3 * DEPTH_BUCKETS,
+    BODY_OFFSET = INDENT_OFFSET + INDENT_BUCKETS,
+    MODE_OFFSET = BODY_OFFSET + 2,
+    PROGRESS_OFFSET = MODE_OFFSET + TRIPLE_DOUBLE + 1,
+    FEATURE_FIELDS = 7,
+};
+
 typedef struct {
     uint32_t depth[3];
     uint8_t indent;
     uint8_t in_body;
     uint8_t mode;
     uint8_t progress;
-    uint8_t after_cr;
+    uint8_t previous;
 } SyntaxState;
 
 size_t syntax_state_size(void) {
@@ -37,7 +47,20 @@ static inline void line(SyntaxState *s, uint8_t c) {
     }
 }
 
+static inline int ascii_word_byte(uint8_t c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static inline int ascii_space(uint8_t c) {
+    return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
 static inline void code(SyntaxState *s, uint8_t c) {
+    // Recover at the next unindented line while allowing a closer to continue the preceding line.
+    if (!s->in_body && !s->indent && c != ' ' && c != '\t' && c != '\r' && c != '\n'
+        && c != ')' && c != ']' && c != '}') {
+        memset(s->depth, 0, sizeof(s->depth));
+    }
     switch (c) {
     case '(': if (s->depth[0] < UINT32_MAX) ++s->depth[0]; break;
     case ')': if (s->depth[0]) --s->depth[0]; break;
@@ -45,11 +68,18 @@ static inline void code(SyntaxState *s, uint8_t c) {
     case ']': if (s->depth[1]) --s->depth[1]; break;
     case '{': if (s->depth[2] < UINT32_MAX) ++s->depth[2]; break;
     case '}': if (s->depth[2]) --s->depth[2]; break;
-    case '#': s->mode = LINE_COMMENT; break;
+    case '#':
+        if (!s->in_body || ascii_space(s->previous) || s->previous == ';') s->mode = LINE_COMMENT;
+        break;
     case '/': s->mode = SLASH; break;
-    case '\'': s->mode = SINGLE; s->progress = ONE_QUOTE; break;
+    case '\'':
+        if (!ascii_word_byte(s->previous)) {
+            s->mode = SINGLE;
+            s->progress = ONE_QUOTE;
+        }
+        break;
     case '"': s->mode = DOUBLE; s->progress = ONE_QUOTE; break;
-    case '`': s->mode = BACKTICK; break;
+    case '`': s->mode = BACKTICK; s->progress = ONE_QUOTE; break;
     }
 }
 
@@ -64,13 +94,13 @@ static inline void quoted(SyntaxState *s, uint8_t c, uint8_t quote, int triple) 
             ++s->progress;
         }
     } else if (!triple && s->progress == TWO_QUOTES) {
-        // Two quotes form an empty string unless the byte after them starts a triple-quoted string.
+        // A third backtick completes a Markdown delimiter. Three single or double quotes open a string.
         s->progress = NO_PROGRESS;
-        if (c == quote) {
-            s->mode = quote == '\'' ? TRIPLE_SINGLE : TRIPLE_DOUBLE;
-        } else {
-            s->mode = CODE;
+        s->mode = CODE;
+        if (c != quote) {
             code(s, c);
+        } else if (quote != '`') {
+            s->mode = quote == '\'' ? TRIPLE_SINGLE : TRIPLE_DOUBLE;
         }
     } else if (!triple && c == quote && s->progress == ONE_QUOTE) {
         s->progress = TWO_QUOTES;
@@ -82,11 +112,10 @@ static inline void quoted(SyntaxState *s, uint8_t c, uint8_t quote, int triple) 
 
 static inline void scan_byte(SyntaxState *s, uint8_t c) {
     // A CRLF pair acts as one line break even when the two bytes are in different tokens.
-    int crlf = s->after_cr && c == '\n';
-    s->after_cr = c == '\r';
-    if (crlf) return;
-
-    line(s, c);
+    if (s->previous == '\r' && c == '\n') {
+        s->previous = c;
+        return;
+    }
     switch (s->mode) {
     case CODE: code(s, c); break;
     case SLASH:
@@ -112,26 +141,24 @@ static inline void scan_byte(SyntaxState *s, uint8_t c) {
     case TRIPLE_SINGLE: quoted(s, c, '\'', 1); break;
     case TRIPLE_DOUBLE: quoted(s, c, '"', 1); break;
     }
+    line(s, c);
+    s->previous = c;
 }
 
-static inline int64_t feature(const SyntaxState *s) {
-    uint32_t row = 0;
-    for (int kind = 0; kind < 3; ++kind) {
-        unsigned depth = s->depth[kind] < 7 ? s->depth[kind] : 7;
-        row |= depth << (3 * kind);
+static inline void features(const SyntaxState *s, int64_t *rows) {
+    for (unsigned kind = 0; kind < 3; ++kind) {
+        unsigned depth = s->depth[kind] < DEPTH_BUCKETS ? s->depth[kind] : DEPTH_BUCKETS - 1;
+        rows[kind] = kind * DEPTH_BUCKETS + depth;
     }
-    unsigned indent = s->indent < 31 ? s->indent : 31;
-    row |= indent << 9 | (unsigned)s->in_body << 14 | (unsigned)s->mode << 15 | (unsigned)s->progress << 19;
-    row ^= row >> 16;
-    row *= UINT32_C(0x7feb352d);
-    row ^= row >> 15;
-    row *= UINT32_C(0x846ca68b);
-    row ^= row >> 16;
-    return row & 511;
+    unsigned indent = s->indent < INDENT_BUCKETS ? s->indent : INDENT_BUCKETS - 1;
+    rows[3] = INDENT_OFFSET + indent;
+    rows[4] = BODY_OFFSET + s->in_body;
+    rows[5] = MODE_OFFSET + s->mode;
+    rows[6] = PROGRESS_OFFSET + s->progress;
 }
 
-int syntax_scan(const int64_t *tokens, size_t batch, size_t length, const uint8_t *pieces,
-                const uint8_t *offsets, size_t vocab, int64_t bos, int64_t *rows, void *stream) {
+int syntax_scan_v2(const int64_t *tokens, size_t batch, size_t length, const uint8_t *pieces,
+                   const uint8_t *offsets, size_t vocab, int64_t bos, int64_t *rows, void *stream) {
     if (!length) return 0;
     for (size_t b = 0; b < batch; ++b) {
         SyntaxState s = {0};
@@ -147,7 +174,8 @@ int syntax_scan(const int64_t *tokens, size_t batch, size_t length, const uint8_
                 memcpy(&end, offsets + (token + 1) * sizeof(end), sizeof(end));
                 for (uint32_t i = start; i < end; ++i) scan_byte(&s, pieces[i]);
             }
-            *rows++ = feature(&s);
+            features(&s, rows);
+            rows += FEATURE_FIELDS;
         }
         if (stream) memcpy(stream, &s, sizeof(s));
     }

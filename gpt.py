@@ -13,7 +13,6 @@ The autoresearch version is in turn adapted from karpathy/autoresearch, itself t
 """
 import itertools
 from dataclasses import dataclass
-from math import gcd
 
 import torch
 import torch.nn as nn
@@ -704,7 +703,7 @@ class GPT(nn.Module):
         self.syntax_embed = None
         if config.code_syntax:
             with torch.random.fork_rng(devices=[]):
-                self.syntax_embed = nn.Embedding(SYNTAX_ROWS, gcd(config.n_embd, 16))
+                self.syntax_embed = nn.Embedding(SYNTAX_ROWS, config.n_embd)
         tabled = len(self.ngrams) or config.match_table or config.index_suggestions
         self.ngram_proj = nn.Linear(table_width, config.n_embd, bias=False) \
             if tabled and table_width != config.n_embd else None
@@ -911,7 +910,8 @@ class GPT(nn.Module):
     def embed(self, idx, pairs_of, syntax_rows=None):
         """The normalized input of the blocks at idx's positions: the token's embedding, its pair's features in the
         pair tables (of `pairs_of`, whose last positions are idx's: the token before each and the token) and the mean
-        of its spelling's byte trigrams. With syntax features, add the row for the bytes read through each token."""
+        of its spelling's byte trigrams. With syntax features, add the sum of the field embeddings for the bytes
+        read through each token."""
         x = self.transformer.wte(idx)
         if self.pairs is not None:
             read = self.pair_ids[pairs_of] if self.config.spelling_groups else pairs_of
@@ -924,9 +924,8 @@ class GPT(nn.Module):
                 if self.syntax_vocab is None:
                     raise RuntimeError("syntax features require model.configure(tokenizer)")
                 syntax_rows = self.syntax_vocab.rows(idx)
-            # One learned offset per channel group keeps the feature and optimizer state small.
-            feature = self.syntax_embed(syntax_rows).unsqueeze(-1)
-            x = (x.unflatten(-1, (feature.size(-2), -1)) + feature).flatten(-2)
+            feature = F.embedding_bag(syntax_rows.flatten(0, 1), self.syntax_embed.weight, mode="sum")
+            x = x + feature.reshape_as(x)
         return norm(x)
 
     def count_hint(self, idx, last=False):
@@ -989,10 +988,8 @@ class GPT(nn.Module):
 
     def steps(self):
         """Whether cached generation supports the configured modules."""
-        needs_history = self.count_embed is not None or self.config.attention_local or self.config.mlp_shift
         return not (len(self.ngrams) or self.match_rows is not None or self.suggested is not None
-                    or self.state_tables is not None or self.memory is not None
-                    or needs_history and not self.config.code_syntax)
+                    or self.state_tables is not None or self.memory is not None)
 
     @torch.no_grad()
     def step(self, token, cache):

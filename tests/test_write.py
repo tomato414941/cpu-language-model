@@ -114,6 +114,10 @@ def hybrid_model(**changes):
         for block in model.transformer.h:
             block.attn.c_proj.weight.normal_(0, 0.1)
             block.mlp.c_proj.weight.normal_(0, 0.1)
+            if getattr(block.attn, "qkv_temporal", None) is not None:
+                block.attn.qkv_temporal[1:].normal_(0, 0.3)
+            if block.mlp.time_mix is not None:
+                block.mlp.time_mix.uniform_(0.15, 0.35)
             if hasattr(block.attn, "average_weights"):
                 block.attn.average_weights.normal_(0, 0.5)
                 block.attn.temporal.normal_(0, 0.5)
@@ -164,13 +168,28 @@ def test_a_predictor_that_cannot_read_a_token_at_a_time_reads_the_row_again():
     assert Reader.of(OnlineMixture(Mixture(model, [], Gate(32, [])), 0.3, sharpness=(5.0,))) is None
 
 
+def test_hybrid_pairs_with_temporal_layers_predicts_the_same_with_cached_generation():
+    model = hybrid_model(mixers="MAMA", attention_local=True, mlp_shift=True, mlp_norm=True)
+    row = corpus()[40:70]
+    reader = Reader.of(model)
+    assert reader is not None
+    with torch.no_grad():
+        whole = model(torch.tensor([row]))[0]
+    cached = torch.stack([reader.next(token) for token in row])
+    torch.testing.assert_close(cached, whole, atol=1e-5, rtol=0)
+
+
 @pytest.mark.parametrize("changes", [dict(mlp_blocks=8, mlp_active=2),
                                      dict(mlp_blocks=8, mlp_active=2, mlp_shift=True, mlp_norm=True)],
-                         ids=["reading-a-token-at-a-time", "reading-the-row-again"])
+                         ids=["plain", "shifted"])
 def test_a_model_with_hashed_mlps_writes_what_reading_the_row_whole_predicts(changes):
     model = hybrid_model(**changes)
-    assert (Reader.of(model) is not None) == ("mlp_shift" not in changes)
     prompt = corpus()[5:25]
+    reader = Reader.of(model)
+    assert reader is not None
+    with torch.no_grad():
+        whole = model(torch.tensor([prompt]))[0]
+    torch.testing.assert_close(torch.stack([reader.next(token) for token in prompt]), whole, atol=1e-5, rtol=0)
     written = list(write(model, prompt, 20, temperature=0))
     read = list(prompt)
     for token in written:

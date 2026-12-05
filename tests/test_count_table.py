@@ -163,7 +163,6 @@ def test_gpt_with_count_table_trains_updates_gates_and_requires_attached_table(t
                           train_length=16, head_group=16, count_table=True))
     model.init_weights()
 
-    assert not model.steps()
     assert torch.allclose(model.count_gates.detach(), torch.tensor([0.1, 0.1, 0.1]))
     assert "count_embed.weight" in model.state_dict() and "count_gates" in model.state_dict()
     assert all("count." not in name for name in model.state_dict())
@@ -206,6 +205,14 @@ def test_gpt_with_count_table_trains_updates_gates_and_requires_attached_table(t
     assert model(x[:, :-1], x[:, 1:]).item() < first_loss - 0.3
     assert not torch.equal(model.count_gates.detach(), gates_before)
     assert not torch.equal(model.count_embed.weight.detach(), embed_before)
+
+    model.eval()
+    with torch.no_grad():
+        whole = model(x)
+        for row, expected in zip(x, whole):
+            cache = {}
+            cached = torch.stack([model.step(token, cache)[0] for token in row.tolist()])
+            torch.testing.assert_close(cached, expected, atol=1e-5, rtol=0)
 
 
 @pytest.mark.parametrize("shared", [False, True], ids=["cooled", "averaged"])
