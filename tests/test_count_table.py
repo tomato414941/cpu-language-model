@@ -288,7 +288,8 @@ def test_build_from_sources_applies_mix_weights_and_skip_tokens(tmp_path, monkey
 
     out = tmp_path / "built_from_mix"
     # Repeated source entries in an interleaved mix merge weights instead of reading the same source twice.
-    assert count_table.parse_mix(["src_a:1", "src_b:1", "src_a:2", "src_b:2"]) == [("src_a", 3), ("src_b", 3)]
+    assert count_table.parse_mix(["src_a:1", "src_b:1", "src_a:2", "src_b:2"]) == [("src_a", 3, 0), ("src_b", 3, 0)]
+    assert count_table.parse_mix(["src_a:2:10", "src_b:1:5"]) == [("src_a", 2, 10), ("src_b", 1, 5)]
     # Each encoded doc with BOS has 5 tokens; skipping 100 total (50 per source = 10 docs each) skips all "a"/"c" docs.
     manifest = count_table.build(out, data=str(tmp_path), mix=["src_a:1", "src_b:1", "src_a:1", "src_b:1"],
                                  tokens=100, skip_tokens=100, floor=4, parts=2, workers=1, encode_batch=4)
@@ -304,6 +305,20 @@ def test_build_from_sources_applies_mix_weights_and_skip_tokens(tmp_path, monkey
     t_b, w_b = table.candidates(torch.tensor([[0, 20, 21]], dtype=torch.int64))
     assert (w_a[0, 2, table.k :] == 0).all()
     assert int(t_b[0, 2, 3 * table.k]) == 22 and float(w_b[0, 2, 3 * table.k]) > 0
+
+    # Per-source document skip (source:weight:skip_docs) skips exact documents before tokenization.
+    encoded_calls = []
+    orig_encode = FakeTokenizer.encode
+    monkeypatch.setattr(FakeTokenizer, "encode", lambda self, texts, bos=False: (encoded_calls.extend(texts), orig_encode(self, texts, bos=bos))[1])
+    out_doc_skip = tmp_path / "built_from_doc_skip"
+    m_doc = count_table.build(out_doc_skip, data=str(tmp_path), mix=["src_a:1:10", "src_b:1:10"],
+                              tokens=100, skip_tokens=0, floor=4, parts=2, workers=1, encode_batch=4)
+    assert m_doc["sources"]["src_a"]["skipped_documents"] == 10
+    assert m_doc["sources"]["src_b"]["skipped_documents"] == 10
+    assert m_doc["sources"]["src_a"]["skipped_tokens"] == 0
+    assert "a" not in encoded_calls and "c" not in encoded_calls
+    with pytest.raises(ValueError, match="exhausted"):
+        count_table.build(tmp_path / "too_far", data=str(tmp_path), mix=["src_a:1:25"], tokens=100, floor=4, parts=2, workers=1)
 
 
 def test_count_table_spread_across_worker_threads_matches_sequential(tmp_path):

@@ -381,15 +381,25 @@ class CountTable:
 
 
 def parse_mix(entries):
-    """Parse ['fineweb-edu:2', 'common-pile'] into [('fineweb-edu', 2), ('common-pile', 1)], merging repeated sources."""
+    """Parse ['fineweb-edu:2:500000', 'common-pile:1'] into [('fineweb-edu', 2, 500000), ('common-pile', 1, 0)].
+    Repeated source entries sum their weights and must agree on skip_docs (if specified more than once)."""
     weights = {}
+    skips = {}
     for entry in entries:
-        name, _, weight = entry.partition(":")
-        w = int(weight or 1)
+        parts = entry.split(":")
+        if len(parts) > 3:
+            raise ValueError(f"invalid mix entry: {entry!r}")
+        name = parts[0]
+        w = int(parts[1] or 1) if len(parts) >= 2 else 1
+        s = parse_count(parts[2]) if len(parts) == 3 and parts[2] != "" else None
         if not name or w < 1:
             raise ValueError(f"invalid mix entry: {entry!r}")
+        if s is not None:
+            if name in skips and skips[name] != s:
+                raise ValueError(f"conflicting skip_docs for {name!r}: {skips[name]} vs {s}")
+            skips[name] = s
         weights[name] = weights.get(name, 0) + w
-    return list(weights.items())
+    return [(name, weight, skips.get(name, 0)) for name, weight in weights.items()]
 
 
 def parse_count(text):
@@ -427,7 +437,7 @@ def build(output, data, mix, tokens, skip_tokens=0, floor=4, k=K, parts=16, chun
     if tokenizer.vocab > MAX_VOCAB:
         raise ValueError(f"tokenizer vocab {tokenizer.vocab} exceeds {MAX_VOCAB}")
 
-    weights = [w for _, w in sources]
+    weights = [w for _, w, _ in sources]
     take_targets = _apportion(tokens, weights)
     skip_targets = _apportion(skip_tokens, weights)
 
@@ -440,9 +450,12 @@ def build(output, data, mix, tokens, skip_tokens=0, floor=4, k=K, parts=16, chun
         source_stats = {}
         began = time.time()
         overlap_workers = workers if workers > 1 else 0
-        for (name, weight), target, skip_target in zip(sources, take_targets, skip_targets):
+        for (name, weight, skip_docs), target, skip_target in zip(sources, take_targets, skip_targets):
             skipped_docs = skipped_toks = used_docs = used_toks = 0
             texts = source(data, name, skip=0, workers=overlap_workers).once()
+            if skip_docs > 0:
+                for _ in itertools.islice(texts, skip_docs):
+                    skipped_docs += 1
             done_source = target == 0
             while not done_source:
                 chunk_texts = list(itertools.islice(texts, encode_batch))
@@ -465,6 +478,10 @@ def build(output, data, mix, tokens, skip_tokens=0, floor=4, k=K, parts=16, chun
                     if used_toks >= target:
                         done_source = True
                         break
+            if target > 0 and used_toks < target:
+                raise ValueError(
+                    f"source {name!r} exhausted after {skipped_docs} skipped docs and {used_toks}/{target} tokens"
+                )
             source_stats[name] = {
                 "weight": weight,
                 "skipped_documents": skipped_docs,
@@ -493,7 +510,7 @@ def main():
     parser.add_argument("output", help="new directory for the COUNT table")
     parser.add_argument("--data", default="data", help="data directory holding tokenizer/ and corpus sources")
     parser.add_argument("--mix", nargs="+", default=["fineweb-edu:2", "finemath-4plus:1", "common-pile:1"],
-                        help="sources and weights (as source:weight)")
+                        help="sources, weights, and optional document skips (as source:weight[:skip_docs])")
     parser.add_argument("--tokens", type=parse_count, required=True, help="total tokens to count (e.g. 50e6)")
     parser.add_argument("--skip-tokens", type=parse_count, default=0,
                         help="tokens to skip per mix before counting so training does not overlap")
