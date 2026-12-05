@@ -176,3 +176,75 @@ def count_lookup(idx, bos, k, keys, tokens, scores, tokens0, scores0, levels):
         out_tokens.data_ptr(), out_weights.data_ptr(),
     )
     return out_tokens, out_weights
+
+
+_native.context_cache_scan_targets.argtypes = [
+    _pointer, _pointer, _int, _int, _int64, _int, _int,
+    _pointer, _pointer, _pointer, _pointer,
+    _pointer, _pointer, _pointer,
+]
+_native.context_cache_scan_targets.restype = None
+
+_native.context_cache_mix_logprobs.argtypes = [
+    _pointer, _pointer, _pointer, _int, _int, _int, _int64, _int, _pointer,
+]
+_native.context_cache_mix_logprobs.restype = None
+
+
+def context_cache_scan_targets(idx, bos, max_order=16, y=None, top_k=0):
+    """Scan causal in-context suffix matches for every position of idx (B, T) (native/context_cache.c).
+    Returns (order, total, top, types, target_prob, cand_toks, cand_probs); target_prob is None when y is None, and
+    cand_toks/cand_probs are None when top_k <= 0."""
+    idx = _tokens(idx)
+    if idx.ndim != 2:
+        raise ValueError(f"idx must be 2D (B, T), got shape {tuple(idx.shape)}")
+    B, T = idx.shape
+    order = torch.empty((B, T), dtype=torch.int32)
+    total = torch.empty((B, T), dtype=torch.int32)
+    top = torch.empty((B, T), dtype=torch.int32)
+    types = torch.empty((B, T), dtype=torch.int32)
+    if y is not None:
+        y = _tokens(y)
+        if y.numel() != B * T:
+            raise ValueError(f"y must have {B * T} elements, got shape {tuple(y.shape)}")
+        y = y.reshape(B, T)
+        target_prob = torch.empty((B, T), dtype=torch.float32)
+        y_ptr, tp_ptr = y.data_ptr(), target_prob.data_ptr()
+    else:
+        target_prob = None
+        y_ptr, tp_ptr = None, None
+    if top_k > 0:
+        cand_toks = torch.empty((B, T, top_k), dtype=torch.int64)
+        cand_probs = torch.empty((B, T, top_k), dtype=torch.float32)
+        ct_ptr, cp_ptr = cand_toks.data_ptr(), cand_probs.data_ptr()
+    else:
+        cand_toks, cand_probs = None, None
+        ct_ptr, cp_ptr = None, None
+    _native.context_cache_scan_targets(
+        idx.data_ptr(), y_ptr, B, T, int(bos), int(max_order), int(top_k),
+        order.data_ptr(), total.data_ptr(), top.data_ptr(), types.data_ptr(),
+        tp_ptr, ct_ptr, cp_ptr,
+    )
+    return order, total, top, types, target_prob, cand_toks, cand_probs
+
+
+def context_cache_mix_logprobs(idx, lam, base_logp, bos, max_order=16):
+    """Mix base log-probabilities (B, T, V) with causal in-context suffix continuations weighted by lam (B, T)
+    (native/context_cache.c). Returns a fresh float32 tensor of shape (B, T, V)."""
+    idx = _tokens(idx)
+    if idx.ndim != 2:
+        raise ValueError(f"idx must be 2D (B, T), got shape {tuple(idx.shape)}")
+    B, T = idx.shape
+    lam = lam.detach().contiguous().to(torch.float32)
+    if lam.shape != (B, T):
+        raise ValueError(f"lam must have shape {(B, T)}, got {tuple(lam.shape)}")
+    base_logp = base_logp.detach().contiguous().to(torch.float32)
+    if base_logp.ndim != 3 or base_logp.shape[:2] != (B, T):
+        raise ValueError(f"base_logp must have shape ({B}, {T}, V), got {tuple(base_logp.shape)}")
+    vocab = base_logp.shape[2]
+    out = torch.empty_like(base_logp)
+    _native.context_cache_mix_logprobs(
+        idx.data_ptr(), lam.data_ptr(), base_logp.data_ptr(),
+        B, T, vocab, int(bos), int(max_order), out.data_ptr(),
+    )
+    return out
