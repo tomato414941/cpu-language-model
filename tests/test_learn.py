@@ -328,3 +328,27 @@ def test_the_layer_findings_build_into_the_model_and_a_point_gives_them_back(tmp
     _, loaded, _, _, _ = score.load_point(tmp_path)
     x = torch.randint(0, 512, (1, 30))
     assert torch.allclose(loaded(x), model(x), atol=1e-6)
+
+
+def test_current_commit_prefers_git_over_stamp(tmp_path):
+    import subprocess
+    from learn import current_commit
+
+    assert current_commit(tmp_path) is None
+
+    (tmp_path / "COMMIT").write_text("stale123\n")
+    assert current_commit(tmp_path) == "stale123"
+
+    subprocess.run(["git", "init", str(tmp_path)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "Test"], check=True)
+    (tmp_path / "code.py").write_text("x = 1\n")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "code.py"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-m", "init"], check=True, capture_output=True)
+    sha = subprocess.run(["git", "-C", str(tmp_path), "rev-parse", "--short", "HEAD"],
+                         check=True, capture_output=True, text=True).stdout.strip()
+    assert current_commit(tmp_path) == sha
+
+    (tmp_path / "code.py").write_text("x = 2\n")
+    assert current_commit(tmp_path) == f"{sha}-dirty"
+

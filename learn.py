@@ -44,6 +44,7 @@ import random
 import resource
 import shutil
 import signal
+import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -488,6 +489,22 @@ def parse_mix(entries):
     return mix_
 
 
+def current_commit(root="."):
+    """Return the checkout's short git SHA (+ '-dirty' for tracked edits), falling back to a tarball COMMIT stamp."""
+    head = subprocess.run(["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+                          capture_output=True, text=True, check=False)
+    if head.returncode == 0 and head.stdout.strip():
+        dirty = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"],
+                               capture_output=True, text=True, check=False)
+        suffix = "-dirty" if dirty.returncode == 0 and dirty.stdout.strip() else ""
+        return head.stdout.strip() + suffix
+    stamp = os.path.join(root, "COMMIT")
+    if os.path.exists(stamp):
+        text = open(stamp).read().strip()
+        return text or None
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", default="runs/main")
@@ -673,7 +690,7 @@ def main():
         learning = sum(parameter.numel() for parameter in dense) - sum(value.numel() for _, value in held)
         print(f"only {' '.join(args.only)} learn among the layers: {learning:,} weights", flush=True)
     with open(os.path.join(args.out, "run.json"), "a") as file:
-        commit = open("COMMIT").read().strip() if os.path.exists("COMMIT") else None
+        commit = current_commit()
         cpu = next((line.split(":", 1)[1].strip() for line in open("/proc/cpuinfo") if line.startswith("model name")),
                    platform.processor())
         file.write(json.dumps(dict(started=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), args=vars(args),
