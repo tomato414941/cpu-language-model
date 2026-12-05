@@ -247,9 +247,9 @@ def build(directories, data, takes, skips=None):
 
 
 def restore(directory, kept):
-    """A corpus index made again from one that was kept as its text alone (jobs.py --keep: text.bin.zst and
-    corpus_index.json in the directory `kept`): the text decompressed, its suffix array sorted again, and what it
-    took as the kept one says, without reading its sources."""
+    """A corpus index made again from a kept text archive (text.bin.zst and corpus_index.json in the directory
+    `kept`): the text decompressed, its suffix array sorted again, and what it took as the kept record says, without
+    reading its sources."""
     start = time.time()
     os.makedirs(directory, exist_ok=True)
     subprocess.run(["zstd", "-q", "-d", "-f", os.path.join(kept, "text.bin.zst"), "-o",
@@ -274,8 +274,8 @@ def main():
                         help="where to keep the corpus index; with several, one in each, each of the documents "
                              "after the one before, the sources read once for them all")
     parser.add_argument("--from-kept", default=None, metavar="KEPT",
-                        help="make the corpus index again from the text that a job kept (jobs.py --keep: a directory "
-                             "holding text.bin.zst and corpus_index.json), instead of reading sources")
+                        help="make the corpus index again from a kept text archive (a directory holding text.bin.zst "
+                             "and corpus_index.json), instead of reading sources")
     parser.add_argument("--take", nargs="+", metavar="SOURCE:TOKENS[:DOCUMENTS]",
                         help="how many tokens to index of each source, as fineweb-edu:50e6, and how many of its "
                              "first documents to skip before them, as fineweb-edu:50e6:200000")
