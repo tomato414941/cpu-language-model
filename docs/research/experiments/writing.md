@@ -44,6 +44,7 @@ Each later model was scored in the form that writes with an index of four source
 | width 384, 10 layers | 64 | 8-vCPU server | 600M | 1.465, 1.470 | width 384, 8 layers, 64 hours | +0.37%, +0.37% |
 | width 448, 8 layers | 64 | 8-vCPU server | 580M | 1.472, 1.478 | width 384, 8 layers, 64 hours | -0.13%, -0.22% |
 | width 384, 8 layers | 128 | 4-vCPU VPS | 1,657M | 1.452, 1.458 | the same model at 64 hours | +1.28%, +1.22% |
+| width 384, 10 layers | 128 | 4-vCPU VPS | 1,225M | 1.444, 1.449 | width 384, 8 layers, 128 hours | +0.66%, +0.81% |
 
 - With the index of FineWeb-Edu alone, the 16-hour model scores 1.576 and 1.584 bits per byte.
 - The four-source index adds 2.11% (1.97% on the reserve) to the 32-hour model of width 256 with 4 layers alone.
@@ -53,6 +54,7 @@ Each later model was scored in the form that writes with an index of four source
 - 6 layers at 64 hours are a little behind 8 layers (-0.16%, -0.26%) and width 320 (-0.20%, -0.28%) of 32 hours.
 - Width 384 with 8 layers at 32 hours is also better than width 320 with 6 layers (+2.28%, +2.24%), in every category.
 - Width 384 with 10 layers at 32 hours is worse than 8 layers in nonstem_qa and news.
+- Width 384 with 10 layers at 128 hours is better than 8 layers in every evaluated category, most in math (+1.7%, +1.6% on the reserve) and code (+1.2%, +1.0%).
 
 ## How fast it writes
 

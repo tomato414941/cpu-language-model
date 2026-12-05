@@ -113,6 +113,20 @@ The three models of the 32-hour table learned for 64 hours, three at once on one
 
 Each model gains 1.8% to 2.05% alone on its run of 32 hours ([training-length](training-length.md)). Width 384 with 8 layers of 64 hours is better than 6 layers at width 256 of 64 hours by 4.22% alone and 3.88% with the caches (4.33% and 3.91% on the reserve). It is better in every category, most in code (+9.1%) and math (+6.9%), though it read 733M tokens against their 1,085M.
 
+## At 128 hours
+
+Width 384 with 10 layers learned for 128 hours on the four processors of the same 4-vCPU OVHcloud VPS as the 8-layer 128-hour run (run from 2026-11-25 to 30, with the same pre-loop-findings recipe, v2x16k and rate 0.25; stopped at 99.09 hours on 2026-11-29 and resumed from its saved state). They are compared with width 384 with 8 layers at 128 hours ([training-length](training-length.md)):
+
+| model | compute a token | tokens | peak memory | with the caches | model alone |
+|---|---|---|---|---|---|
+| width 384, 8 layers | 1 | 1,657M | 4.0 GB | base | base |
+| width 384, 10 layers | 1.24 | 1,225M | 4.4 GB | +0.62% | +0.67% |
+
+- The reserve gives a slightly larger gain: +0.72% with the caches and +0.78% for the model alone.
+- In the form that writes (with the four-source corpus index), 10 layers gain +0.66% on the selection and +0.81% on the reserve ([writing](writing.md)).
+- The model alone with 10 layers gains most in math (+1.7%, +1.5% on the reserve) and code (+1.3%, +1.0%), gains in nonstem_qa (+0.9%, +1.2%), gen_qa (+0.4%, +1.4%) and Paloma's text (+0.5%, +0.5%), and is level in stem_qa (-0.3%, +0.1%).
+- Mixing the 8-layer and 10-layer 128-hour models together with the caches and corpus index gains +1.57% on the selection and +1.65% on the reserve over 8 layers with the caches and index.
+
 ## Findings
 
 - A little more computation a token (1.4 to 1.5 times) gains about 0.2% at 4 hours, where it lost at one hour, and about 1% at 16 hours, though it reads a third fewer tokens. The longer the training, the larger the best model.
@@ -122,6 +136,7 @@ Each model gains 1.8% to 2.05% alone on its run of 32 hours ([training-length](t
 - At 16 hours, the gains keep growing with the model. Width 384 with 6 layers reads 45% fewer tokens than width 256 and is 1.5% better alone. 8 layers at width 384 gain another 1.2%. Widening from 256 to 384 pays before deepening. Beyond 384, width 512 gains next to nothing at 16 hours, while 8 layers do.
 - At 32 hours, width 384 with 8 layers is 2.2% to 2.5% better than every smaller model of 32 hours, and than 6 layers at width 256 learned twice as long. Beyond it the gains stop. 10 layers add 0.2% to 0.3% for 24% more computation a token, and width 448 loses 0.3% to 0.45%.
 - At 64 hours the order holds. 10 layers add 0.2% to 0.4% at width 384, in other categories than at 32 hours, and width 448 loses 0.1% to 0.25%.
+- At 128 hours on the same machine, 10 layers pull clearly ahead of 8: +0.62% to +0.81% across all three scoring forms on selection and reserve, even though they read 26% fewer tokens (1,225M against 1,657M).
 - Training memory limits the size on the 4 GB machines. Width 384 with 6 layers peaks at 3.3 GB, too close to the 3.4 GB that such a machine leaves free, and 8 layers peak at 3.6 GB.
-- Two runs of the same recipe on two machines differ by about 0.2%. So a gain of that size, such as that of 10 layers on 8 at width 384, is not settled by one pair of runs.
+- Two runs of the same recipe on two machines differ by about 0.2%. At 32 and 64 hours the 0.2% to 0.3% lead of 10 layers over 8 sat near that noise floor; by 128 hours the lead reaches 0.6% to 0.8% and is clear.
 - The memory layers do not pay. They lose 0.5% to 1% at 4 hours and 0.1% to 0.2% at 32 hours, slowing each update and taking 0.8 GB more memory.
