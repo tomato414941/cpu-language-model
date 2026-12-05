@@ -51,6 +51,7 @@ from concurrent.futures import ThreadPoolExecutor
 import olmes_measure
 import torch
 
+from count_table import CountTable
 from corpus_index import suggester
 from corpus_index_server import open_corpus_index
 from gpt import GPT, GPTConfig, SPARSE, TABLES, current_names
@@ -473,7 +474,8 @@ def build(name, vocab, args, bos=0):
                              memory_key_dim=getattr(args, "memory_key_dim", 128),
                              memory_topk=getattr(args, "memory_topk", 8),
                              memory_layer=getattr(args, "memory_layer", 1),
-                             index_suggestions=bool(getattr(args, "index_suggestions", None)), **architecture))
+                             index_suggestions=bool(getattr(args, "index_suggestions", None)),
+                             count_table=bool(getattr(args, "count_table", None)), **architecture))
     # the original's own size knob: width = 64 * depth rounded up to heads of 128 (depth 8: width 512, 4 heads)
     width = -(-64 * args.depth // 128) * 128
     return OriginalGPT(OriginalConfig(sequence_len=EVAL_LENGTH, vocab_size=vocab, n_layer=args.depth,
@@ -553,6 +555,9 @@ def main():
                              "the longest context it holds, by that context's length and the token's share) the "
                              "model reads through a table that starts at zero; it must hold none of the documents "
                              "that the run learns from")
+    parser.add_argument("--count-table", default=None, metavar="DIRECTORY",
+                        help="a precomputed COUNT n-gram table (count_table.py) whose candidate hints are gated "
+                             "into the residual stream; it must hold none of the documents that the run learns from")
     parser.add_argument("--ngram-orders", type=int, nargs="*", default=[])
     parser.add_argument("--ngram-rows", type=int, default=1 << 19)
     parser.add_argument("--ngram-width", type=int, default=0,
@@ -616,6 +621,11 @@ def main():
         model.configure(tokenizer)
     if args.index_suggestions:
         model.suggest = suggester(args.index_suggestions, tokenizer.vocab, tokenizer.bos)
+    if args.count_table:
+        model.count = CountTable(args.count_table)
+        if model.count.bos != tokenizer.bos or model.count.vocab != tokenizer.vocab:
+            raise ValueError(f"COUNT table (vocab={model.count.vocab}, bos={model.count.bos}) "
+                             f"does not match tokenizer (vocab={tokenizer.vocab}, bos={tokenizer.bos})")
     learning = dict(recipe["learning"])
     if "muon-beta2" in findings:
         learning["muon_beta2"] = 0.95
@@ -810,7 +820,8 @@ def main():
         model.eval()  # scoring teaches the model nothing: its state tables' keys stay where they are
         predictor = Mixture(model, parts, gate) if parts else model
         save_scored(point, model, parts, gate, shared=live is not None, kind=args.model, hours=hours,
-                    cooldown=args.cooldown, index_suggestions=args.index_suggestions, findings=findings)
+                    cooldown=args.cooldown, index_suggestions=args.index_suggestions,
+                    count_table=args.count_table, findings=findings)
         result = {}
         if not args.points_only:
             # one file of task scores per predictor, holding its BPB tasks and its accuracy tasks alike

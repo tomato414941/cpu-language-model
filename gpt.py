@@ -60,6 +60,7 @@ class GPTConfig:
     memory_topk: int = 8       # the rows that each token reads
     memory_layer: int = 1      # the block after which the memory adds what it read
     index_suggestions: bool = False  # a table of what a corpus index suggests next (model.suggest), added to the input
+    count_table: bool = False        # precomputed COUNT n-gram table hints (model.count), gated into the residual stream
     # what cpu-language-model-autoresearch found after dfc078c (learn.py's FINDINGS), each off unless asked
     attention_local: bool = False  # each query, key and value channel mixed with its two earlier positions' (1b14440)
     attention_norm: bool = False   # the attention's output normalized before its projection (18e5029)
@@ -603,6 +604,11 @@ class GPT(nn.Module):
         self.suggested = (nn.Embedding(config.vocab_size * SUGGESTION_LENGTHS * SUGGESTION_SHARES, table_width,
                                        sparse=True) if config.index_suggestions else None)
         self.suggest = None
+        # Precomputed COUNT n-gram table (count_table.py): external lookup (model.count, not in state_dict) whose
+        # candidate embeddings are weighted-summed, normalized, and gated into the residual stream at three depths.
+        self.count_embed = nn.Embedding(config.vocab_size, config.n_embd) if config.count_table else None
+        self.count_gates = nn.Parameter(torch.tensor([0.1, 0.1, 0.1])) if config.count_table else None
+        self.count = None
         tabled = len(self.ngrams) or config.match_table or config.index_suggestions
         self.ngram_proj = nn.Linear(table_width, config.n_embd, bias=False) \
             if tabled and table_width != config.n_embd else None
@@ -666,6 +672,9 @@ class GPT(nn.Module):
             torch.nn.init.zeros_(self.match_rows.weight)
         if self.suggested is not None:  # at zero: a model that gains the suggestions predicts as it did
             torch.nn.init.zeros_(self.suggested.weight)
+        if self.count_embed is not None:
+            torch.nn.init.normal_(self.count_embed.weight, mean=0.0, std=0.02)
+            self.count_gates.fill_(0.1)
         if self.state_tables is not None:
             torch.nn.init.zeros_(self.state_tables.rows.weight)
         if self.memory is not None:  # its rows at zero: a model that gains a memory predicts as it did
@@ -694,6 +703,8 @@ class GPT(nn.Module):
                     + (self.spelling.weight.numel() if self.spelling is not None else 0)
                     + (self.match_rows.weight.numel() if self.match_rows is not None else 0)
                     + (self.suggested.weight.numel() if self.suggested is not None else 0)
+                    + (self.count_embed.weight.numel() if self.count_embed is not None else 0)
+                    + (self.count_gates.numel() if self.count_gates is not None else 0)
                     + (self.state_tables.rows.weight.numel() if self.state_tables is not None else 0)
                     + (self.memory.values.weight.numel() if self.memory is not None else 0)
                     + self.resid_lambdas.numel() + self.x0_lambdas.numel()
@@ -724,14 +735,18 @@ class GPT(nn.Module):
             decays.append(self.lm_head.log_slope)
         groups = head + [
             dict(adam, params=list(self.transformer.wte.parameters())
-                 + (list(self.spelling.parameters()) if self.spelling is not None else []), lr=embedding_lr * scale),
+                 + (list(self.spelling.parameters()) if self.spelling is not None else [])
+                 + (list(self.count_embed.parameters()) if self.count_embed is not None else []),
+                 lr=embedding_lr * scale),
             *([dict(adam, kind="sparse_adam", params=[self.pairs.weight], lr=embedding_lr * scale)]
               if self.pairs is not None else []),
             *([dict(adam, kind="sparse_adam", params=[self.memory.values.weight], lr=embedding_lr * scale)]
               if self.memory is not None else []),
             dict(adam, params=list(self.value_embeds.parameters()), lr=embedding_lr * scale),
             dict(adam, params=[self.resid_lambdas] + decays, lr=scalar_lr * 0.01),
-            dict(adam, params=[self.x0_lambdas], lr=scalar_lr, betas=(0.96, 0.95)),
+            dict(adam, params=[self.x0_lambdas]
+                 + ([self.count_gates] if self.count_gates is not None else []),
+                 lr=scalar_lr, betas=(0.96, 0.95)),
         ]
         matrices = [p for name, p in self.transformer.h.named_parameters() if not small_block_weight(name)]
         if self.ngram_proj is not None:
@@ -804,13 +819,30 @@ class GPT(nn.Module):
             added = [self.ngram_proj(sum(added))]
         for rows in added:
             x = x + rows
+        hint = None
+        if self.count_embed is not None:
+            if self.count is None:
+                raise RuntimeError("a model with count_table=True requires a CountTable attached at model.count")
+            with torch.no_grad():
+                toks, wts = self.count.candidates(idx)
+            m = toks.size(-1)
+            offsets = torch.arange(0, B * T * m, m, device=idx.device)
+            rows = F.embedding_bag(toks.reshape(-1), self.count_embed.weight, offsets, mode="sum",
+                                   per_sample_weights=wts.reshape(-1).to(self.count_embed.weight.dtype))
+            hint = norm(rows).view(B, T, -1)
+            x = x + self.count_gates[0] * hint
         x0 = x
+        mid = self.config.n_layer // 2
         for i, block in enumerate(self.transformer.h):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
+            if hint is not None and i == mid:
+                x = x + self.count_gates[1] * hint
             ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
             x = block(x, ve, cos_sin, self.windows[i])
             if self.memory is not None and i == self.config.memory_layer:
                 x = x + self.memory(norm(x))
+        if hint is not None:
+            x = x + self.count_gates[2] * hint
         x = norm(x)
         return x if self.state_tables is None else x + self.state_tables(x)
 
@@ -826,6 +858,7 @@ class GPT(nn.Module):
         than a token and the one before it, no memory, and no channels mixed with earlier positions' (the findings
         attention_local and mlp_shift)."""
         return not (len(self.ngrams) or self.match_rows is not None or self.suggested is not None
+                    or self.count_embed is not None
                     or self.state_tables is not None or self.memory is not None
                     or self.config.attention_local or self.config.mlp_shift)
 

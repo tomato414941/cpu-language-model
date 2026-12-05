@@ -141,6 +141,8 @@ def main():
     parser.add_argument("--corpus-index-lowest", type=int, default=1,
                         help="the lowest order at which a corpus index predicts")
     parser.add_argument("--corpus-index-discount", type=float, default=0.75, help="the corpus indexes' discount")
+    parser.add_argument("--count-table", default=None, metavar="DIRECTORY",
+                        help="override the COUNT table directory recorded in the point")
     parser.add_argument("--recompute", action="store_true",
                         help="read the whole row again for each token instead of keeping each position's computation")
     args = parser.parse_args()
@@ -148,7 +150,7 @@ def main():
     _, predictor, _, tokenizer, _ = predictor_of(
         args.point, args.data, [] if args.model_alone else None, args.online, args.continuous_caches,
         args.continuous_cache_prior, args.corpus_indexes, args.corpus_index_prior, args.corpus_index_lowest,
-        args.corpus_index_discount)
+        args.corpus_index_discount, count_table=args.count_table)
     loaded = time.time()
     written = []
     for token in write(predictor, tokenizer.encode([args.prompt], bos=True)[0], args.tokens, args.context,

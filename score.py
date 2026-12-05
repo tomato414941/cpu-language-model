@@ -25,6 +25,7 @@ import time
 import olmes_measure
 import torch
 
+from count_table import CountTable
 from corpus_index import suggester
 from corpus_index_server import open_corpus_index
 from gpt import GPT, GPTConfig
@@ -64,12 +65,12 @@ def point_parts(names, vocab, bos, corpus_indexes=()):
             if name in PARTS or name in given]
 
 
-def load_point(point, data="data", names=None, corpus_indexes=()):
+def load_point(point, data="data", names=None, corpus_indexes=(), count_table=None):
     """A measured point's scored weights as (saved, model, parts, gate, tokenizer), with the parts `names` (all of the
     point's by default; [] for the model alone), their states and the gate's weights. The point's parts that are
     corpus indexes are taken from `corpus_indexes` (point_parts). The model is set to predict, not to learn: what it
-    reads moves nothing in it. A model that reads a corpus index's suggestions opens the corpus index that it learned
-    with, where the point's run kept it."""
+    reads moves nothing in it. A model that reads a corpus index's suggestions or a COUNT table opens the one it
+    learned with (or `count_table` if overridden)."""
     saved = load_scored(point)
     config = dict(saved["config"])
     if saved["kind"] != "original":
@@ -83,6 +84,14 @@ def load_point(point, data="data", names=None, corpus_indexes=()):
     tokenizer = Tokenizer.load(os.path.join(data, "tokenizer"))
     if config.get("index_suggestions"):
         model.suggest = suggester(saved["index_suggestions"], tokenizer.vocab, tokenizer.bos)
+    if config.get("count_table"):
+        table_path = count_table or saved.get("count_table")
+        if not table_path:
+            raise ValueError("a point with count_table requires a COUNT table directory (--count-table)")
+        model.count = CountTable(table_path)
+        if model.count.bos != tokenizer.bos or model.count.vocab != tokenizer.vocab:
+            raise ValueError(f"COUNT table (vocab={model.count.vocab}, bos={model.count.bos}) "
+                             f"does not match tokenizer (vocab={tokenizer.vocab}, bos={tokenizer.bos})")
     names = saved["parts"] if names is None else [name for name in saved["parts"] if name in names]
     parts = point_parts(names, tokenizer.vocab, tokenizer.bos, corpus_indexes)
     for part in parts:
@@ -94,7 +103,8 @@ def load_point(point, data="data", names=None, corpus_indexes=()):
 
 
 def predictor_of(point, data="data", names=None, online=0.0, continuous_caches=(), continuous_cache_prior=0.1,
-                 corpus_indexes=(), corpus_index_prior=0.05, corpus_index_lowest=1, corpus_index_discount=0.75):
+                 corpus_indexes=(), corpus_index_prior=0.05, corpus_index_lowest=1, corpus_index_discount=0.75,
+                 count_table=None):
     """A measured point's model as score.py scores it and write.py writes with it: with its parts `names` (all of the
     point's by default; [] for the model alone), and, when `online`, `continuous_caches` or corpus indexes that are
     not its parts are asked, those mixed in beside it under the mixing that goes on learning (parts.OnlineMixture).
@@ -103,7 +113,7 @@ def predictor_of(point, data="data", names=None, online=0.0, continuous_caches=(
     tokenizer = Tokenizer.load(os.path.join(data, "tokenizer"))
     opened = [open_corpus_index(entry, tokenizer.vocab, tokenizer.bos, lowest=corpus_index_lowest,
                                 discount=corpus_index_discount) for entry in corpus_indexes]
-    saved, model, parts, gate, tokenizer = load_point(point, data, names, opened)
+    saved, model, parts, gate, tokenizer = load_point(point, data, names, opened, count_table=count_table)
     beside = [corpus_index for corpus_index in opened if corpus_index.name not in [part.name for part in parts]]
     predictor = Mixture(model, parts, gate) if parts else model
     if online or continuous_caches or beside:
@@ -141,11 +151,13 @@ def main():
     parser.add_argument("--corpus-index-lowest", type=int, default=1,
                         help="the lowest order at which a corpus index predicts")
     parser.add_argument("--corpus-index-discount", type=float, default=0.75, help="the corpus indexes' discount")
+    parser.add_argument("--count-table", default=None, metavar="DIRECTORY",
+                        help="override the COUNT table directory recorded in the point")
     args = parser.parse_args()
     saved, predictor, parts, tokenizer, corpus_indexes = predictor_of(
         args.point, args.data, [] if args.model_alone else args.parts, args.online, args.continuous_caches,
         args.continuous_cache_prior, args.corpus_indexes, args.corpus_index_prior, args.corpus_index_lowest,
-        args.corpus_index_discount)
+        args.corpus_index_discount, count_table=args.count_table)
     names, indexed = [part.name for part in parts], {}
     if corpus_indexes:
         indexed = dict(corpus_indexes=[corpus_index.name for corpus_index in corpus_indexes],

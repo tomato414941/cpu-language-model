@@ -141,3 +141,38 @@ def corpus_index_distributions(text, suffixes, first, vocab, x, bos, orders, sam
                                    discounts.data_ptr(), None if base is None else base.data_ptr(), out.data_ptr(),
                                    features.data_ptr())
     return out, features
+
+
+_native.count_lookup.argtypes = [
+    _pointer, _int, _int, _int64, _int, _int,
+    _pointer, _pointer, _pointer, _pointer,
+    _pointer, _pointer, _pointer,
+    _pointer, _pointer,
+]
+_native.count_lookup.restype = None
+
+
+def _data_ptr(array):
+    return array.data_ptr() if isinstance(array, torch.Tensor) else array.ctypes.data
+
+
+def count_lookup(idx, bos, k, keys, tokens, scores, tokens0, scores0, levels):
+    """Look up COUNT n-gram candidates for every position of idx (B, T) across order 0 and orders 1..len(keys)
+    (native/count_lookup.c). Returns (tokens: int64[B, T, (len(keys)+1)*k], weights: float32[B, T, (len(keys)+1)*k])."""
+    idx = _tokens(idx)
+    B, T = idx.shape
+    num_orders = len(keys)
+    total = (num_orders + 1) * k
+    out_tokens = torch.empty((B, T, total), dtype=torch.int64)
+    out_weights = torch.empty((B, T, total), dtype=torch.float32)
+    key_ptrs = (ctypes.c_void_p * num_orders)(*(_data_ptr(arr) for arr in keys))
+    lengths = (ctypes.c_int64 * num_orders)(*(len(arr) for arr in keys))
+    tok_ptrs = (ctypes.c_void_p * num_orders)(*(_data_ptr(arr) for arr in tokens))
+    score_ptrs = (ctypes.c_void_p * num_orders)(*(_data_ptr(arr) for arr in scores))
+    _native.count_lookup(
+        idx.data_ptr(), B, T, bos, k, num_orders,
+        key_ptrs, lengths, tok_ptrs, score_ptrs,
+        _data_ptr(tokens0), _data_ptr(scores0), _data_ptr(levels),
+        out_tokens.data_ptr(), out_weights.data_ptr(),
+    )
+    return out_tokens, out_weights
