@@ -477,6 +477,8 @@ def build(name, vocab, args, bos=0):
                              mlp_blocks=getattr(args, "mlp_blocks", 0), mlp_active=getattr(args, "mlp_active", 1),
                              index_suggestions=bool(getattr(args, "index_suggestions", None)),
                              count_table=bool(getattr(args, "count_table", None)), **architecture))
+    if getattr(args, "mlp_blocks", 0) or getattr(args, "mlp_active", 1) != 1:
+        raise ValueError("--mlp-blocks requires a GPT recipe")
     # the original's own size knob: width = 64 * depth rounded up to heads of 128 (depth 8: width 512, 4 heads)
     width = -(-64 * args.depth // 128) * 128
     return OriginalGPT(OriginalConfig(sequence_len=EVAL_LENGTH, vocab_size=vocab, n_layer=args.depth,
@@ -611,6 +613,8 @@ def main():
                                               for name, recipe in RECIPES.items() if recipe.get("findings")))
     args = parser.parse_args()
     findings = recipe_findings(args.model, args.findings)
+    if args.model == "original" and (args.mlp_blocks or args.mlp_active != 1):
+        parser.error("--mlp-blocks requires a GPT recipe")
     if args.decay_over is not None and args.cooldown:
         parser.error("--decay-over plans the run's own fall; --cooldown cools a copy of a run at its rates")
     os.makedirs(args.out, exist_ok=True)

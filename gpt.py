@@ -286,6 +286,7 @@ class HashedMLP(nn.Module):
 
     def route(self, idx):
         """The blocks that each token of idx uses, (*idx.shape, active): the g-th among the g-th group's."""
+        idx = idx.to(torch.int64)
         per = self.blocks // self.active
         return torch.stack([g * per + _hash32(idx ^ (0x9E3779B1 * (self.layer * self.active + g + 1) & 0xFFFFFFFF))
                             % per for g in range(self.active)], dim=-1)
@@ -294,20 +295,27 @@ class HashedMLP(nn.Module):
         if self.time_mix is not None:  # along the rows as they are, before their tokens are grouped by block
             x = torch.lerp(x, F.pad(x[:, :-1], (0, 0, 1, 0)), self.time_mix)
         flat = x.reshape(-1, x.size(-1))
+        if not len(flat):
+            return x.new_zeros(x.shape)
         blocks = self.route(idx).reshape(-1)            # each token's blocks, one token after another
         tokens = blocks.argsort(stable=True) // self.active   # the token of each (token, block), by block
         counts = torch.bincount(blocks, minlength=self.blocks).tolist()
+        active = [(i, count) for i, count in enumerate(counts) if count]
+        nonempty = [count for _, count in active]
+        fc_weights = self.c_fc.weight.unbind(0)
         hidden = []
-        for weight, rows in zip(self.c_fc.weight.unbind(0), flat.index_select(0, tokens).split(counts)):
-            gate, value = (rows @ weight.T).chunk(2, dim=-1)
+        for (i, _), rows in zip(active, flat.index_select(0, tokens).split(nonempty)):
+            gate, value = (rows @ fc_weights[i].T).chunk(2, dim=-1)
             hidden.append(F.silu(gate) * value)
         hidden = torch.cat(hidden)
         if self.hidden_norm:  # each token's units together, as norm does a dense MLP's
-            squares = flat.new_zeros(len(flat)).index_add(0, tokens, hidden.square().sum(-1))
-            scale = torch.rsqrt(squares / (self.active * hidden.size(-1)) + torch.finfo(hidden.dtype).eps)
-            hidden = hidden * scale.index_select(0, tokens)[:, None]
-        out = torch.cat([rows @ weight.T for weight, rows in zip(self.c_proj.weight.unbind(0), hidden.split(counts))])
-        return flat.new_zeros(flat.shape).index_add(0, tokens, out).view(x.shape)
+            acc = torch.promote_types(hidden.dtype, torch.float32)
+            squares = hidden.new_zeros(len(flat), dtype=acc).index_add(0, tokens, hidden.to(acc).square().sum(-1))
+            scale = torch.rsqrt(squares / (self.active * hidden.size(-1)) + torch.finfo(acc).eps)
+            hidden = hidden * scale.index_select(0, tokens).to(hidden.dtype)[:, None]
+        proj_weights = self.c_proj.weight.unbind(0)
+        out = torch.cat([rows @ proj_weights[i].T for (i, _), rows in zip(active, hidden.split(nonempty))])
+        return out.new_zeros(flat.shape).index_add(0, tokens, out).view(x.shape)
 
 
 def local_mix(x, weights):
@@ -1041,24 +1049,23 @@ class MuonAdamW(torch.optim.Optimizer):
 
     def _step_block_adamw(self, group):
         """AdamW on the blocks (weight[i]) that the batch used, those with a gradient; the others keep their weights
-        and state as they are, as Adam on the rows a batch used keeps a table's other rows."""
+        and state (including their own step counts) as they are."""
         for p in group["params"]:
             if p.grad is None:
                 continue
+            indices = p.grad.flatten(1).ne(0).any(1).nonzero(as_tuple=False).flatten().tolist()
+            if not indices:
+                continue
             state = self.state[p]
             if not state:
-                state["step"] = torch.zeros((), dtype=torch.float32)
+                state["step"] = torch.zeros(p.size(0), dtype=torch.float32)
                 state["exp_avg"] = torch.zeros_like(p)
                 state["exp_avg_sq"] = torch.zeros_like(p)
-            whole = [p, p.grad, state["exp_avg"], state["exp_avg_sq"]]
-            used = p.grad.flatten(1).ne(0).any(1)
-            taken = whole if used.all() else [tensor[used] for tensor in whole]
-            adamw(taken[:1], taken[1:2], taken[2:3], taken[3:4], [], [state["step"]], fused=True, amsgrad=False,
+            adamw([p[i] for i in indices], [p.grad[i] for i in indices],
+                  [state["exp_avg"][i] for i in indices], [state["exp_avg_sq"][i] for i in indices],
+                  [], [state["step"][i] for i in indices], fused=True, amsgrad=False,
                   beta1=group["betas"][0], beta2=group["betas"][1], lr=group["lr"],
                   weight_decay=group["weight_decay"], eps=group["eps"], maximize=False)
-            if taken is not whole:
-                for tensor, part in zip(whole[:1] + whole[2:], taken[:1] + taken[2:]):
-                    tensor[used] = part
 
     def _step_muon(self, group):
         params = group["params"]

@@ -368,6 +368,13 @@ def test_hashed_mlps_build_in_place_of_the_dense_ones_and_a_point_gives_them_bac
     assert loaded.config.mlp_blocks == 8 and torch.allclose(loaded(x), model(x), atol=1e-6)
 
 
+def test_original_recipe_rejects_mlp_blocks():
+    with pytest.raises(ValueError, match="mlp-blocks"):
+        build("original", 512, argparse.Namespace(depth=4, mlp_blocks=8, mlp_active=1))
+    with pytest.raises(ValueError, match="mlp-blocks"):
+        build("original", 512, argparse.Namespace(depth=4, mlp_blocks=0, mlp_active=2))
+
+
 def test_current_commit_prefers_git_over_stamp(tmp_path):
     import subprocess
     from learn import current_commit

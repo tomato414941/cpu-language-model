@@ -232,8 +232,25 @@ def test_a_token_uses_one_block_of_each_group_the_same_wherever_it_occurs_and_ot
     idx = torch.arange(64).repeat(2, 1)
     blocks = HashedMLP(config, 0).route(idx)
     assert blocks.shape == (2, 64, 2) and torch.equal(blocks[0], blocks[1])
+    assert torch.equal(blocks, HashedMLP(config, 0).route(idx.to(torch.int32)))
     assert set(blocks[..., 0].unique().tolist()) == {0, 1, 2, 3} and set(blocks[..., 1].unique().tolist()) == {4, 5, 6, 7}
     assert not torch.equal(blocks, HashedMLP(config, 1).route(idx))
+
+
+@pytest.mark.parametrize("mlp_norm", [False, True])
+def test_hashed_mlp_runs_under_cpu_bfloat16_autocast(mlp_norm):
+    torch.manual_seed(0)
+    config = GPTConfig(n_embd=16, mlp="swiglu", mlp_hidden=12, mlp_blocks=8, mlp_active=2, mlp_norm=mlp_norm)
+    mlp = HashedMLP(config, 0)
+    with torch.no_grad():
+        for parameter in mlp.parameters():
+            parameter.normal_(0, 0.1)
+    x = torch.randn(2, 5, 16, requires_grad=True)
+    idx = torch.tensor([[0, 1, 2, 0, 1], [3, 4, 5, 3, 4]], dtype=torch.int32)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        out = mlp(x, idx)
+        out.sum().backward()
+    assert out.shape == x.shape and torch.isfinite(out).all() and x.grad is not None and torch.isfinite(x.grad).all()
 
 
 def test_a_hashed_mlp_of_one_block_computes_the_dense_mlp():
@@ -292,18 +309,45 @@ def test_hashed_mlps_learn_and_their_blocks_that_a_batch_did_not_use_keep_their_
         update(x)
     assert model(x[:, :-1], x[:, 1:]).item() < first - 0.5
     blocks = [(block.mlp.c_fc.weight, block.mlp.c_proj.weight) for block in model.transformer.h]
-    before = [[(weight.detach().clone(), optimizer.state[weight]["exp_avg"].clone()) for weight in pair]
+    before = [[(weight.detach().clone(), optimizer.state[weight]["exp_avg"].clone(),
+                optimizer.state[weight]["step"].clone()) for weight in pair]
               for pair in blocks]
     other = torch.tensor([[9, 10, 11, 9, 10, 11, 12, 13]])
     update(other)
     for block, pair, was in zip(model.transformer.h, blocks, before):
         used = block.mlp.route(other[:, :-1]).unique()
         unused = torch.tensor([b for b in range(16) if b not in used])
-        for weight, (weight_was, momentum_was) in zip(pair, was):
+        for weight, (weight_was, momentum_was, step_was) in zip(pair, was):
             assert momentum_was[unused].flatten(1).any(1).sum() >= 2   # blocks that the first batch used
             assert torch.equal(weight[unused], weight_was[unused])
             assert torch.equal(optimizer.state[weight]["exp_avg"][unused], momentum_was[unused])
+            assert torch.equal(optimizer.state[weight]["step"][unused], step_was[unused])
+            assert torch.equal(optimizer.state[weight]["step"][used], step_was[used] + 1)
             assert all(not torch.equal(weight[b], weight_was[b]) for b in used)
+
+
+def test_block_adamw_skips_zero_gradients_and_tracks_per_block_step_counts():
+    from gpt import MuonAdamW
+
+    p = torch.nn.Parameter(torch.zeros(4, 3, 2))
+    opt = MuonAdamW([dict(kind="block_adamw", params=[p], lr=0.1, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0)])
+    # A batch with all-zero gradients (such as c_fc on step 1 when c_proj starts at zero) leaves state untouched.
+    p.grad = torch.zeros_like(p)
+    opt.step()
+    assert opt.state[p] == {}
+
+    # Updating block 1 many times does not skew bias correction for block 0's first update.
+    for _ in range(25):
+        p.grad = torch.zeros_like(p)
+        p.grad[1].fill_(1.0)
+        opt.step()
+    assert opt.state[p]["step"].tolist() == [0.0, 25.0, 0.0, 0.0]
+
+    p.grad = torch.zeros_like(p)
+    p.grad[0].fill_(1.0)
+    opt.step()
+    assert opt.state[p]["step"].tolist() == [1.0, 25.0, 0.0, 0.0]
+    assert torch.allclose(p.detach()[0], torch.full((3, 2), -0.1), atol=1e-6)
 
 
 def test_a_model_with_hashed_mlps_and_its_optimizer_go_on_from_a_checkpoint_as_they_would_have(tmp_path):
@@ -318,6 +362,8 @@ def test_a_model_with_hashed_mlps_and_its_optimizer_go_on_from_a_checkpoint_as_t
         optimizer.step()
         model.zero_grad(set_to_none=True)
 
+    # Two updates ensure both c_proj (step 1) and c_fc (step 2) have populated per-block Adam state.
+    update(model, optimizer)
     update(model, optimizer)
     torch.save(dict(model=model.state_dict(), optimizer=optimizer.state_dict()), tmp_path / "checkpoint.pt")
     saved = torch.load(tmp_path / "checkpoint.pt", weights_only=False)
