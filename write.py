@@ -24,28 +24,47 @@ import time
 import torch
 
 from gpt import GPT
+from in_context_cache import (
+    DEFAULT_MAX_ORDER,
+    DEFAULT_MAX_WEIGHT,
+    InContextCachePredictor,
+    IncrementalSuffixCache,
+    mix_vector_logprobs,
+)
 from learn import EVAL_LENGTH
 from parts import Mixture, OnlineMixture, mix
 from score import predictor_of
 
 
+def _uses_online_following(predictor):
+    return isinstance(predictor, OnlineMixture) or (
+        isinstance(predictor, InContextCachePredictor) and isinstance(predictor.base, OnlineMixture)
+    )
+
+
 class Reader:
     """A predictor that reads a row one token at a time (GPT.step), keeping what each position computed for the next,
     and gives what the predictor gives at the last position of the row read whole: a GPT that steps, a Mixture of one
-    without parts, or an OnlineMixture of that with corpus indexes beside it and no continuous caches (Reader.of gives
-    None for any other). A corpus index is asked about the last position alone, with the tokens it reads before it."""
+    without parts, or an OnlineMixture of that with corpus indexes beside it and no continuous caches, optionally
+    wrapped in an InContextCachePredictor (Reader.of gives None for any other). A corpus index is asked about the last
+    position alone, with the tokens it reads before it."""
 
-    def __init__(self, model, online=None):
+    def __init__(self, model, online=None, in_context=None):
         self.model, self.online, self.cache, self.read, self.bias = model, online, {}, [], None
+        self.in_context = in_context
+        self.ic_state = (IncrementalSuffixCache(in_context.gate_table.max_order, in_context.bos)
+                         if in_context is not None else None)
 
     @classmethod
     def of(cls, predictor):
-        online = predictor if isinstance(predictor, OnlineMixture) else None
-        mixture = online.mixture if online is not None else predictor
+        in_context = predictor if isinstance(predictor, InContextCachePredictor) else None
+        inner = in_context.base if in_context is not None else predictor
+        online = inner if isinstance(inner, OnlineMixture) else None
+        mixture = online.mixture if online is not None else inner
         model = mixture.model if isinstance(mixture, Mixture) and not mixture.parts else mixture
         if not isinstance(model, GPT) or not model.steps() or (online is not None and online.sharpness):
             return None
-        return cls(model, online)
+        return cls(model, online, in_context)
 
     def next(self, token, following=-1):
         """The log-probabilities (vocab,) of the token after `token`, which is read at the row's next position;
@@ -54,25 +73,31 @@ class Reader:
         self.read.append(token)
         own, hidden = self.model.step(token, self.cache)
         if self.online is None:
-            return own
-        online = self.online
-        log_probs = [own] + [index.log_probs(torch.tensor([self.read[-(getattr(index, "orders", 64) + 1):]]))[0][0, -1]
-                             for index in online.corpus_indexes]
-        if not all(torch.isfinite(lp).all() for lp in log_probs):
-            raise RuntimeError("a part failed: the row is to be read whole")
-        log_weights = online.mixture.gate(hidden.view(1, 1, -1), [], online.mixture.names)[0, 0]
-        priors = [online.corpus_index_prior] * len(online.corpus_indexes)
-        if priors:  # the corpus indexes beside the gate, each at its prior weight
-            beside = torch.tensor([math.log(prior) if prior > 0 else -math.inf for prior in priors])
-            log_weights = torch.cat([log_weights + math.log(1 - sum(priors)), beside])
-        log_weights = log_weights - torch.logsumexp(log_weights, -1)
-        if self.bias is None:
-            self.bias = torch.zeros(len(log_probs), dtype=torch.float64)
-        weights = torch.log_softmax(log_weights.double() + self.bias, -1)
-        if following >= 0:  # as online_log_weights moves the bias after a position whose next token is known
-            share = torch.softmax(weights + torch.stack([lp[following] for lp in log_probs]).double(), -1)
-            self.bias = self.bias + online.rate * (share - weights.exp())
-        return mix(weights.float().view(1, 1, -1), [lp.view(1, 1, -1) for lp in log_probs])[0, 0]
+            log_probs = own
+        else:
+            online = self.online
+            parts_lp = [own] + [index.log_probs(torch.tensor([self.read[-(getattr(index, "orders", 64) + 1):]]))[0][0, -1]
+                                for index in online.corpus_indexes]
+            if not all(torch.isfinite(lp).all() for lp in parts_lp):
+                raise RuntimeError("a part failed: the row is to be read whole")
+            log_weights = online.mixture.gate(hidden.view(1, 1, -1), [], online.mixture.names)[0, 0]
+            priors = [online.corpus_index_prior] * len(online.corpus_indexes)
+            if priors:  # the corpus indexes beside the gate, each at its prior weight
+                beside = torch.tensor([math.log(prior) if prior > 0 else -math.inf for prior in priors])
+                log_weights = torch.cat([log_weights + math.log(1 - sum(priors)), beside])
+            log_weights = log_weights - torch.logsumexp(log_weights, -1)
+            if self.bias is None:
+                self.bias = torch.zeros(len(parts_lp), dtype=torch.float64)
+            weights = torch.log_softmax(log_weights.double() + self.bias, -1)
+            if following >= 0:  # as online_log_weights moves the bias after a position whose next token is known
+                share = torch.softmax(weights + torch.stack([lp[following] for lp in parts_lp]).double(), -1)
+                self.bias = self.bias + online.rate * (share - weights.exp())
+            log_probs = mix(weights.float().view(1, 1, -1), [lp.view(1, 1, -1) for lp in parts_lp])[0, 0]
+        if self.in_context is not None:
+            state = self.ic_state.advance(token)
+            lam = self.in_context.gate_table.weight(state.order, state.total, state.top_count)
+            log_probs = mix_vector_logprobs(log_probs, lam, state.counts, state.total)
+        return log_probs
 
 
 @torch.no_grad()
@@ -99,7 +124,7 @@ def write(predictor, prompt, tokens, context=EVAL_LENGTH, temperature=1.0, top_k
             unread = []
         if reader is None:
             x = torch.tensor([read[-context:]])
-            if isinstance(predictor, OnlineMixture):
+            if _uses_online_following(predictor):
                 start, following = len(read) - x.shape[1], torch.full_like(x, -1)
                 known = max(0, min(x.shape[1] - 1, given - 1 - start))  # the positions followed by a prompt's token
                 following[0, :known] = x[0, 1:known + 1]
@@ -143,6 +168,16 @@ def main():
     parser.add_argument("--corpus-index-discount", type=float, default=0.75, help="the corpus indexes' discount")
     parser.add_argument("--count-table", default=None, metavar="DIRECTORY",
                         help="override the COUNT table directory recorded in the point")
+    parser.add_argument("--in-context-cache", action="store_true",
+                        help="mix predictions with causal in-context higher-order suffix continuations")
+    parser.add_argument("--in-context-cache-order", type=int, default=None,
+                        help=f"longest in-context suffix length tracked per document (default: {DEFAULT_MAX_ORDER}, "
+                             "or the gates file's value)")
+    parser.add_argument("--in-context-cache-max-weight", type=float, default=None,
+                        help=f"upper bound on the in-context cache mixture weight (default: {DEFAULT_MAX_WEIGHT:g}, "
+                             "or the gates file's value)")
+    parser.add_argument("--in-context-cache-gates", default=None, metavar="FILE",
+                        help="JSON file of fitted in-context cache gate weights (enables --in-context-cache)")
     parser.add_argument("--recompute", action="store_true",
                         help="read the whole row again for each token instead of keeping each position's computation")
     args = parser.parse_args()
@@ -150,7 +185,10 @@ def main():
     _, predictor, _, tokenizer, _ = predictor_of(
         args.point, args.data, [] if args.model_alone else None, args.online, args.continuous_caches,
         args.continuous_cache_prior, args.corpus_indexes, args.corpus_index_prior, args.corpus_index_lowest,
-        args.corpus_index_discount, count_table=args.count_table)
+        args.corpus_index_discount, count_table=args.count_table,
+        in_context_cache=args.in_context_cache, in_context_cache_order=args.in_context_cache_order,
+        in_context_cache_max_weight=args.in_context_cache_max_weight,
+        in_context_cache_gates=args.in_context_cache_gates)
     loaded = time.time()
     written = []
     for token in write(predictor, tokenizer.encode([args.prompt], bos=True)[0], args.tokens, args.context,

@@ -29,6 +29,7 @@ from count_table import CountTable
 from corpus_index import suggester
 from corpus_index_server import open_corpus_index
 from gpt import GPT, GPTConfig
+from in_context_cache import DEFAULT_MAX_ORDER, DEFAULT_MAX_WEIGHT, GateTable, InContextCachePredictor
 from learn import EVAL_LENGTH, load_scored, score, score_rc
 from evaluation import SELECTION
 from original import OriginalConfig, OriginalGPT
@@ -106,10 +107,12 @@ def load_point(point, data="data", names=None, corpus_indexes=(), count_table=No
 
 def predictor_of(point, data="data", names=None, online=0.0, continuous_caches=(), continuous_cache_prior=0.1,
                  corpus_indexes=(), corpus_index_prior=0.05, corpus_index_lowest=1, corpus_index_discount=0.75,
-                 count_table=None):
+                 count_table=None, in_context_cache=False, in_context_cache_order=None,
+                 in_context_cache_max_weight=None, in_context_cache_gates=None):
     """A measured point's model as score.py scores it and write.py writes with it: with its parts `names` (all of the
     point's by default; [] for the model alone), and, when `online`, `continuous_caches` or corpus indexes that are
     not its parts are asked, those mixed in beside it under the mixing that goes on learning (parts.OnlineMixture).
+    When `in_context_cache` or `in_context_cache_gates` is set, wraps the predictor in an InContextCachePredictor.
     `corpus_indexes` are directories, or NAME@HOST:PORT for what a server keeps. (saved, predictor, parts, tokenizer,
     the corpus indexes mixed in beside it)."""
     tokenizer = Tokenizer.load(os.path.join(data, "tokenizer"))
@@ -121,6 +124,26 @@ def predictor_of(point, data="data", names=None, online=0.0, continuous_caches=(
     if online or continuous_caches or beside:
         predictor = OnlineMixture(Mixture(model, parts, gate), online, continuous_caches, continuous_cache_prior,
                                   corpus_indexes=beside, corpus_index_prior=corpus_index_prior)
+    if in_context_cache or in_context_cache_gates:
+        if getattr(model.config, "in_context_cache", False):
+            raise ValueError("point already has built-in in_context_cache; omit --in-context-cache to avoid double-mixing")
+        if in_context_cache_gates:
+            gate_table = GateTable.load(
+                in_context_cache_gates,
+                max_order=in_context_cache_order,
+                max_weight=in_context_cache_max_weight,
+            )
+        else:
+            gate_table = GateTable(
+                max_order=DEFAULT_MAX_ORDER if in_context_cache_order is None else in_context_cache_order,
+                max_weight=DEFAULT_MAX_WEIGHT if in_context_cache_max_weight is None else in_context_cache_max_weight,
+            )
+        predictor = InContextCachePredictor(
+            predictor,
+            bos=tokenizer.bos,
+            gate_table=gate_table,
+            max_context=model.config.sequence_len,
+        ).eval()
     return saved, predictor, parts, tokenizer, beside
 
 
@@ -155,16 +178,40 @@ def main():
     parser.add_argument("--corpus-index-discount", type=float, default=0.75, help="the corpus indexes' discount")
     parser.add_argument("--count-table", default=None, metavar="DIRECTORY",
                         help="override the COUNT table directory recorded in the point")
+    parser.add_argument("--in-context-cache", action="store_true",
+                        help="mix predictions with causal in-context higher-order suffix continuations")
+    parser.add_argument("--in-context-cache-order", type=int, default=None,
+                        help=f"longest in-context suffix length tracked per document (default: {DEFAULT_MAX_ORDER}, "
+                             "or the gates file's value)")
+    parser.add_argument("--in-context-cache-max-weight", type=float, default=None,
+                        help=f"upper bound on the in-context cache mixture weight (default: {DEFAULT_MAX_WEIGHT:g}, "
+                             "or the gates file's value)")
+    parser.add_argument("--in-context-cache-gates", default=None, metavar="FILE",
+                        help="JSON file of fitted in-context cache gate weights (enables --in-context-cache)")
     args = parser.parse_args()
     saved, predictor, parts, tokenizer, corpus_indexes = predictor_of(
         args.point, args.data, [] if args.model_alone else args.parts, args.online, args.continuous_caches,
         args.continuous_cache_prior, args.corpus_indexes, args.corpus_index_prior, args.corpus_index_lowest,
-        args.corpus_index_discount, count_table=args.count_table)
+        args.corpus_index_discount, count_table=args.count_table,
+        in_context_cache=args.in_context_cache, in_context_cache_order=args.in_context_cache_order,
+        in_context_cache_max_weight=args.in_context_cache_max_weight,
+        in_context_cache_gates=args.in_context_cache_gates)
     names, indexed = [part.name for part in parts], {}
     if corpus_indexes:
         indexed = dict(corpus_indexes=[corpus_index.name for corpus_index in corpus_indexes],
                        corpus_index_prior=args.corpus_index_prior, corpus_index_lowest=args.corpus_index_lowest,
                        corpus_index_discount=args.corpus_index_discount)
+    use_ic_cache = bool(args.in_context_cache or args.in_context_cache_gates)
+    ic_meta, ic_suffix = {}, ""
+    if use_ic_cache:
+        gt = predictor.gate_table
+        ic_meta = dict(in_context_cache=True, in_context_cache_order=gt.max_order,
+                       in_context_cache_max_weight=gt.max_weight)
+        ic_suffix = f"-in-context-cache{gt.max_order}-w{gt.max_weight:g}"
+        if args.in_context_cache_gates:
+            gate_name = os.path.basename(args.in_context_cache_gates)
+            ic_meta["in_context_cache_gates"] = gate_name
+            ic_suffix += f"-{os.path.splitext(gate_name)[0]}"
     caches ="-".join(f"{sharpness:g}" for sharpness in args.continuous_caches)
     online = ((f"-online{args.online:g}" if args.online else "")
               + (f"-continuous-caches{caches}-prior{args.continuous_cache_prior:g}" if args.continuous_caches else "")
@@ -175,7 +222,7 @@ def main():
         bits = text_bits_per_byte(predictor, tokenizer, args.text, args.documents, args.context)
         record = dict(event="text", hours=round(saved["hours"], 3), model=saved["kind"], text=os.path.basename(args.text),
                       documents=args.documents, context=args.context, online=args.online,
-                      continuous_caches=args.continuous_caches, **indexed, bits_per_byte=round(bits, 4),
+                      continuous_caches=args.continuous_caches, **indexed, **ic_meta, bits_per_byte=round(bits, 4),
                       seconds=round(time.time() - start, 1))
         with open(os.path.join(args.point, "scores.jsonl"), "a") as file:
             file.write(json.dumps(record) + "\n")
@@ -186,7 +233,7 @@ def main():
     named = os.path.basename(os.path.normpath(selection))
     # the same file of task scores as learn.py's for the same parts, which holds BPB and accuracy tasks alike
     scores = (named + ("-model-alone" if not parts else "" if names == saved["parts"] else "-" + "-".join(names))
-              + online + ("" if args.context == EVAL_LENGTH else f"-context{args.context}") + ".jsonl")
+              + online + ic_suffix + ("" if args.context == EVAL_LENGTH else f"-context{args.context}") + ".jsonl")
     if args.rc:
         scorer = lambda *a: score_rc(*a, context=args.context)
     else:
@@ -196,7 +243,7 @@ def main():
                   cooldown=saved["cooldown"], selection=named, context=args.context, online=args.online,
                   continuous_caches=args.continuous_caches,
                   **({"continuous_cache_prior": args.continuous_cache_prior} if args.continuous_caches else {}),
-                  **indexed, **result, seconds=round(time.time() - start, 1))
+                  **indexed, **ic_meta, **result, seconds=round(time.time() - start, 1))
     with open(os.path.join(args.point, "scores.jsonl"), "a") as file:
         file.write(json.dumps(record) + "\n")
     print(json.dumps(record), flush=True)

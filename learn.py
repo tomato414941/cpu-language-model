@@ -55,6 +55,7 @@ from count_table import CountTable
 from corpus_index import suggester
 from corpus_index_server import open_corpus_index
 from gpt import GPT, GPTConfig, SPARSE, TABLES, current_names
+from in_context_cache import DEFAULT_MAX_ORDER, DEFAULT_MAX_WEIGHT
 from evaluation import SELECTION
 from olmes import RC_SUITES, SUITES
 from olmes import evaluate as evaluate_olmes
@@ -451,6 +452,7 @@ def next_point(eval_at, every, after):
 
 def build(name, vocab, args, bos=0):
     recipe = RECIPES[name]
+    in_context_cache = bool(getattr(args, "in_context_cache", False))
     if name != "original":
         # heads of 128 dimensions of the model's width (or as wide as the recipe says), one head below that
         heads = max(1, args.width // recipe.get("head_width", 128))
@@ -479,7 +481,12 @@ def build(name, vocab, args, bos=0):
                              deep_loops=getattr(args, "deep_loops", 1),
                              index_suggestions=bool(getattr(args, "index_suggestions", None)),
                              count_table=bool(getattr(args, "count_table", None)),
-                             code_syntax=getattr(args, "code_syntax", False), **architecture))
+                             code_syntax=getattr(args, "code_syntax", False),
+                             in_context_cache=in_context_cache,
+                             in_context_order=getattr(args, "in_context_order", DEFAULT_MAX_ORDER),
+                             in_context_bos=bos,
+                             in_context_max_weight=getattr(args, "in_context_max_weight", DEFAULT_MAX_WEIGHT),
+                             **architecture))
     if getattr(args, "mlp_blocks", 0) or getattr(args, "mlp_active", 1) != 1:
         raise ValueError("--mlp-blocks requires a GPT recipe")
     if getattr(args, "code_syntax", False):
@@ -487,6 +494,8 @@ def build(name, vocab, args, bos=0):
     if (getattr(args, "exit_layer", 0) or getattr(args, "exit_share", 0.5) != 0.5
             or getattr(args, "deep_loops", 1) != 1):
         raise ValueError("--exit-layer, --exit-share and --deep-loops require a GPT recipe")
+    if in_context_cache:
+        raise ValueError("--in-context-cache is supported only for the line's GPT models, not --model original")
     # the original's own size knob: width = 64 * depth rounded up to heads of 128 (depth 8: width 512, 4 heads)
     width = -(-64 * args.depth // 128) * 128
     return OriginalGPT(OriginalConfig(sequence_len=EVAL_LENGTH, vocab_size=vocab, n_layer=args.depth,
@@ -598,6 +607,13 @@ def main():
                              "into the residual stream; it must hold none of the documents that the run learns from")
     parser.add_argument("--code-syntax", action="store_true",
                         help="condition predictions on the brackets, strings, comments and indentation read so far")
+    parser.add_argument("--in-context-cache", action="store_true",
+                        help="enable causal in-context higher-order suffix working memory (residual hint and gated "
+                             "output mixture; in_context_cache.py)")
+    parser.add_argument("--in-context-order", type=int, default=DEFAULT_MAX_ORDER,
+                        help="longest in-context suffix length tracked per document")
+    parser.add_argument("--in-context-max-weight", type=float, default=DEFAULT_MAX_WEIGHT,
+                        help="upper bound on the in-context cache output mixture weight")
     parser.add_argument("--ngram-orders", type=int, nargs="*", default=[])
     parser.add_argument("--ngram-rows", type=int, default=1 << 19)
     parser.add_argument("--ngram-width", type=int, default=0,

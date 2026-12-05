@@ -12,6 +12,7 @@ batch used), and has Muon scale the rows of its momentum to one norm before orth
 The autoresearch version is in turn adapted from karpathy/autoresearch, itself taken from nanochat.
 """
 import itertools
+import math
 from dataclasses import dataclass
 
 import torch
@@ -21,6 +22,17 @@ from torch.optim._functional import sparse_adam
 from torch.optim.adamw import adamw
 
 import spelling
+from in_context_cache import (
+    CACHE_FEATURES,
+    DEFAULT_MAX_ORDER,
+    DEFAULT_MAX_WEIGHT,
+    DEFAULT_TOP_K,
+    IncrementalSuffixCache,
+    cache_features,
+    mix_target_nll,
+    mix_vector_logprobs,
+)
+from native import context_cache_mix_logprobs, context_cache_scan_targets
 from state_tables import StateTables
 from syntax_features import SYNTAX_ROWS, SyntaxVocabulary
 
@@ -71,6 +83,10 @@ class GPTConfig:
     exit_share: float = 0.5    # the share of the tokens that the router lets on, its bias set so after each update
                                # (GPT.balance_exits; 1: all of them, without a router)
     deep_loops: int = 1        # the times that the tokens let on read the blocks after exit_layer, with the same weights
+    in_context_cache: bool = False   # causal in-context higher-order suffix working memory (in_context_cache.py)
+    in_context_order: int = DEFAULT_MAX_ORDER          # longest suffix length tracked per document
+    in_context_bos: int = 0                            # document boundary token resetting the suffix cache
+    in_context_max_weight: float = DEFAULT_MAX_WEIGHT  # upper bound on the output cache mixture weight
     # what cpu-language-model-autoresearch found after dfc078c (learn.py's FINDINGS), each off unless asked
     attention_local: bool = False  # each query, key and value channel mixed with its two earlier positions' (1b14440)
     attention_norm: bool = False   # the attention's output normalized before its projection (18e5029)
@@ -709,6 +725,19 @@ class GPT(nn.Module):
         if config.code_syntax:
             with torch.random.fork_rng(devices=[]):
                 self.syntax_embed = nn.Embedding(SYNTAX_ROWS, config.n_embd)
+        if config.in_context_cache:
+            if config.in_context_order < 1:
+                raise ValueError(f"in_context_order must be >= 1, got {config.in_context_order}")
+            if not math.isfinite(config.in_context_max_weight) or not (0.0 <= config.in_context_max_weight < 1.0):
+                raise ValueError(
+                    f"in_context_max_weight must be finite and in [0.0, 1.0), got {config.in_context_max_weight}"
+                )
+            with torch.random.fork_rng(devices=[]):  # keep RNG alignment with baseline models
+                self.in_context_resid_gates = nn.Parameter(torch.zeros(3))
+                self.in_context_gate = nn.Linear(config.n_embd + CACHE_FEATURES, 1)
+        else:
+            self.in_context_resid_gates = None
+            self.in_context_gate = None
         tabled = len(self.ngrams) or config.match_table or config.index_suggestions
         self.ngram_proj = nn.Linear(table_width, config.n_embd, bias=False) \
             if tabled and table_width != config.n_embd else None
@@ -796,6 +825,10 @@ class GPT(nn.Module):
             self.count_gates.fill_(0.1)
         if self.syntax_embed is not None:
             self.syntax_embed.weight.zero_()
+        if self.in_context_resid_gates is not None:
+            self.in_context_resid_gates.zero_()
+            torch.nn.init.zeros_(self.in_context_gate.weight)
+            torch.nn.init.constant_(self.in_context_gate.bias, -4.0)
         if self.state_tables is not None:
             torch.nn.init.zeros_(self.state_tables.rows.weight)
         if self.memory is not None:  # its rows at zero: a model that gains a memory predicts as it did
@@ -830,6 +863,9 @@ class GPT(nn.Module):
                     + (self.count_embed.weight.numel() if self.count_embed is not None else 0)
                     + (self.count_gates.numel() if self.count_gates is not None else 0)
                     + (self.syntax_embed.weight.numel() if self.syntax_embed is not None else 0)
+                    + (self.in_context_resid_gates.numel() if self.in_context_resid_gates is not None else 0)
+                    + (sum(p.numel() for p in self.in_context_gate.parameters())
+                       if self.in_context_gate is not None else 0)
                     + (self.state_tables.rows.weight.numel() if self.state_tables is not None else 0)
                     + (self.memory.values.weight.numel() if self.memory is not None else 0)
                     + self.resid_lambdas.numel() + self.x0_lambdas.numel()
@@ -873,6 +909,8 @@ class GPT(nn.Module):
             decays.append(self.lm_head.log_slope)
         if self.exit_router is not None:
             decays += [self.exit_router.weight, self.exit_bias]   # the bias has no gradient: balance_exits sets it
+        if self.in_context_gate is not None:
+            decays.extend(self.in_context_gate.parameters())
         groups = head + [
             dict(adam, params=list(self.transformer.wte.parameters())
                  + (list(self.spelling.parameters()) if self.spelling is not None else [])
@@ -886,7 +924,8 @@ class GPT(nn.Module):
             dict(adam, params=list(self.value_embeds.parameters()), lr=embedding_lr * scale),
             dict(adam, params=[self.resid_lambdas] + decays, lr=scalar_lr * 0.01),
             dict(adam, params=[self.x0_lambdas]
-                 + ([self.count_gates] if self.count_gates is not None else []),
+                 + ([self.count_gates] if self.count_gates is not None else [])
+                 + ([self.in_context_resid_gates] if self.in_context_resid_gates is not None else []),
                  lr=scalar_lr, betas=(0.96, 0.95)),
         ]
         # The hashed MLPs' blocks learn by Adam on the blocks a batch used, each element by about the step that Muon
@@ -979,10 +1018,22 @@ class GPT(nn.Module):
                                per_sample_weights=wts.reshape(-1).to(self.count_embed.weight.dtype))
         return norm(rows).view(B, T, -1)
 
-    def states(self, idx):
-        """The final normalized hidden states, (B, T, n_embd), from which the head predicts: with state tables, what
-        they add is in them."""
-        T = idx.size(1)
+    def _in_context_hint(self, cand_toks, cand_probs, matched):
+        """Weighted sum of token embeddings for top-k in-context suffix continuations, zeroed where unmatched."""
+        B, T, m = cand_toks.shape
+        offsets = torch.arange(0, B * T * m, m, device=cand_toks.device)
+        rows = F.embedding_bag(
+            cand_toks.reshape(-1),
+            self.transformer.wte.weight,
+            offsets,
+            mode="sum",
+            per_sample_weights=cand_probs.reshape(-1).to(self.transformer.wte.weight.dtype),
+        )
+        return (norm(rows) * matched.reshape(-1, 1).to(rows.dtype)).view(B, T, -1)
+
+    def _states(self, idx, targets=None):
+        """Final normalized hidden states, (B, T, n_embd), and optional in-context cache scan payload."""
+        B, T = idx.size()
         cos_sin = self.cos[:, :T], self.sin[:, :T]
         x = self.embed(idx, idx)
         added = [table(ngram_rows(idx, order, self.config.ngram_rows, self.config.vocab_size))
@@ -1002,29 +1053,50 @@ class GPT(nn.Module):
         hint = self.count_hint(idx) if self.count_embed is not None else None
         if hint is not None:
             x = x + self.count_gates[0] * hint
+        ic_hint = None
+        ic_payload = None
+        if self.in_context_resid_gates is not None:
+            with torch.no_grad():
+                order, total, top, _, target_prob, cand_toks, cand_probs = context_cache_scan_targets(
+                    idx, self.config.in_context_bos, self.config.in_context_order, y=targets, top_k=DEFAULT_TOP_K
+                )
+                ic_feats = cache_features(order, total, top, self.config.in_context_order)
+            ic_hint = self._in_context_hint(cand_toks, cand_probs, order > 0)
+            ic_payload = (order, ic_feats, target_prob)
+            x = x + self.in_context_resid_gates[0] * ic_hint
         x0 = x
         mid = self.config.n_layer // 2
         for i, block in enumerate(self.transformer.h[:self.config.exit_layer or self.config.n_layer]):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
             if hint is not None and i == mid:
                 x = x + self.count_gates[1] * hint
+            if ic_hint is not None and i == mid:
+                x = x + self.in_context_resid_gates[1] * ic_hint
             ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
             x = block(x, ve, cos_sin, self.windows[i], idx)
             if self.memory is not None and i == self.config.memory_layer:
                 x = x + self.memory(norm(x))
         if self.config.exit_layer:
-            x = self.deep(x, x0, idx, hint)
+            x = self.deep(x, x0, idx, hint, ic_hint)
         if hint is not None:
             x = x + self.count_gates[2] * hint
+        if ic_hint is not None:
+            x = x + self.in_context_resid_gates[2] * ic_hint
         x = norm(x)
-        return x if self.state_tables is None else x + self.state_tables(x)
+        x = x if self.state_tables is None else x + self.state_tables(x)
+        return x, ic_payload
+
+    def states(self, idx):
+        """The final normalized hidden states, (B, T, n_embd), from which the head predicts: with state tables, what
+        they add is in them."""
+        return self._states(idx)[0]
 
     def exit_scores(self, x):
         """The router's logit at each position of x (B, T, C), from that position's state alone and without its bias:
         above minus the bias, the token goes on through the blocks after exit_layer."""
         return self.exit_router(norm(x)).squeeze(-1)
 
-    def deep(self, x, x0, idx, hint):
+    def deep(self, x, x0, idx, hint, ic_hint=None):
         """x (B, T, C) after the blocks after exit_layer: each row's tokens that go on, in their order, read those
         blocks deep_loops times as a row of their own, at positions 0, 1, ... of it, and the others keep x."""
         B, T, _ = x.shape
@@ -1047,6 +1119,7 @@ class GPT(nn.Module):
         start, h0 = x[rows, order].masked_fill(pad, 0.0), x0[rows, order].masked_fill(pad, 0.0)
         deep_idx = idx[rows, order].masked_fill(~real, 0)
         deep_hint = hint[rows, order].masked_fill(pad, 0.0) if hint is not None else None
+        deep_ic_hint = ic_hint[rows, order].masked_fill(pad, 0.0) if ic_hint is not None else None
         cos_sin = self.cos[:, :width], self.sin[:, :width]
         h, mid = start, self.config.n_layer // 2
         for loop in range(self.config.deep_loops):
@@ -1054,6 +1127,8 @@ class GPT(nn.Module):
                 h = self.resid_lambdas[i] * h + self.x0_lambdas[i] * h0
                 if deep_hint is not None and i == mid and loop == 0:
                     h = h + self.count_gates[1] * deep_hint
+                if deep_ic_hint is not None and i == mid and loop == 0:
+                    h = h + self.in_context_resid_gates[1] * deep_ic_hint
                 ve = self.value_embeds[str(i)](deep_idx).masked_fill(pad, 0.0) if str(i) in self.value_embeds else None
                 h = self.transformer.h[i](h, ve, cos_sin, self.windows[i], deep_idx)
         out = h
@@ -1084,9 +1159,45 @@ class GPT(nn.Module):
     def forward(self, idx, targets=None, reduction="mean", hidden=False):
         """Log-probabilities of every next token (no targets) or the loss of the targets; with hidden, also the final
         normalized hidden states, which the gate of parts.py reads."""
-        x = self.states(idx)
-        out = self.lm_head(x, targets, reduction)
+        if self.in_context_gate is None:
+            x = self.states(idx)
+            out = self.lm_head(x, targets, reduction)
+            return (out, x) if hidden else out
+        x, (order, ic_feats, target_prob) = self._states(idx, targets=targets)
+        lam = ((order > 0).to(x.dtype) * self.config.in_context_max_weight
+               * torch.sigmoid(self.in_context_gate(torch.cat([x, ic_feats.to(x.dtype)], dim=-1))[..., 0]))
+        if targets is None:
+            base_logp = self.lm_head(x, None, reduction)
+            out = context_cache_mix_logprobs(idx, lam, base_logp, self.config.in_context_bos,
+                                             self.config.in_context_order)
+        else:
+            if reduction not in ("none", "sum", "mean"):
+                raise ValueError(f"unsupported reduction: {reduction!r}")
+            target_grid = targets.view(idx.shape)
+            nll = self.lm_head(x, target_grid, reduction="none").view(idx.shape)
+            valid = target_grid != -1
+            losses = mix_target_nll(nll, lam, target_prob, valid=valid).reshape(-1)
+            if reduction == "none":
+                out = losses
+            elif reduction == "sum":
+                out = losses.sum()
+            else:
+                out = losses.sum() / valid.sum()
         return (out, x) if hidden else out
+
+    @torch.no_grad()
+    def next_token_logprobs(self, prefix_ids):
+        """Log-probabilities (vocab_size,) for the token following a non-empty 1D prefix."""
+        if isinstance(prefix_ids, torch.Tensor):
+            if prefix_ids.ndim != 1:
+                raise ValueError(f"prefix_ids tensor must be 1D, got shape {tuple(prefix_ids.shape)}")
+            ids = prefix_ids.tolist()
+        else:
+            ids = list(prefix_ids)
+        if not ids:
+            raise ValueError("prefix_ids must be non-empty")
+        window = ids[-self.config.sequence_len:]
+        return self(torch.tensor([window], dtype=torch.long))[0, -1].float()
 
     def steps(self):
         """Whether cached generation supports the configured modules."""
@@ -1119,6 +1230,23 @@ class GPT(nn.Module):
             cache["count_tokens"] = history
             hint = self.count_hint(torch.tensor([history]), last=True)
             x = x + self.count_gates[0] * hint
+        ic_match = None
+        ic_hint = None
+        if self.in_context_resid_gates is not None:
+            ic = cache.get("in_context")
+            if ic is None:
+                ic = IncrementalSuffixCache(self.config.in_context_order, self.config.in_context_bos)
+                cache["in_context"] = ic
+            ic_match = ic.advance(token)
+            if ic_match.order > 0:
+                toks, probs = ic_match.top_k(DEFAULT_TOP_K)
+                cand_toks = torch.tensor(toks, dtype=torch.long, device=x.device)
+                cand_probs = torch.tensor(probs, dtype=torch.float32, device=x.device).to(self.transformer.wte.weight.dtype)
+                offsets = torch.zeros(1, dtype=torch.long, device=x.device)
+                rows = F.embedding_bag(cand_toks, self.transformer.wte.weight, offsets, mode="sum",
+                                       per_sample_weights=cand_probs)
+                ic_hint = norm(rows).view(1, 1, -1)
+                x = x + self.in_context_resid_gates[0] * ic_hint
         x0 = x
         cos_sin = self.cos[:, position:position + 1], self.sin[:, position:position + 1]
         layers = cache.setdefault("layers", [{} for _ in self.transformer.h])
@@ -1128,6 +1256,8 @@ class GPT(nn.Module):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
             if hint is not None and i == mid:
                 x = x + self.count_gates[1] * hint
+            if ic_hint is not None and i == mid:
+                x = x + self.in_context_resid_gates[1] * ic_hint
             ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
             x = block.step(x, ve, cos_sin, self.windows[i], layers[i], idx)
         if self.config.exit_layer and (self.exit_router is None or (self.exit_scores(x) + self.exit_bias)[0, 0] > 0):
@@ -1142,15 +1272,26 @@ class GPT(nn.Module):
                     h = self.resid_lambdas[i] * h + self.x0_lambdas[i] * x0
                     if hint is not None and i == mid and caches is loops[0]:
                         h = h + self.count_gates[1] * hint
+                    if ic_hint is not None and i == mid and caches is loops[0]:
+                        h = h + self.in_context_resid_gates[1] * ic_hint
                     ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
                     h = self.transformer.h[i].step(h, ve, deep_cos_sin, self.windows[i], caches[i - shallow], idx)
             x = h
             cache["deep_position"] = at + 1
         if hint is not None:
             x = x + self.count_gates[2] * hint
+        if ic_hint is not None:
+            x = x + self.in_context_resid_gates[2] * ic_hint
         x = norm(x)
         cache["position"], cache["previous"] = position + 1, token
-        return self.lm_head(x)[0, 0], x[0, 0]
+        h = x[0, 0]
+        logp = self.lm_head(x)[0, 0]
+        if ic_match is not None and ic_match.order > 0:
+            feats = ic_match.features(self.config.in_context_order).to(h.dtype)
+            lam = float(self.config.in_context_max_weight
+                        * torch.sigmoid(self.in_context_gate(torch.cat([h, feats], dim=-1)))[0].item())
+            logp = mix_vector_logprobs(logp, lam, ic_match.counts, ic_match.total)
+        return logp, h
 
 
 polar_express_coeffs = [

@@ -1,11 +1,19 @@
+import argparse
 from concurrent.futures import ThreadPoolExecutor
+import json
 import math
+import sys
+import types
 
+import numpy as np
 import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+import score
+from corpus_index import CorpusIndex
+from count_table import CountTable, build_from_tokens
 from gpt import GPT, GPTConfig
 from in_context_cache import (
     CACHE_FEATURES,
@@ -22,8 +30,10 @@ from in_context_cache import (
     mix_vector_logprobs,
     scan_reference,
 )
+from learn import build, save_scored, spread
 from native import context_cache_mix_logprobs, context_cache_scan_targets
 from parts import Gate, Mixture, OnlineMixture
+from write import Reader, write
 
 BOS = 0
 
@@ -556,3 +566,821 @@ def test_thread_safety_concurrent_native_calls():
     for (seq_scan, seq_mix), (con_scan, con_mix) in zip(sequential, concurrent):
         _assert_scan_equal(con_scan, seq_scan)
         assert torch.equal(con_mix, seq_mix)
+
+
+def _small_ic_gpt(vocab: int = 64, seed: int = 0, **overrides) -> GPT:
+    torch.manual_seed(seed)
+    cfg = GPTConfig(
+        **{
+            **dict(
+                sequence_len=64,
+                vocab_size=vocab,
+                n_layer=2,
+                n_embd=32,
+                short_window=16,
+                train_length=32,
+                head_group=16,
+                in_context_cache=True,
+                in_context_order=8,
+                in_context_bos=BOS,
+                in_context_max_weight=0.55,
+            ),
+            **overrides,
+        }
+    )
+    model = GPT(cfg)
+    model.init_weights()
+    with torch.no_grad():
+        for block in model.transformer.h:
+            block.attn.c_proj.weight.normal_(0, 0.1)
+            block.mlp.c_proj.weight.normal_(0, 0.1)
+            if hasattr(block.attn, "average_weights"):
+                block.attn.average_weights.normal_(0, 0.3)
+                block.attn.temporal.normal_(0, 0.3)
+        if model.pairs is not None:
+            model.pairs.weight.normal_(0, 0.3)
+        if model.in_context_resid_gates is not None:
+            model.in_context_resid_gates.copy_(torch.tensor([0.25, -0.15, 0.30]))
+            model.in_context_gate.weight.normal_(0, 0.15)
+            model.in_context_gate.bias.fill_(0.5)
+    return model.eval()
+
+
+def _build_args(**overrides) -> argparse.Namespace:
+    base = dict(
+        width=32,
+        layers=2,
+        window_pattern=None,
+        long_window=0,
+        ngram_orders=[],
+        ngram_rows=0,
+        ngram_width=0,
+        match_table=0,
+        state_heads=0,
+        state_keys=256,
+        state_dims=16,
+    )
+    base.update(overrides)
+    return argparse.Namespace(**base)
+
+
+def test_baseline_invariance_and_config_validation(tmp_path, monkeypatch):
+    cfg = GPTConfig()
+    assert (cfg.in_context_cache, cfg.in_context_order, cfg.in_context_bos, cfg.in_context_max_weight) == (
+        False,
+        16,
+        0,
+        0.55,
+    )
+
+    torch.manual_seed(0)
+    plain = build("ours", 512, _build_args(), bos=BOS)
+    plain.init_weights()
+    torch.manual_seed(0)
+    explicit_off = build("ours", 512, _build_args(in_context_cache=False), bos=BOS)
+    explicit_off.init_weights()
+
+    assert plain.in_context_resid_gates is None and plain.in_context_gate is None
+    assert sum(p.numel() for p in plain.parameters()) == sum(p.numel() for p in explicit_off.parameters())
+    assert plain.estimate_flops(128) == explicit_off.estimate_flops(128)
+    x = torch.randint(0, 512, (2, 24))
+    with torch.no_grad():
+        assert torch.equal(plain(x), explicit_off(x))
+
+    # OriginalGPT rejects --in-context-cache cleanly.
+    with pytest.raises(ValueError, match="original"):
+        build("original", 512, argparse.Namespace(depth=2, in_context_cache=True), bos=BOS)
+
+    # GPT(in_context_cache=True) validates hyperparameters and adds only tiny gate parameters.
+    for bad in (
+        dict(in_context_order=0),
+        dict(in_context_max_weight=-0.01),
+        dict(in_context_max_weight=1.0),
+        dict(in_context_max_weight=float("nan")),
+        dict(in_context_max_weight=float("inf")),
+    ):
+        with pytest.raises(ValueError):
+            GPT(GPTConfig(vocab_size=64, n_layer=2, n_embd=32, head_group=16, in_context_cache=True, **bad))
+
+    ic = build("ours", 512, _build_args(in_context_cache=True, in_context_order=12, in_context_max_weight=0.45), bos=BOS)
+    ic.init_weights()
+    assert ic.config.in_context_order == 12 and ic.config.in_context_max_weight == 0.45 and ic.config.in_context_bos == BOS
+    extra_params = sum(p.numel() for p in ic.parameters()) - sum(p.numel() for p in plain.parameters())
+    assert extra_params == 3 + (32 + CACHE_FEATURES) + 1
+    assert ic.estimate_flops(128) == plain.estimate_flops(128)
+    assert torch.equal(ic.in_context_resid_gates.detach(), torch.zeros(3))
+    assert torch.equal(ic.in_context_gate.weight.detach(), torch.zeros(1, 32 + CACHE_FEATURES))
+    assert torch.equal(ic.in_context_gate.bias.detach(), torch.full((1,), -4.0))
+
+    # score.predictor_of without --in-context-cache leaves baseline point untouched.
+    point = tmp_path / "base_point"
+    point.mkdir()
+    save_scored(point, plain.eval(), [], Gate(32, []), shared=False, kind="ours", hours=1.0, cooldown=0.0)
+    monkeypatch.setattr(score.Tokenizer, "load", lambda path: types.SimpleNamespace(vocab=512, bos=BOS))
+    _, loaded_predictor, _, _, _ = score.predictor_of(point)
+    assert isinstance(loaded_predictor, GPT)
+    with torch.no_grad():
+        assert torch.allclose(loaded_predictor(x), plain(x), atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "arch",
+    [
+        {},
+        dict(
+            n_layer=4,
+            attention_dim=24,
+            mixers="CACA",
+            mlp="swiglu",
+            mlp_hidden=16,
+            conv_hidden=16,
+            shared_decays=True,
+            pair_buckets=(61, 67),
+        ),
+        dict(
+            n_layer=4,
+            attention_dim=24,
+            mixers="MAMA",
+            mlp="swiglu",
+            mlp_hidden=16,
+            pair_buckets=(61, 67),
+        ),
+    ],
+    ids=["attention", "hybrid-caca", "gated-memory-mama"],
+)
+def test_gpt_in_context_cache_causality_bos_isolation_and_four_views(arch):
+    model = _small_ic_gpt(vocab=64, **arch)
+    assert model.steps() is True
+
+    x = torch.tensor(
+        [
+            [BOS, 5, 6, 7, 8, 5, 6, 7, 8, 5, 6, 9, BOS, 5, 6, 7, 5, 6, 7, 8],
+            [BOS, 11, 12, 11, 12, 11, 13, 11, 12, 11, 12, 11, 13, 14, 15, 11, 12, 11, 12, 11],
+        ],
+        dtype=torch.long,
+    )
+    y = torch.roll(x, shifts=-1, dims=1)
+    y[0, 4] = -1
+    y[1, -1] = -1
+
+    # 1. Strict causality: mutating positions >= split leaves predictions < split identical.
+    for split in (1, 6, 13):
+        x_mut = x.clone()
+        x_mut[:, split:] = (x_mut[:, split:] + 13) % 63 + 1
+        y_mut = y.clone()
+        y_mut[:, split:] = (y_mut[:, split:] + 7) % 63 + 1
+        with torch.no_grad():
+            assert torch.allclose(model(x)[:, :split], model(x_mut)[:, :split], atol=1e-5)
+            l1 = model(x, y, reduction="none").view(x.shape)
+            l2 = model(x_mut, y_mut, reduction="none").view(x.shape)
+            assert torch.allclose(l1[:, :split], l2[:, :split], atol=1e-5)
+
+    # 2. Exact 4-view equivalence: full logp == target NLL == next_token_logprobs == incremental step().
+    with torch.no_grad():
+        full_logp, full_hidden = model(x, hidden=True)
+        states_only = model.states(x)
+        assert torch.allclose(full_hidden, states_only, atol=1e-6)
+        losses_none = model(x, y, reduction="none")
+        loss_sum = model(x, y, reduction="sum")
+        loss_mean = model(x, y, reduction="mean")
+
+    valid = y != -1
+    gathered = -full_logp.gather(-1, y.clamp(min=0)[..., None])[..., 0]
+    expected_none = torch.where(valid, gathered, torch.zeros_like(gathered)).reshape(-1)
+    assert torch.allclose(losses_none, expected_none, atol=1e-5)
+    assert (losses_none[~valid.reshape(-1)] == 0.0).all()
+    assert torch.allclose(loss_sum, losses_none.sum(), atol=1e-5)
+    assert torch.allclose(loss_mean, losses_none.sum() / valid.sum(), atol=1e-5)
+
+    # Row 0: next_token_logprobs and incremental step() match full_logp and full_hidden at every position.
+    row0 = x[0].tolist()
+    cache = {}
+    for t, tok in enumerate(row0):
+        step_logp, step_h = model.step(tok, cache)
+        prefix_lp = model.next_token_logprobs(row0[: t + 1])
+        assert torch.allclose(step_logp, full_logp[0, t], atol=1e-4), t
+        assert torch.allclose(step_h, full_hidden[0, t], atol=1e-4), t
+        assert torch.allclose(prefix_lp, full_logp[0, t], atol=1e-5), t
+        assert torch.allclose(torch.logsumexp(step_logp.double(), dim=-1), torch.tensor(0.0, dtype=torch.float64), atol=1e-5)
+
+    # 1D tensor input, sequence_len windowing, and input validation for GPT.next_token_logprobs / reduction.
+    assert torch.equal(model.next_token_logprobs(x[0]), model.next_token_logprobs(row0))
+    long_prefix = [BOS] + [((i * 7) % 63) + 1 for i in range(model.config.sequence_len + 15)]
+    assert torch.equal(
+        model.next_token_logprobs(long_prefix),
+        model.next_token_logprobs(long_prefix[-model.config.sequence_len :]),
+    )
+    with pytest.raises(ValueError):
+        model.next_token_logprobs([])
+    with pytest.raises(ValueError):
+        model.next_token_logprobs(x)
+    with pytest.raises(ValueError):
+        model(x, y, reduction="invalid")
+
+    # 3. BOS isolation inside GPT(in_context_cache=True): with zero resid gates, unmatched positions after an
+    # internal BOS match a plain GPT with identical base weights exactly, while within-doc repeats diverge.
+    base_cfg = GPTConfig(**{**model.config.__dict__, "in_context_cache": False})
+    plain = GPT(base_cfg).eval()
+    base_weights = {k: v for k, v in model.state_dict().items() if not k.startswith("in_context_")}
+    plain.load_state_dict(base_weights)
+    zero_resid = GPT(model.config).eval()
+    zero_resid.load_state_dict(model.state_dict())
+    with torch.no_grad():
+        zero_resid.in_context_resid_gates.zero_()
+    doc_seq = torch.tensor([[BOS, 5, 6, 7, 5, 6, 7, BOS, 5, 6, 7, 5, 6]], dtype=torch.long)
+    with torch.no_grad():
+        lp_plain = plain(doc_seq)
+        lp_ic = zero_resid(doc_seq)
+    # Positions 7..10 (BOS, 5, 6, 7 in doc 2) have no prior occurrence in doc 2 -> identical to plain GPT.
+    assert torch.allclose(lp_ic[0, 7:11], lp_plain[0, 7:11], atol=1e-6)
+    # Positions 11..12 (repeated 5, 6 inside doc 2) fire the in-context cache -> diverge from plain GPT.
+    assert not torch.allclose(lp_ic[0, 11:13], lp_plain[0, 11:13], atol=1e-3)
+
+
+def test_gpt_in_context_cache_trains_updates_gates_and_matches_spread():
+    torch.manual_seed(0)
+    model = GPT(
+        GPTConfig(
+            sequence_len=64,
+            vocab_size=64,
+            n_layer=2,
+            n_embd=32,
+            short_window=16,
+            train_length=32,
+            head_group=16,
+            in_context_cache=True,
+            in_context_order=8,
+            in_context_bos=BOS,
+            in_context_max_weight=0.55,
+        )
+    )
+    model.init_weights()
+
+    opt_kwargs = dict(
+        unembedding_lr=0.008,
+        embedding_lr=0.3,
+        matrix_lr=0.05,
+        weight_decay=0.0,
+        adam_betas=(0.8, 0.95),
+        scalar_lr=0.5,
+    )
+    optimizer = model.setup_optimizer(**opt_kwargs)
+
+    # Verify optimizer param-group placement and hyperparameters.
+    gate_groups = [
+        g for g in optimizer.param_groups if any(p is model.in_context_gate.weight for p in g["params"])
+    ]
+    bias_groups = [
+        g for g in optimizer.param_groups if any(p is model.in_context_gate.bias for p in g["params"])
+    ]
+    resid_groups = [
+        g for g in optimizer.param_groups if any(p is model.in_context_resid_gates for p in g["params"])
+    ]
+    assert len(gate_groups) == 1 and gate_groups[0] is bias_groups[0]
+    assert gate_groups[0]["lr"] == pytest.approx(0.5 * 0.01)
+    assert any(p is model.resid_lambdas for p in gate_groups[0]["params"])
+    assert len(resid_groups) == 1 and resid_groups[0]["lr"] == pytest.approx(0.5)
+    assert resid_groups[0]["betas"] == (0.96, 0.95)
+    assert any(p is model.x0_lambdas for p in resid_groups[0]["params"])
+
+    # All-BOS batch (zero matches) produces finite loss and finite gradients.
+    all_bos = torch.full((2, 16), BOS, dtype=torch.long)
+    bos_loss = model(all_bos[:, :-1], all_bos[:, 1:])
+    assert torch.isfinite(bos_loss)
+    bos_loss.backward()
+    for p in model.parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all()
+    model.zero_grad(set_to_none=True)
+
+    # Repetitive in-context sequences drive strong gradients and fast loss drop.
+    pattern_a = [BOS] + [4, 7, 11, 15, 19, 23] * 5
+    pattern_b = [BOS] + [9, 13, 17, 21, 25, 29] * 5
+    x = torch.tensor([pattern_a, pattern_b], dtype=torch.long)
+    resid_before = model.in_context_resid_gates.detach().clone()
+    gate_w_before = model.in_context_gate.weight.detach().clone()
+    gate_b_before = model.in_context_gate.bias.detach().clone()
+
+    first_loss = model(x[:, :-1], x[:, 1:]).item()
+    for step in range(20):
+        loss = model(x[:, :-1], x[:, 1:])
+        assert torch.isfinite(loss)
+        loss.backward()
+        if step == 0:
+            assert model.in_context_resid_gates.grad is not None
+            assert (model.in_context_resid_gates.grad.abs() > 0).any()
+            assert model.in_context_gate.weight.grad is not None
+            assert model.in_context_gate.weight.grad.abs().sum() > 0
+            assert model.in_context_gate.bias.grad is not None
+            assert model.in_context_gate.bias.grad.abs().sum() > 0
+        optimizer.step()
+        model.zero_grad(set_to_none=True)
+
+    final_loss = model(x[:, :-1], x[:, 1:]).item()
+    assert final_loss < first_loss - 0.5
+    assert not torch.equal(model.in_context_resid_gates.detach(), resid_before)
+    assert not torch.equal(model.in_context_gate.weight.detach(), gate_w_before)
+    assert not torch.equal(model.in_context_gate.bias.detach(), gate_b_before)
+
+    # learn.spread across worker threads matches sequential gradients exactly.
+    microbatches = [
+        (torch.randint(0, 12, (2, 24)), torch.randint(0, 12, (2, 24)))
+        for _ in range(3)
+    ]
+    seq_loss = 0.0
+    for mx, my in microbatches:
+        loss = model(mx, my) / len(microbatches)
+        loss.backward()
+        seq_loss += loss.item()
+    expected = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+    model.zero_grad(set_to_none=True)
+
+    threads = torch.get_num_threads()
+    with ThreadPoolExecutor(3) as pool:
+        par_loss = spread(model, microbatches, pool, 1)
+    torch.set_num_threads(threads)
+
+    got = {name: p.grad for name, p in model.named_parameters() if p.grad is not None}
+    assert par_loss == pytest.approx(seq_loss)
+    assert got.keys() == expected.keys()
+    assert {"in_context_resid_gates", "in_context_gate.weight", "in_context_gate.bias"} <= set(got)
+    assert all(torch.allclose(got[name], expected[name], atol=1e-6) for name in expected)
+
+
+def test_gpt_in_context_cache_orthogonal_to_hybrid_pairs_findings_and_count_table(tmp_path):
+    # 1. Orthogonality with hybrid-pairs findings (attention_local, mlp_shift, mixers="MAMA", pair_buckets, etc.).
+    torch.manual_seed(0)
+    hp_model = build(
+        "hybrid-pairs",
+        512,
+        _build_args(width=64, layers=2, findings=["layers", "memory"], in_context_cache=True),
+        bos=BOS,
+    )
+    hp_model.init_weights()
+    assert hp_model.config.attention_local and hp_model.config.mlp_shift and hp_model.config.mixers == "MAMA"
+    assert hp_model.config.pair_buckets and hp_model.config.in_context_cache
+    assert hp_model.steps() is False
+
+    hp_opt = hp_model.setup_optimizer(
+        unembedding_lr=0.004,
+        embedding_lr=0.3,
+        matrix_lr=0.05,
+        weight_decay=0.0,
+        adam_betas=(0.8, 0.95),
+        scalar_lr=0.5,
+        router_lr_scale=2.0,
+        equilibrate=True,
+    )
+    hx = torch.tensor([[BOS, 5, 6, 7, 5, 6, 7, 5, 6, 7, 8, 9, 5, 6, 7]], dtype=torch.long)
+    hloss = hp_model(hx[:, :-1], hx[:, 1:])
+    assert torch.isfinite(hloss)
+    hloss.backward()
+    assert hp_model.in_context_resid_gates.grad is not None and hp_model.in_context_gate.bias.grad is not None
+    hp_opt.step()
+    hp_model.zero_grad(set_to_none=True)
+    with torch.no_grad():
+        hlp = hp_model(hx[:, :-1])
+        hnll = hp_model(hx[:, :-1], hx[:, 1:], reduction="none").view(1, -1)
+        assert torch.allclose(hnll, -hlp.gather(-1, hx[:, 1:, None])[..., 0], atol=1e-5)
+
+    # 2. Orthogonality with count_table=True simultaneously.
+    vocab = 64
+    phrase = np.array([BOS, 5, 9, 13, 17, 21, 5, 9, 13, 17, 21], dtype=np.uint16)
+    stream = np.tile(phrase, 12)
+    table_dir = tmp_path / "count_tbl"
+    build_from_tokens(stream, table_dir, vocab=vocab, bos=BOS, floor=4, parts=2, workers=1)
+
+    torch.manual_seed(0)
+    plain = GPT(GPTConfig(sequence_len=64, vocab_size=vocab, n_layer=4, n_embd=32, short_window=8, head_group=16))
+    both = GPT(
+        GPTConfig(
+            sequence_len=64,
+            vocab_size=vocab,
+            n_layer=4,
+            n_embd=32,
+            short_window=8,
+            head_group=16,
+            count_table=True,
+            in_context_cache=True,
+            in_context_order=8,
+            in_context_bos=BOS,
+        )
+    )
+    both.init_weights()
+    both.count = CountTable(table_dir)
+    assert both.steps() is False
+    assert both.estimate_flops(32) == plain.estimate_flops(32)
+
+    both_opt = both.setup_optimizer(
+        unembedding_lr=0.008,
+        embedding_lr=0.3,
+        matrix_lr=0.05,
+        weight_decay=0.0,
+        adam_betas=(0.8, 0.95),
+        scalar_lr=0.5,
+    )
+    cx = torch.tensor(stream[:44].astype(np.int64)).view(2, 22)
+    closs = both(cx[:, :-1], cx[:, 1:])
+    assert torch.isfinite(closs)
+    closs.backward()
+    assert both.count_gates.grad is not None and both.count_gates.grad.abs().sum() > 0
+    assert both.count_embed.weight.grad is not None and both.count_embed.weight.grad.abs().sum() > 0
+    assert both.in_context_resid_gates.grad is not None and both.in_context_resid_gates.grad.abs().sum() > 0
+    assert both.in_context_gate.bias.grad is not None and both.in_context_gate.bias.grad.abs().sum() > 0
+    both_opt.step()
+    both.zero_grad(set_to_none=True)
+    with torch.no_grad():
+        clp = both(cx[:, :-1])
+        cnll = both(cx[:, :-1], cx[:, 1:], reduction="none").view(2, -1)
+        assert torch.allclose(cnll, -clp.gather(-1, cx[:, 1:, None])[..., 0], atol=1e-5)
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["cooled", "averaged"])
+def test_checkpoint_and_point_compatibility_old_and_new(tmp_path, monkeypatch, shared):
+    vocab = 64
+    monkeypatch.setattr(score.Tokenizer, "load", lambda path: types.SimpleNamespace(vocab=vocab, bos=BOS))
+    x = torch.tensor([[BOS, 4, 5, 6, 4, 5, 6, 4, 5, 7, 8, 4, 5, 6]], dtype=torch.long)
+
+    # 1. Old baseline point (config without any in_context_* keys) loads cleanly and wraps with default or JSON gates.
+    base_model = _small_gpt(vocab=vocab)
+    old_point = tmp_path / "old_point"
+    old_point.mkdir()
+    if shared:
+        torch.save(dict(model=base_model.state_dict(), part_states={}), old_point / "checkpoint.pt")
+    save_scored(old_point, base_model, [], Gate(32, []), shared=shared, kind="ours", hours=1.0, cooldown=0.0)
+    # Strip new config keys to emulate a checkpoint saved before Unit 2.
+    saved_blob = torch.load(old_point / "scored.pt", weights_only=False)
+    for key in ("in_context_cache", "in_context_order", "in_context_bos", "in_context_max_weight"):
+        saved_blob["config"].pop(key, None)
+    torch.save(saved_blob, old_point / "scored.pt")
+
+    _, loaded_base, _, _, _ = score.load_point(old_point)
+    assert loaded_base.config.in_context_cache is False
+    with torch.no_grad():
+        assert torch.allclose(loaded_base(x), base_model(x), atol=1e-6)
+
+    _, wrapped_default, _, _, _ = score.predictor_of(
+        old_point, in_context_cache=True, in_context_cache_order=8, in_context_cache_max_weight=0.5
+    )
+    assert isinstance(wrapped_default, InContextCachePredictor)
+    expected_default = InContextCachePredictor(
+        base_model, bos=BOS, gate_table=GateTable(max_order=8, max_weight=0.5), max_context=base_model.config.sequence_len
+    )
+    with torch.no_grad():
+        assert torch.allclose(wrapped_default(x), expected_default(x), atol=1e-6)
+        assert not torch.allclose(wrapped_default(x), base_model(x), atol=1e-3)
+
+    gates_path = tmp_path / "fitted_gates.json"
+    custom_tbl = GateTable(max_order=8, max_weight=0.5, gates={"1,0,2": 0.2, "2,0,2": 0.45, "3,0,2": 0.48})
+    custom_tbl.save(gates_path)
+    # Passing in_context_cache_gates alone automatically enables in-context caching and applies max_weight cap.
+    _, wrapped_gates, _, _, _ = score.predictor_of(
+        old_point, in_context_cache_order=8, in_context_cache_max_weight=0.35, in_context_cache_gates=str(gates_path)
+    )
+    assert isinstance(wrapped_gates, InContextCachePredictor)
+    assert wrapped_gates.gate_table.max_weight == 0.35
+    expected_gates = InContextCachePredictor(
+        base_model,
+        bos=BOS,
+        gate_table=GateTable.load(gates_path, max_order=8, max_weight=0.35),
+        max_context=base_model.config.sequence_len,
+    )
+    with torch.no_grad():
+        assert torch.allclose(wrapped_gates(x), expected_gates(x), atol=1e-6)
+
+    # 2. New GPT(in_context_cache=True) point round-trips cleanly (including pair_buckets for shared=True).
+    ic_model = _small_ic_gpt(vocab=vocab, pair_buckets=(61, 67))
+    new_point = tmp_path / "ic_point"
+    new_point.mkdir()
+    if shared:
+        torch.save(dict(model=ic_model.state_dict(), part_states={}), new_point / "checkpoint.pt")
+    save_scored(new_point, ic_model, [], Gate(32, []), shared=shared, kind="ours", hours=2.0, cooldown=0.0)
+    _, loaded_ic, _, _, _ = score.load_point(new_point)
+    assert loaded_ic.config.in_context_cache is True
+    with torch.no_grad():
+        assert torch.allclose(loaded_ic(x), ic_model(x), atol=1e-6)
+        assert torch.allclose(loaded_ic(x[:, :-1], x[:, 1:], reduction="none"),
+                              ic_model(x[:, :-1], x[:, 1:], reduction="none"), atol=1e-6)
+
+    # Wrapping a point that already has built-in in_context_cache is rejected to prevent double-mixing.
+    with pytest.raises(ValueError, match="double-mixing"):
+        score.predictor_of(new_point, in_context_cache=True)
+    with pytest.raises(ValueError, match="double-mixing"):
+        score.predictor_of(new_point, in_context_cache_gates=str(gates_path))
+
+
+def test_gpt_in_context_cache_optimizer_checkpoint_resume(tmp_path):
+    opt_settings = dict(
+        unembedding_lr=0.004,
+        embedding_lr=0.3,
+        matrix_lr=0.02,
+        weight_decay=0.2,
+        adam_betas=(0.8, 0.95),
+        scalar_lr=0.5,
+        router_lr_scale=2.0,
+        equilibrate=True,
+    )
+    model = _small_ic_gpt(
+        vocab=64,
+        n_layer=4,
+        attention_dim=24,
+        mixers="CACA",
+        mlp="swiglu",
+        mlp_hidden=16,
+        conv_hidden=16,
+        shared_decays=True,
+        pair_buckets=(61, 67),
+    ).train()
+    optimizer = model.setup_optimizer(**opt_settings)
+    x = torch.tensor([[BOS, 4, 5, 6, 4, 5, 6, 4, 5, 6, 7, 8, 4, 5, 6, 7, 8]], dtype=torch.long)
+
+    def update(m, opt):
+        m(x[:, :-1], x[:, 1:]).backward()
+        opt.step()
+        m.zero_grad(set_to_none=True)
+
+    update(model, optimizer)
+    ckpt = tmp_path / "checkpoint.pt"
+    torch.save(dict(model=model.state_dict(), optimizer=optimizer.state_dict()), ckpt)
+
+    saved = torch.load(ckpt, weights_only=False)
+    resumed = GPT(model.config)
+    resumed.load_state_dict(saved["model"])
+    resumed_opt = resumed.setup_optimizer(**opt_settings)
+    resumed_opt.load_state_dict(saved["optimizer"])
+
+    update(model, optimizer)
+    update(resumed, resumed_opt)
+    model.eval()
+    resumed.eval()
+    with torch.no_grad():
+        assert torch.equal(resumed(x), model(x))
+        assert torch.equal(resumed.in_context_resid_gates, model.in_context_resid_gates)
+        assert torch.equal(resumed.in_context_gate.weight, model.in_context_gate.weight)
+        assert torch.equal(resumed.in_context_gate.bias, model.in_context_gate.bias)
+
+
+def _hybrid_base_gpt(vocab: int = 64) -> GPT:
+    torch.manual_seed(0)
+    model = GPT(
+        GPTConfig(
+            sequence_len=64,
+            vocab_size=vocab,
+            n_layer=4,
+            n_embd=32,
+            short_window=8,
+            train_length=16,
+            head_group=16,
+            attention_dim=24,
+            mixers="CACA",
+            mlp="swiglu",
+            mlp_hidden=16,
+            conv_hidden=16,
+            shared_decays=True,
+            pair_buckets=(61, 67),
+        )
+    )
+    model.init_weights()
+    with torch.no_grad():
+        for block in model.transformer.h:
+            block.attn.c_proj.weight.normal_(0, 0.1)
+            block.mlp.c_proj.weight.normal_(0, 0.1)
+            if hasattr(block.attn, "average_weights"):
+                block.attn.average_weights.normal_(0, 0.5)
+                block.attn.temporal.normal_(0, 0.5)
+        model.pairs.weight.normal_(0, 0.5)
+    return model.eval()
+
+
+def _synthetic_corpus(length: int = 1200, vocab: int = 64) -> list[int]:
+    gen = torch.Generator().manual_seed(1)
+    phrases = [torch.randint(1, vocab, (int(n),), generator=gen).tolist() for n in torch.randint(3, 10, (30,), generator=gen)]
+    tokens = [BOS]
+    while len(tokens) < length:
+        tokens += phrases[int(torch.randint(0, 30, (), generator=gen))] + ([BOS] if torch.rand((), generator=gen) < 0.1 else [])
+    return tokens
+
+
+@pytest.mark.parametrize("kind", ["wrapper-gpt", "wrapper-online-corpus", "builtin-ic-gpt"])
+def test_batch_vs_incremental_write_exact_equivalence_and_sliding_window(kind):
+    vocab = 64
+    corpus_toks = _synthetic_corpus(vocab=vocab)
+    prompt = [BOS, 5, 6, 7, 5, 6, 7, 8, 5, 6]  # len=10, rich in-context repeats
+
+    if kind == "wrapper-gpt":
+        base = _hybrid_base_gpt(vocab=vocab)
+        tbl = GateTable(max_order=8, max_weight=0.50, gates={"1,0,2": 0.12, "2,0,2": 0.35, "3,0,2": 0.48, "2,1,2": 0.40})
+        predictor = InContextCachePredictor(base, bos=BOS, gate_table=tbl, max_context=64)
+        is_online = False
+    elif kind == "wrapper-online-corpus":
+        base = _hybrid_base_gpt(vocab=vocab)
+        index = CorpusIndex.of(corpus_toks, vocab, BOS)
+        online = OnlineMixture(Mixture(base, [], Gate(32, [])), 0.3, corpus_indexes=[index], corpus_index_prior=0.1)
+        predictor = InContextCachePredictor(online, bos=BOS, gate_table=GateTable(max_order=8, max_weight=0.45), max_context=64)
+        is_online = True
+    else:
+        predictor = _small_ic_gpt(
+            vocab=vocab,
+            n_layer=4,
+            attention_dim=24,
+            mixers="CACA",
+            mlp="swiglu",
+            mlp_hidden=16,
+            conv_hidden=16,
+            shared_decays=True,
+            pair_buckets=(61, 67),
+        )
+        is_online = False
+
+    assert Reader.of(predictor) is not None
+
+    # 1. Greedy generation parity over 24 generated tokens (within context=64).
+    cached_tokens = list(write(predictor, prompt, 24, context=64, temperature=0, cached=True))
+    recomputed_tokens = list(write(predictor, prompt, 24, context=64, temperature=0, cached=False))
+    assert cached_tokens == recomputed_tokens
+
+    # 2. Step-by-step log-prob parity at EVERY step t (both prompt and generated tokens).
+    full_row = prompt + cached_tokens
+    given = len(prompt)
+    reader = Reader.of(predictor)
+    with torch.no_grad():
+        if not is_online:
+            batch_inputs = torch.tensor([full_row[:-1]], dtype=torch.long)
+            batch_targets = torch.tensor([full_row[1:]], dtype=torch.long)
+            batch_nll = predictor(batch_inputs, batch_targets, reduction="none")
+        for at, tok in enumerate(full_row[:-1]):
+            following_tok = full_row[at + 1] if at + 1 < given else -1
+            step_lp = reader.next(tok, following_tok)
+            x = torch.tensor([full_row[: at + 1]], dtype=torch.long)
+            if is_online:
+                following = torch.full_like(x, -1)
+                known = min(at, given - 1)
+                following[0, :known] = x[0, 1 : known + 1]
+                ref_lp = predictor(x, following=following)[0, -1]
+            else:
+                ref_lp = predictor(x)[0, -1]
+                assert math.isclose(
+                    float(-step_lp[full_row[at + 1]].item()),
+                    float(batch_nll[at].item()),
+                    abs_tol=1e-4,
+                ), at
+            assert torch.allclose(step_lp, ref_lp, atol=1e-4), at
+
+    # 3. Sliding-window transition (len(read) > context): context=16, len(prompt)=10, generate 12 tokens.
+    sw_cached = list(write(predictor, prompt, 12, context=16, temperature=0, cached=True))
+    sw_recomputed = list(write(predictor, prompt, 12, context=16, temperature=0, cached=False))
+    assert sw_cached == sw_recomputed
+
+    # Continuous cache inside OnlineMixture disables Reader and still forwards `following` on recompute path.
+    if kind == "wrapper-online-corpus":
+        with_cc = InContextCachePredictor(
+            OnlineMixture(Mixture(_hybrid_base_gpt(vocab=vocab), [], Gate(32, [])), 0.3, sharpness=(10.0,), prior=0.4),
+            bos=BOS,
+            gate_table=GateTable(max_order=8, max_weight=0.45),
+        )
+        assert Reader.of(with_cc) is None
+        out_cc = list(write(with_cc, [BOS], 12, context=64, temperature=0, cached=True))
+        assert out_cc == list(write(with_cc, [BOS], 12, context=64, temperature=0, cached=False))
+
+
+def test_score_text_bpb_improves_and_score_cli_uses_distinct_cache_filenames(tmp_path, monkeypatch):
+    vocab = 128
+    base = _small_gpt(vocab=vocab)
+    wrapped = InContextCachePredictor(base, bos=BOS, gate_table=GateTable(max_order=12, max_weight=0.55), max_context=64)
+
+    # Built-in model with identical base weights and active output gate (zero resid gates for clean comparison).
+    ic_cfg = GPTConfig(**{**base.config.__dict__, "in_context_cache": True, "in_context_order": 12, "in_context_bos": BOS})
+    builtin = GPT(ic_cfg).eval()
+    builtin.load_state_dict(base.state_dict(), strict=False)
+    with torch.no_grad():
+        builtin.in_context_resid_gates.zero_()
+        builtin.in_context_gate.weight.zero_()
+        builtin.in_context_gate.bias.fill_(2.0)
+
+    # Byte-level tokenizer mapping printable ASCII 1..127 directly into token IDs (BOS=0).
+    tokenizer = types.SimpleNamespace(
+        vocab=vocab,
+        bos=BOS,
+        encode=lambda texts: [[b if 1 <= b < vocab else 1 for b in t.encode("utf-8")] for t in texts],
+    )
+    docs = [
+        ("alpha beta gamma delta " * 6).strip(),
+        ("def compute_value(x): return x + 1\n" * 4).strip(),
+    ]
+    text_path = tmp_path / "rep.txt"
+    text_path.write_text("<|endoftext|>".join(docs) + "<|endoftext|>\n", encoding="utf-8")
+
+    bpb_base = score.text_bits_per_byte(base, tokenizer, text_path, context=64)
+    bpb_wrap = score.text_bits_per_byte(wrapped, tokenizer, text_path, context=64)
+    bpb_builtin = score.text_bits_per_byte(builtin, tokenizer, text_path, context=64)
+    assert bpb_wrap < bpb_base - 0.5
+    assert bpb_builtin < bpb_base - 0.5
+
+    # Verify score.main() keeps baseline schema/filenames unchanged and isolates --in-context-cache task files.
+    point = tmp_path / "pt"
+    point.mkdir()
+    save_scored(point, base, [], Gate(32, []), shared=False, kind="ours", hours=1.0, cooldown=0.0)
+    gates_path = tmp_path / "my_gates.json"
+    GateTable(max_order=10, max_weight=0.45, gates={"2,0,2": 0.3}).save(gates_path)
+
+    seen_score_files: list[str] = []
+    monkeypatch.setattr(score.Tokenizer, "load", lambda path: tokenizer)
+    monkeypatch.setattr(score.olmes_measure, "check", lambda sel: None)
+    monkeypatch.setattr(
+        score,
+        "score",
+        lambda pred, tok, data, sel, scores_file, context=2048: (seen_score_files.append(scores_file), {"bpb": 1.0})[1],
+    )
+
+    # 1. Baseline invocation
+    monkeypatch.setattr(sys, "argv", ["score.py", str(point), "--selection", "sel"])
+    score.main()
+    # 2. --in-context-cache default invocation
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["score.py", str(point), "--selection", "sel", "--in-context-cache", "--in-context-cache-order", "10",
+         "--in-context-cache-max-weight", "0.45"],
+    )
+    score.main()
+    # 3. --in-context-cache-gates alone preserves the JSON file's max_order=10, max_weight=0.45 and adds gate stem.
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["score.py", str(point), "--selection", "sel", "--in-context-cache-gates", str(gates_path)],
+    )
+    score.main()
+
+    assert len(set(seen_score_files)) == 3
+    assert seen_score_files[0].endswith("sel-model-alone.jsonl")
+    assert seen_score_files[1].endswith("sel-model-alone-in-context-cache10-w0.45.jsonl")
+    assert seen_score_files[2].endswith("sel-model-alone-in-context-cache10-w0.45-my_gates.jsonl")
+
+    records = [json.loads(line) for line in (point / "scores.jsonl").read_text().splitlines()]
+    assert len(records) == 3
+    assert "in_context_cache" not in records[0]
+    assert records[1]["in_context_cache"] is True
+    assert records[1]["in_context_cache_order"] == 10
+    assert records[1]["in_context_cache_max_weight"] == 0.45
+    assert "in_context_cache_gates" not in records[1]
+    assert records[2]["in_context_cache"] is True
+    assert records[2]["in_context_cache_gates"] == "my_gates.json"
+
+
+def test_four_invariants_cpu_utf8_normalization_and_non_degenerate_sampling():
+    vocab = 128
+    # 1. Lossless UTF-8 byte round-trip check across diverse strings (ASCII, multi-byte UTF-8, code).
+    utf8_samples = [
+        "The quick brown fox jumps over the lazy dog.",
+        "def fib(n): return n if n < 2 else fib(n - 1) + fib(n - 2)\n",
+        "Tokyo 東京 café naïve — αβγ 🚀",
+        "repeat repeat repeat; a=1, b=2, c=3!",
+    ]
+    for sample in utf8_samples:
+        encoded = list(sample.encode("utf-8"))
+        decoded = bytes(encoded).decode("utf-8")
+        assert decoded == sample
+
+    base = _small_gpt(vocab=vocab)
+    with torch.no_grad():
+        base.lm_head.router.weight.normal_(0, 0.2)
+        for tail in base.lm_head.tails:
+            tail.weight.normal_(0, 0.2)
+    wrapped = InContextCachePredictor(
+        base, bos=BOS, gate_table=GateTable(max_order=12, max_weight=DEFAULT_MAX_WEIGHT), max_context=64
+    )
+    builtin = _small_ic_gpt(vocab=vocab, in_context_order=12, in_context_max_weight=DEFAULT_MAX_WEIGHT)
+    with torch.no_grad():
+        builtin.lm_head.router.weight.normal_(0, 0.2)
+        for tail in builtin.lm_head.tails:
+            tail.weight.normal_(0, 0.2)
+        # Order- and purity-sensitive gate (small at order=1, strong at high-order pure matches).
+        builtin.in_context_gate.bias.fill_(-2.5)
+        builtin.in_context_gate.weight[0, -4:].copy_(torch.tensor([0.2, 2.5, 0.8, 1.0]))
+
+    prompts = [
+        [BOS, 5, 6, 7, 8, 5, 6, 7, 8, 5, 6, 7],              # strong repeated phrase
+        [BOS, 10, 20, 30, 40, 10, 20, 30, 40, 50, 10, 20],   # code-like structured repeats
+        [BOS, 3, 3, 3, 3, 3, 3, 3, 3],                       # single-token repetition stress test
+        [BOS, 12, 25, 37, 48, 59, 71, 83, 95, 107, 119],     # diverse non-repeating prompt
+    ]
+
+    for predictor in (wrapped, builtin):
+        # 2. CPU-only tensors invariant.
+        assert all(p.device.type == "cpu" for p in predictor.parameters())
+
+        for idx_p, prompt in enumerate(prompts):
+            # 3. Normalized next_token_logprobs invariant (|logsumexp| < 1e-5).
+            lp = predictor.next_token_logprobs(prompt)
+            assert lp.device.type == "cpu" and lp.shape == (vocab,)
+            assert torch.isfinite(lp).all()
+            lse = float(torch.logsumexp(lp.double(), dim=-1).item())
+            assert abs(lse) < 1e-5
+
+            # 4. Non-degenerate write.py sampled generation (temperature=0.8, top_k=40, 64 tokens).
+            gen = torch.Generator().manual_seed(100 + idx_p)
+            out = list(write(predictor, prompt, 64, context=64, temperature=0.8, top_k=40, generator=gen, cached=True))
+            assert len(out) == 64
+            four_grams = [tuple(out[i : i + 4]) for i in range(len(out) - 3)]
+            unique_4gram = len(set(four_grams)) / len(four_grams)
+            assert unique_4gram >= 0.35, f"degenerate generation: unique_4gram={unique_4gram:.3f}"
