@@ -103,11 +103,12 @@ def test_scoring_a_text_counts_every_token_of_each_document_once_and_its_bytes_w
         tokens / (math.log(2) * expected_bytes))
 
 
-def hybrid_model():
+def hybrid_model(**changes):
     torch.manual_seed(0)
-    model = GPT(GPTConfig(sequence_len=64, vocab_size=64, n_layer=4, n_embd=32, short_window=8, train_length=16,
-                          head_group=16, attention_dim=24, mixers="CACA", mlp="swiglu", mlp_hidden=16, conv_hidden=16,
-                          shared_decays=True, pair_buckets=(61, 67)))
+    model = GPT(GPTConfig(**{**dict(sequence_len=64, vocab_size=64, n_layer=4, n_embd=32, short_window=8,
+                                    train_length=16, head_group=16, attention_dim=24, mixers="CACA", mlp="swiglu",
+                                    mlp_hidden=16, conv_hidden=16, shared_decays=True, pair_buckets=(61, 67)),
+                             **changes}))
     model.init_weights()
     with torch.no_grad():  # weights that make every layer and table matter, as after training
         for block in model.transformer.h:
@@ -161,3 +162,19 @@ def test_a_predictor_that_cannot_read_a_token_at_a_time_reads_the_row_again():
     model = hybrid_model()
     assert Reader.of(fixed(torch.zeros(64))) is None
     assert Reader.of(OnlineMixture(Mixture(model, [], Gate(32, [])), 0.3, sharpness=(5.0,))) is None
+
+
+@pytest.mark.parametrize("changes", [dict(mlp_blocks=8, mlp_active=2),
+                                     dict(mlp_blocks=8, mlp_active=2, mlp_shift=True, mlp_norm=True)],
+                         ids=["reading-a-token-at-a-time", "reading-the-row-again"])
+def test_a_model_with_hashed_mlps_writes_what_reading_the_row_whole_predicts(changes):
+    model = hybrid_model(**changes)
+    assert (Reader.of(model) is not None) == ("mlp_shift" not in changes)
+    prompt = corpus()[5:25]
+    written = list(write(model, prompt, 20, temperature=0))
+    read = list(prompt)
+    for token in written:
+        with torch.no_grad():
+            assert token == int(model(torch.tensor([read]))[0, -1].argmax())
+        read.append(token)
+

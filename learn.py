@@ -369,11 +369,11 @@ def planned_scale(seconds, decay_over, shape="linear"):
 
 def set_rates(optimizer, tables, gate_optimizer, gate_lr, rate, weight_decay):
     """Give the optimizers their learning rates at `rate` of their peak (the recipe's rates, the tables' and the
-    gate's), and Muon its weight decay."""
+    gate's), and Muon its weight decay (and the hashed MLPs' blocks theirs, in the scale of their rate)."""
     for group in optimizer.param_groups:
         group["lr"] = group["initial_lr"] * rate
-        if group["kind"] == "muon":
-            group["weight_decay"] = weight_decay
+        if group["kind"] in ("muon", "block_adamw"):
+            group["weight_decay"] = weight_decay * group.get("weight_decay_scale", 1.0)
     for table in tables.values():
         table.lr = table.peak * rate
     if gate_optimizer:
@@ -474,6 +474,7 @@ def build(name, vocab, args, bos=0):
                              memory_key_dim=getattr(args, "memory_key_dim", 128),
                              memory_topk=getattr(args, "memory_topk", 8),
                              memory_layer=getattr(args, "memory_layer", 1),
+                             mlp_blocks=getattr(args, "mlp_blocks", 0), mlp_active=getattr(args, "mlp_active", 1),
                              index_suggestions=bool(getattr(args, "index_suggestions", None)),
                              count_table=bool(getattr(args, "count_table", None)), **architecture))
     # the original's own size knob: width = 64 * depth rounded up to heads of 128 (depth 8: width 512, 4 heads)
@@ -550,6 +551,11 @@ def main():
     parser.add_argument("--memory-key-dim", type=int, default=128, help="the width of the memory's query")
     parser.add_argument("--memory-topk", type=int, default=8, help="the memory's rows that each token reads")
     parser.add_argument("--memory-layer", type=int, default=1, help="the block after which the memory adds its rows")
+    parser.add_argument("--mlp-blocks", type=int, default=0,
+                        help="split each SiLU-gated MLP into this many blocks of hidden units, of which each token "
+                             "uses --mlp-active, chosen by hashing the token (gpt.HashedMLP; 0: one dense MLP)")
+    parser.add_argument("--mlp-active", type=int, default=1,
+                        help="the blocks that each token uses, each the MLP's width divided by this")
     parser.add_argument("--index-suggestions", default=None, metavar="DIRECTORY",
                         help="a corpus index whose suggestion at each position (the token that most often followed "
                              "the longest context it holds, by that context's length and the token's share) the "

@@ -39,6 +39,9 @@ class GPTConfig:
     mlp_ratio: int = 2
     mlp: str = "relu2"         # relu2: squared ReLU, mlp_ratio * n_embd wide; swiglu: SiLU-gated, n_embd wide
     mlp_hidden: int = 0        # width of a SiLU-gated MLP (0: n_embd)
+    mlp_blocks: int = 0        # a SiLU-gated MLP's blocks of hidden units, of which each token uses mlp_active, chosen
+                               # by hashing the token (HashedMLP; 0: one dense MLP)
+    mlp_active: int = 1        # the blocks that a token uses, each (mlp_hidden or n_embd) / mlp_active wide
     attention_dim: int = 0     # width of the attention's queries, keys and values (0: n_embd)
     mixers: str = "A"          # each layer's token mixer, the pattern repeated: A = attention, C = CausalGatedConv,
                                # M = GatedMemory
@@ -239,7 +242,7 @@ class MLP(nn.Module):
         # each channel's share of the position before, at first none
         self.time_mix = nn.Parameter(torch.empty(config.n_embd)) if config.mlp_shift else None
 
-    def forward(self, x):
+    def forward(self, x, idx=None):
         if self.time_mix is not None:
             x = torch.lerp(x, F.pad(x[:, :-1], (0, 0, 1, 0)), self.time_mix)
         if self.gated:
@@ -247,6 +250,64 @@ class MLP(nn.Module):
             hidden = F.silu(gate) * value
             return self.c_proj(norm(hidden) if self.hidden_norm else hidden)
         return self.c_proj(F.relu(self.c_fc(x), inplace=True).square())
+
+
+class BlockWeights(nn.Module):
+    """The weights of `blocks` linear maps from in_features to out_features: weight (blocks, out_features, in_features),
+    under the name that one nn.Linear's weight has."""
+
+    def __init__(self, blocks, in_features, out_features):
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(blocks, out_features, in_features))
+
+
+class HashedMLP(nn.Module):
+    """A SiLU-gated MLP of `mlp_blocks` blocks of hidden units, of which each token uses `mlp_active`: one from each of
+    as many equal groups of blocks, chosen by a hash of the token and the layer (as Hash Layers, Roller et al. 2021,
+    route tokens to experts). A token computes what a dense MLP of its blocks' units would, with its hidden units
+    normalized together, so its computation stays that of an MLP mlp_hidden wide while the weights grow with the
+    blocks. The blocks depend on the token alone, never on other positions, and no token is dropped. The tokens of a
+    block are multiplied together, so a block's weights are read once for all of them; a block that no token used
+    gets a gradient of zero, and its weights and their state stay as they were (MuonAdamW's block_adamw)."""
+
+    def __init__(self, config, layer_idx):
+        super().__init__()
+        hidden = config.mlp_hidden or config.n_embd
+        if config.mlp != "swiglu" or config.mlp_active < 1 or config.mlp_blocks % config.mlp_active \
+                or hidden % config.mlp_active:
+            raise ValueError(f"a hashed MLP is SiLU-gated, its {config.mlp_blocks} blocks and {hidden} hidden units "
+                             f"split into {config.mlp_active} equal groups")
+        self.blocks, self.active, self.layer = config.mlp_blocks, config.mlp_active, layer_idx
+        self.c_fc = BlockWeights(self.blocks, config.n_embd, 2 * hidden // self.active)
+        self.c_proj = BlockWeights(self.blocks, hidden // self.active, config.n_embd)
+        self.hidden_norm = config.mlp_norm
+        # each channel's share of the position before, at first none
+        self.time_mix = nn.Parameter(torch.empty(config.n_embd)) if config.mlp_shift else None
+
+    def route(self, idx):
+        """The blocks that each token of idx uses, (*idx.shape, active): the g-th among the g-th group's."""
+        per = self.blocks // self.active
+        return torch.stack([g * per + _hash32(idx ^ (0x9E3779B1 * (self.layer * self.active + g + 1) & 0xFFFFFFFF))
+                            % per for g in range(self.active)], dim=-1)
+
+    def forward(self, x, idx):
+        if self.time_mix is not None:  # along the rows as they are, before their tokens are grouped by block
+            x = torch.lerp(x, F.pad(x[:, :-1], (0, 0, 1, 0)), self.time_mix)
+        flat = x.reshape(-1, x.size(-1))
+        blocks = self.route(idx).reshape(-1)            # each token's blocks, one token after another
+        tokens = blocks.argsort(stable=True) // self.active   # the token of each (token, block), by block
+        counts = torch.bincount(blocks, minlength=self.blocks).tolist()
+        hidden = []
+        for weight, rows in zip(self.c_fc.weight.unbind(0), flat.index_select(0, tokens).split(counts)):
+            gate, value = (rows @ weight.T).chunk(2, dim=-1)
+            hidden.append(F.silu(gate) * value)
+        hidden = torch.cat(hidden)
+        if self.hidden_norm:  # each token's units together, as norm does a dense MLP's
+            squares = flat.new_zeros(len(flat)).index_add(0, tokens, hidden.square().sum(-1))
+            scale = torch.rsqrt(squares / (self.active * hidden.size(-1)) + torch.finfo(hidden.dtype).eps)
+            hidden = hidden * scale.index_select(0, tokens)[:, None]
+        out = torch.cat([rows @ weight.T for weight, rows in zip(self.c_proj.weight.unbind(0), hidden.split(counts))])
+        return flat.new_zeros(flat.shape).index_add(0, tokens, out).view(x.shape)
 
 
 def local_mix(x, weights):
@@ -477,22 +538,23 @@ class Block(nn.Module):
         mixer = config.mixers[layer_idx % len(config.mixers)].upper()
         self.attn = {"A": CausalSelfAttention, "C": CausalGatedConv, "M": GatedMemory}[mixer](
             *((config,) if mixer == "A" else (config, layer_idx)))
-        self.mlp = MLP(config)
+        self.mlp = HashedMLP(config, layer_idx) if config.mlp_blocks else MLP(config)
         self.mixer_norm = DynamicTanh(config.n_embd) if config.branch_tanh else None
         self.mlp_norm = DynamicTanh(config.n_embd) if config.branch_tanh else None
 
-    def forward(self, x, ve, cos_sin, window):
+    def forward(self, x, ve, cos_sin, window, idx):
+        """The block's output for x (B, T, C) at the positions of the tokens idx (B, T)."""
         x = x + self.attn(self.mixer_norm(x) if self.mixer_norm else norm(x), ve, cos_sin, window)
-        return x + self.mlp(self.mlp_norm(x) if self.mlp_norm else norm(x))
+        return x + self.mlp(self.mlp_norm(x) if self.mlp_norm else norm(x), idx)
 
-    def step(self, x, ve, cos_sin, window, cache):
+    def step(self, x, ve, cos_sin, window, cache, idx):
         """forward at a row's next position, x (1, 1, C), with what the earlier positions left in `cache`."""
         read = self.mixer_norm(x) if self.mixer_norm else norm(x)
         if isinstance(self.attn, CausalSelfAttention):
             x = x + self.attn.step(read, ve, cos_sin, window, cache)
         else:
             x = x + self.attn.step(read, ve, cache)
-        return x + self.mlp(self.mlp_norm(x) if self.mlp_norm else norm(x))
+        return x + self.mlp(self.mlp_norm(x) if self.mlp_norm else norm(x), idx)
 
 
 class HierarchicalHead(nn.Module):
@@ -708,7 +770,11 @@ class GPT(nn.Module):
                     + (self.state_tables.rows.weight.numel() if self.state_tables is not None else 0)
                     + (self.memory.values.weight.numel() if self.memory is not None else 0)
                     + self.resid_lambdas.numel() + self.x0_lambdas.numel()
-                    + sum(p.numel() for p in self.lm_head.parameters()) - self.lm_head.active_weight_count())
+                    + sum(p.numel() for p in self.lm_head.parameters()) - self.lm_head.active_weight_count()
+                    # the blocks of hashed MLPs that a token does not use
+                    + sum((block.mlp.c_fc.weight.numel() + block.mlp.c_proj.weight.numel())
+                          * (block.mlp.blocks - block.mlp.active) // block.mlp.blocks
+                          for block in self.transformer.h if isinstance(block.mlp, HashedMLP)))
         attn = sum(12 * self.config.n_head * self.head_dim * min(window, sequence_len)
                    for block, window in zip(self.transformer.h, self.windows)
                    if isinstance(block.attn, CausalSelfAttention))
@@ -748,7 +814,17 @@ class GPT(nn.Module):
                  + ([self.count_gates] if self.count_gates is not None else []),
                  lr=scalar_lr, betas=(0.96, 0.95)),
         ]
-        matrices = [p for name, p in self.transformer.h.named_parameters() if not small_block_weight(name)]
+        # The hashed MLPs' blocks learn by Adam on the blocks a batch used, each element by about the step that Muon
+        # gives an element of a matrix as wide as the model, and decaying by as much a step as Muon's weights do:
+        # Muon's work grows with every weight it orthogonalizes, so on blocks many times an MLP's weights it would
+        # cost an update more than the blocks' computation does.
+        blocks = [p for p in self.transformer.h.parameters() if p.dim() > 2]
+        if blocks:
+            ratio = self.config.n_embd ** 0.5   # Muon's rate over the blocks'
+            groups.append(dict(adam, kind="block_adamw", params=blocks, lr=matrix_lr / ratio,
+                               weight_decay=weight_decay * ratio, weight_decay_scale=ratio))
+        matrices = [p for name, p in self.transformer.h.named_parameters()
+                    if not small_block_weight(name) and p.dim() == 2]
         if self.ngram_proj is not None:
             matrices.append(self.ngram_proj.weight)
         if self.memory is not None:
@@ -838,7 +914,7 @@ class GPT(nn.Module):
             if hint is not None and i == mid:
                 x = x + self.count_gates[1] * hint
             ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
-            x = block(x, ve, cos_sin, self.windows[i])
+            x = block(x, ve, cos_sin, self.windows[i], idx)
             if self.memory is not None and i == self.config.memory_layer:
                 x = x + self.memory(norm(x))
         if hint is not None:
@@ -880,7 +956,7 @@ class GPT(nn.Module):
         for i, block in enumerate(self.transformer.h):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
             ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
-            x = block.step(x, ve, cos_sin, self.windows[i], layers[i])
+            x = block.step(x, ve, cos_sin, self.windows[i], layers[i], idx)
         x = norm(x)
         cache["position"], cache["previous"] = position + 1, token
         return self.lm_head(x)[0, 0], x[0, 0]
@@ -924,8 +1000,8 @@ def muon_step_fused(stacked_grads, stacked_params, momentum_buffer, second_momen
 
 
 class MuonAdamW(torch.optim.Optimizer):
-    """Muon for the block matrices, Adam on the rows a batch used for the tables of token pairs, and AdamW (the fused
-    CPU kernel) for everything else."""
+    """Muon for the block matrices, Adam on the rows a batch used for the tables of token pairs and on the blocks a
+    batch used for hashed MLPs, and AdamW (the fused CPU kernel) for everything else."""
 
     def __init__(self, param_groups):
         super().__init__(param_groups, defaults={})
@@ -963,6 +1039,27 @@ class MuonAdamW(torch.optim.Optimizer):
                         beta1=group["betas"][0], beta2=group["betas"][1], lr=group["lr"], eps=group["eps"],
                         maximize=False)
 
+    def _step_block_adamw(self, group):
+        """AdamW on the blocks (weight[i]) that the batch used, those with a gradient; the others keep their weights
+        and state as they are, as Adam on the rows a batch used keeps a table's other rows."""
+        for p in group["params"]:
+            if p.grad is None:
+                continue
+            state = self.state[p]
+            if not state:
+                state["step"] = torch.zeros((), dtype=torch.float32)
+                state["exp_avg"] = torch.zeros_like(p)
+                state["exp_avg_sq"] = torch.zeros_like(p)
+            whole = [p, p.grad, state["exp_avg"], state["exp_avg_sq"]]
+            used = p.grad.flatten(1).ne(0).any(1)
+            taken = whole if used.all() else [tensor[used] for tensor in whole]
+            adamw(taken[:1], taken[1:2], taken[2:3], taken[3:4], [], [state["step"]], fused=True, amsgrad=False,
+                  beta1=group["betas"][0], beta2=group["betas"][1], lr=group["lr"],
+                  weight_decay=group["weight_decay"], eps=group["eps"], maximize=False)
+            if taken is not whole:
+                for tensor, part in zip(whole[:1] + whole[2:], taken[:1] + taken[2:]):
+                    tensor[used] = part
+
     def _step_muon(self, group):
         params = group["params"]
         p = params[0]
@@ -989,5 +1086,7 @@ class MuonAdamW(torch.optim.Optimizer):
                 self._step_adamw(group)
             elif group["kind"] == "sparse_adam":
                 self._step_sparse_adam(group)
+            elif group["kind"] == "block_adamw":
+                self._step_block_adamw(group)
             else:
                 self._step_muon(group)

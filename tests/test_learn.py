@@ -52,6 +52,18 @@ def test_the_optimizers_learn_at_a_share_of_their_peak_rates_and_muon_decays_its
     assert all(group["lr"] == group["initial_lr"] for group in optimizer.param_groups) and table.lr == 0.1
 
 
+def test_a_hashed_mlps_blocks_decay_by_as_much_a_step_as_muons_matrices_at_any_rate():
+    model = GPT(GPTConfig(sequence_len=64, vocab_size=64, n_layer=2, n_embd=32, short_window=8, train_length=16,
+                          head_group=16, mlp="swiglu", mlp_blocks=4))
+    optimizer = model.setup_optimizer(unembedding_lr=0.004, embedding_lr=0.3, matrix_lr=0.02, weight_decay=0.2,
+                                      adam_betas=(0.8, 0.95), scalar_lr=0.5)
+    for rate, weight_decay in ((1.0, 0.2), (0.5, 0.05)):
+        set_rates(optimizer, {}, None, 1e-3, rate, weight_decay)
+        decays = {group["kind"]: group["lr"] * group["weight_decay"] for group in optimizer.param_groups
+                  if group["kind"] in ("muon", "block_adamw")}
+        assert decays["block_adamw"] == pytest.approx(decays["muon"]) == pytest.approx(0.02 * rate * weight_decay)
+
+
 def test_a_mix_lists_sources_with_their_weights():
     assert parse_mix(["fineweb-edu:2", "common-pile"]) == [("fineweb-edu", 2), ("common-pile", 1)]
 
@@ -328,6 +340,32 @@ def test_the_layer_findings_build_into_the_model_and_a_point_gives_them_back(tmp
     _, loaded, _, _, _ = score.load_point(tmp_path)
     x = torch.randint(0, 512, (1, 30))
     assert torch.allclose(loaded(x), model(x), atol=1e-6)
+
+
+def test_hashed_mlps_build_in_place_of_the_dense_ones_and_a_point_gives_them_back(tmp_path, monkeypatch):
+    import types
+
+    import score
+    from gpt import HashedMLP
+    settings = dict(width=64, layers=2, window_pattern=None, long_window=0, ngram_orders=[], ngram_rows=0,
+                    ngram_width=0, match_table=0, state_heads=0, state_keys=256, state_dims=16, mlp_blocks=8,
+                    mlp_active=2)
+    torch.manual_seed(0)
+    model = build("hybrid-pairs", 512, argparse.Namespace(**settings))
+    model.init_weights()
+    assert all(isinstance(block.mlp, HashedMLP) for block in model.transformer.h)
+    assert tuple(model.transformer.h[0].mlp.c_fc.weight.shape) == (8, 32, 64)   # blocks of 16 of the 32 units
+    dense = build("hybrid-pairs", 512, argparse.Namespace(**{**settings, "mlp_blocks": 0, "mlp_active": 1}))
+    assert model.estimate_flops(1024) == dense.estimate_flops(1024)   # a token computes as much as with one MLP
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.add_(torch.randn_like(parameter) * 0.01)
+    save_scored(tmp_path, model, [], Gate(64, []), shared=True, kind="hybrid-pairs", hours=1.0, cooldown=0.0)
+    torch.save(dict(model=model.state_dict()), tmp_path / "checkpoint.pt")   # what a shared point reads its tables from
+    monkeypatch.setattr(score.Tokenizer, "load", lambda path: types.SimpleNamespace(vocab=512, bos=0))
+    _, loaded, _, _, _ = score.load_point(tmp_path)
+    x = torch.randint(0, 512, (1, 30))
+    assert loaded.config.mlp_blocks == 8 and torch.allclose(loaded(x), model(x), atol=1e-6)
 
 
 def test_current_commit_prefers_git_over_stamp(tmp_path):
