@@ -82,8 +82,15 @@ def test_unindented_code_recovers_bracket_depth_after_an_ambiguous_comment(token
     assert torch.equal(combined[:, len(prior):], syntax.rows(torch.tensor([suffix])))
 
 
-@pytest.mark.parametrize("line, reference", [(b"(don't)", b"(word)"), (b"${#arr[@]}", b"${arr[@]}")],
-                         ids=["prose-apostrophe", "bash-array-length"])
+@pytest.mark.parametrize("line, reference", [
+    (b"(don't)", b"(word)"),
+    (b"(1'000)", b"(1000)"),
+    (b"${#arr[@]}", b"${arr[@]}"),
+    (b"  print(f'{x}')", b"  print('{x}')"),
+    (b"  (rb'[')", b"  ('[')"),
+    (b"  (r'''[)''')", b"  ('''[)''')"),
+], ids=["prose-apostrophe", "cpp-digit-sep", "bash-array-length", "python-fstring", "python-rbstring",
+        "python-raw-triple"])
 def test_apostrophe_and_hash_inside_words_preserve_bracket_closers(tokenizer, line, reference):
     syntax = SyntaxVocabulary(tokenizer)
     rows = [syntax.rows(torch.tensor([byte_ids(tokenizer, data)]))[:, -1] for data in (line, reference)]

@@ -21,6 +21,10 @@ enum {
     FEATURE_FIELDS = 7,
 };
 
+enum QuotePrefix {
+    QP_NONE, QP_R, QP_BF, QP_DONE, QP_WORD,
+};
+
 typedef struct {
     uint32_t depth[3];
     uint8_t indent;
@@ -28,6 +32,7 @@ typedef struct {
     uint8_t mode;
     uint8_t progress;
     uint8_t previous;
+    uint8_t quote_prefix;
 } SyntaxState;
 
 size_t syntax_state_size(void) {
@@ -55,6 +60,25 @@ static inline int ascii_space(uint8_t c) {
     return c == ' ' || (c >= '\t' && c <= '\r');
 }
 
+static inline void update_quote_prefix(SyntaxState *s, uint8_t c) {
+    if (s->mode != CODE || !ascii_word_byte(c)) {
+        s->quote_prefix = QP_NONE;
+        return;
+    }
+    uint8_t lo = (c >= 'A' && c <= 'Z') ? (uint8_t)(c + ('a' - 'A')) : c;
+    if (s->quote_prefix == QP_NONE) {
+        if (lo == 'r') s->quote_prefix = QP_R;
+        else if (lo == 'b' || lo == 'f') s->quote_prefix = QP_BF;
+        else if (lo == 'u') s->quote_prefix = QP_DONE;
+        else s->quote_prefix = QP_WORD;
+    } else if ((s->quote_prefix == QP_R && (lo == 'b' || lo == 'f'))
+               || (s->quote_prefix == QP_BF && lo == 'r')) {
+        s->quote_prefix = QP_DONE;
+    } else {
+        s->quote_prefix = QP_WORD;
+    }
+}
+
 static inline void code(SyntaxState *s, uint8_t c) {
     // Recover at the next unindented line while allowing a closer to continue the preceding line.
     if (!s->in_body && !s->indent && c != ' ' && c != '\t' && c != '\r' && c != '\n'
@@ -73,7 +97,7 @@ static inline void code(SyntaxState *s, uint8_t c) {
         break;
     case '/': s->mode = SLASH; break;
     case '\'':
-        if (!ascii_word_byte(s->previous)) {
+        if (s->quote_prefix < QP_WORD) {
             s->mode = SINGLE;
             s->progress = ONE_QUOTE;
         }
@@ -142,6 +166,7 @@ static inline void scan_byte(SyntaxState *s, uint8_t c) {
     case TRIPLE_DOUBLE: quoted(s, c, '"', 1); break;
     }
     line(s, c);
+    update_quote_prefix(s, c);
     s->previous = c;
 }
 
