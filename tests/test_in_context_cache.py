@@ -1632,3 +1632,40 @@ def test_cpu_normalization_and_non_degenerate_sampling():
             four_grams = [tuple(out[i : i + 4]) for i in range(len(out) - 3)]
             unique_4gram = len(set(four_grams)) / len(four_grams)
             assert unique_4gram >= 0.35, f"degenerate generation: unique_4gram={unique_4gram:.3f}"
+
+
+def test_zero_lambda_preserves_right_derivative_in_mix():
+    idx = torch.tensor([[BOS, 1, 2, 1]], dtype=torch.long)
+    base_logp = torch.log_softmax(torch.randn(1, 4, 8, dtype=torch.float64), dim=-1)
+    lam = torch.zeros(1, 4, dtype=torch.float64, requires_grad=True)
+    mixed = mix_logprobs_differentiable(idx, lam, base_logp, BOS, max_order=4)
+    # Total probability stays 1 identically for all lam >= 0, so its right-derivative at lam == 0 must be 0.
+    mixed.exp().sum(-1)[0, 3].backward()
+    assert abs(float(lam.grad[0, 3].item())) < 1e-12
+
+    nll_base = -base_logp[0, 3, 2]
+    lam_scalar = torch.tensor(0.0, dtype=torch.float64, requires_grad=True)
+    target_prob = torch.tensor(1.0, dtype=torch.float64)
+    nll = mix_target_nll(nll_base, lam_scalar, target_prob)
+    nll.backward()
+    expected = -(1.0 / float(base_logp[0, 3, 2].exp().item()) - 1.0)
+    assert abs(float(lam_scalar.grad.item()) - expected) < 1e-10
+
+
+def test_posthoc_wrapper_matches_target_and_full_under_cpu_bf16():
+    torch.manual_seed(0)
+    base = _small_gpt(vocab=64)
+    with torch.no_grad():
+        base.lm_head.router.weight.normal_(0, 0.3)
+        for tail in base.lm_head.tails:
+            tail.weight.normal_(0, 0.3)
+    wrapped = InContextCachePredictor(base, bos=BOS, gate_table=GateTable(max_order=8, max_weight=0.5))
+    x = torch.tensor([[BOS, 1, 2, 3, 1, 2, 3, 4], [BOS, 5, 6, 5, 6, 5, 6, 7]], dtype=torch.long)
+    y = torch.tensor([[1, 2, 3, 1, 2, 3, 4, -1], [5, 6, 5, 6, 5, 6, 7, 8]], dtype=torch.long)
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        full = wrapped(x)
+        nll = wrapped(x, y, reduction="none").view_as(y)
+    valid = y != -1
+    gathered = -full.gather(-1, y.clamp_min(0).unsqueeze(-1)).squeeze(-1)
+    assert torch.allclose(nll[valid].float(), gathered[valid].float(), atol=1e-5)
+    assert float(torch.logsumexp(full.double(), dim=-1).abs().max().item()) < 1e-5

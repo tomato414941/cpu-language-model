@@ -286,7 +286,7 @@ static void zero_scan_outputs(
     }
 }
 
-int context_cache_scan_targets(
+int context_cache_scan_targets_v2(
     const int64_t *idx,
     const int64_t *y,
     const uint8_t *learn_mask,
@@ -425,7 +425,7 @@ int context_cache_scan_targets(
     return CTX_OK;
 }
 
-int context_cache_mix_logprobs(
+int context_cache_mix_logprobs_v2(
     const int64_t *idx,
     const uint8_t *learn_mask,
     const float *lam,

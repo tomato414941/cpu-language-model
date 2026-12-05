@@ -639,8 +639,9 @@ class HierarchicalHead(nn.Module):
         flat = hidden.reshape(-1, hidden.size(-1))
         router = self.router(flat)
         if targets is None:  # log-probabilities over the whole vocabulary
-            root = F.log_softmax(router, dim=-1)
-            logp = torch.cat([root[:, group:group + 1] + F.log_softmax(self.tail_logits(tail, flat), dim=-1)
+            acc = torch.promote_types(router.dtype, torch.float32)
+            root = F.log_softmax(router.to(acc), dim=-1)
+            logp = torch.cat([root[:, group:group + 1] + F.log_softmax(self.tail_logits(tail, flat).to(acc), dim=-1)
                               for group, tail in enumerate(self.tails)], dim=-1)
             if self.places is not None:
                 logp = logp.index_select(-1, self.places)
@@ -1261,7 +1262,10 @@ class GPT(nn.Module):
                 x = x + self.in_context_resid_gates[0] * ic_hint
         x0 = x
         cos_sin = self.cos[:, position:position + 1], self.sin[:, position:position + 1]
-        layers = cache.setdefault("layers", [{} for _ in self.transformer.h])
+        layers = cache.get("layers")
+        if layers is None:
+            layers = [{} for _ in self.transformer.h]
+            cache["layers"] = layers
         mid = self.config.n_layer // 2
         shallow = self.config.exit_layer or self.config.n_layer
         for i, block in enumerate(self.transformer.h[:shallow]):
@@ -1276,8 +1280,10 @@ class GPT(nn.Module):
             # the next position of the row of the tokens that went on, one set of caches for each time through
             at = cache.get("deep_position", 0)
             deep_cos_sin = self.cos[:, at:at + 1], self.sin[:, at:at + 1]
-            loops = cache.setdefault("deep", [[{} for _ in range(shallow, self.config.n_layer)]
-                                              for _ in range(self.config.deep_loops)])
+            loops = cache.get("deep")
+            if loops is None:
+                loops = [[{} for _ in range(shallow, self.config.n_layer)] for _ in range(self.config.deep_loops)]
+                cache["deep"] = loops
             h = x
             for caches in loops:
                 for i in range(shallow, self.config.n_layer):

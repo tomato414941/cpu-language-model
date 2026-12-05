@@ -411,6 +411,20 @@ class IncrementalSuffixCache:
         )
 
 
+def _log_mix_smooth(base_d: torch.Tensor, eff_lam: torch.Tensor, prob_d: torch.Tensor) -> torch.Tensor:
+    """Exact log((1 - lam) * exp(base_d) + lam * prob_d) in float64 with exact right-derivative at lam == 0."""
+    log_base = base_d + torch.log1p(-eff_lam)
+    has_prob = prob_d > 0.0
+    ones = torch.ones_like(prob_d)
+    zeros = torch.zeros_like(prob_d)
+    log_prob = torch.log(torch.where(has_prob, prob_d, ones))
+    log_cache_est = torch.where(has_prob & (eff_lam > 0.0), log_prob + torch.log(eff_lam.clamp_min(1e-300)), log_base)
+    m = torch.maximum(log_base, log_cache_est).detach()
+    p_scaled = ((1.0 - eff_lam) * torch.exp(base_d - m)
+                + torch.where(has_prob, eff_lam * torch.exp((log_prob - m).clamp(max=700.0)), zeros))
+    return m + torch.log(p_scaled)
+
+
 def mix_target_nll(
     nll_base: torch.Tensor,
     lam: torch.Tensor,
@@ -424,14 +438,7 @@ def mix_target_nll(
         nll_d = torch.where(valid, nll_d, torch.zeros_like(nll_d))
     lam_d = torch.as_tensor(lam, dtype=torch.float64, device=nll_base.device).clamp(min=0.0, max=1.0 - 1e-7)
     prob_d = torch.as_tensor(target_prob, dtype=torch.float64, device=nll_base.device).clamp(min=0.0)
-
-    log_base = torch.log1p(-lam_d) - nll_d
-    cache_mass = lam_d * prob_d
-    has_cache = cache_mass > 0.0
-    safe_mass = torch.where(has_cache, cache_mass, torch.ones_like(cache_mass))
-    log_cache = torch.log(safe_mass)
-    mixed_logp = torch.where(has_cache, torch.logaddexp(log_base, log_cache), log_base)
-    nll = -mixed_logp
+    nll = -_log_mix_smooth(-nll_d, lam_d, prob_d)
     if valid is not None:
         nll = torch.where(valid, nll, torch.zeros_like(nll))
     return nll.to(out_dtype)
@@ -526,12 +533,7 @@ def mix_logprobs_differentiable(
     base_d = base_logp.to(torch.float64)
     lam_d = lam.to(device=base_logp.device, dtype=torch.float64).clamp(min=0.0, max=1.0 - 1e-7)
     eff_lam = torch.where(has_match, lam_d, torch.zeros_like(lam_d))[..., None]
-    log_base = base_d + torch.log1p(-eff_lam)
-    cache_mass = eff_lam * cache_prob
-    has_cache = cache_mass > 0.0
-    safe_mass = torch.where(has_cache, cache_mass, torch.ones_like(cache_mass))
-    log_cache = torch.log(safe_mass)
-    mixed = torch.where(has_cache, torch.logaddexp(log_base, log_cache), log_base)
+    mixed = _log_mix_smooth(base_d, eff_lam, cache_prob)
     return mixed.to(out_dtype)
 
 

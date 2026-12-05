@@ -188,8 +188,8 @@ _INT64_MAX = (1 << 63) - 1
 @cache
 def _context_cache_kernels():
     try:
-        scan = _native.context_cache_scan_targets
-        mix = _native.context_cache_mix_logprobs
+        scan = _native.context_cache_scan_targets_v2
+        mix = _native.context_cache_mix_logprobs_v2
     except (AttributeError, OSError) as error:
         raise RuntimeError(
             "in-context cache requires rebuilding the native kernels with native/build.sh"
