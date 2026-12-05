@@ -199,10 +199,10 @@ def test_a_model_with_a_memory_at_zero_predicts_as_without_and_learns_only_the_r
 
 
 @pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, MEMORY, dict(PAIRS, mlp_blocks=16, mlp_active=2, mlp_norm=True),
-                                     dict(MEMORY, exit_layer=2, deep_loops=2),
+                                     dict(MEMORY, exit_layer=2, deep_loops=2), EXITS,
                                      dict(PAIRS, exit_layer=1, exit_share=1.0, deep_loops=3)],
                          ids=["attention", "hybrid", "hybrid-pairs", "gated-memory", "hashed-mlps", "exits-and-loops",
-                              "loops-alone"])
+                              "exits-and-loops-with-layer-findings", "loops-alone"])
 def test_a_model_reading_one_token_at_a_time_predicts_as_it_does_reading_the_row_whole(changes):
     model = tiny(**changes).eval()
     x = torch.randint(0, 64, (1, 60))  # longer than the windows (8) and the lags of the second layer (56)
@@ -450,3 +450,71 @@ def test_a_model_whose_tokens_leave_and_its_optimizer_go_on_from_a_checkpoint_as
     update(model, optimizer)
     update(resumed, resumed_optimizer)
     assert torch.equal(resumed(x), model(x))
+
+
+def deep_reads(model, x):
+    """What the first block after the exit reads at its first pass, the state that the last block gives at its last
+    pass, which tokens went on, and the model's final hidden states, for the rows x."""
+    seen = {}
+    shallow, deep = model.transformer.h[model.config.exit_layer - 1], model.transformer.h[model.config.exit_layer]
+    hooks = [shallow.register_forward_hook(lambda module, args, out: seen.update(shallow=out)),
+             deep.register_forward_pre_hook(lambda module, args: seen.setdefault("read", args)),
+             model.transformer.h[-1].register_forward_hook(lambda module, args, out: seen.update(last=out))]
+    with torch.no_grad():
+        _, hidden = model(x, hidden=True)
+        on = model.exit_scores(seen["shallow"]) + model.exit_bias > 0
+    for hook in hooks:
+        hook.remove()
+    return seen["read"], seen["last"], on, hidden
+
+
+def test_the_blocks_after_the_exit_read_zeros_after_the_tokens_that_went_on_and_nothing_of_those_that_left():
+    model = tiny(**dict(EXITS, mixers="MCMC")).eval()   # convolutions after the exit, which read the whole row at once
+    (read, ve, _, _, idx), _, on, _ = deep_reads(model, torch.randint(1, 64, (4, 40)))
+    counts = on.sum(1)
+    assert counts.min() < counts.max() == read.size(1)   # rows of their own padded to the longest
+    for row, count in enumerate(counts.tolist()):
+        assert (read[row, count:] == 0).all() and (idx[row, count:] == 0).all()
+        assert ve is None or (ve[row, count:] == 0).all()
+        assert (read[row, :count] != 0).any(-1).all()
+
+
+def test_the_tokens_that_go_on_leave_the_last_block_with_the_state_it_gave_them_and_the_others_keep_theirs():
+    model = tiny(**dict(EXITS, attention_norm=False, mlp_norm=False)).eval()
+    with torch.no_grad():   # states far larger than what the last blocks add to them
+        model.x0_lambdas[2:].fill_(40.0)
+    x = torch.randint(0, 64, (2, 40))
+    _, last, on, hidden = deep_reads(model, x)
+    for row in range(2):
+        went = on[row].nonzero()[:, 0]
+        assert torch.equal(hidden[row, went], F.rms_norm(last[row, :len(went)], (last.size(-1),)))
+
+
+@pytest.mark.parametrize("share, nearest", [(0.75, 1.0), (0.25, 0.0)])
+def test_balancing_lets_on_the_share_nearest_the_one_asked_for_when_every_token_scores_alike(share, nearest):
+    model = tiny(**dict(EXITS, exit_share=share)).train()
+    x = torch.randint(0, 64, (2, 33))
+    with torch.no_grad():
+        model.exit_router.weight.zero_()
+        model(x[:, :-1], x[:, 1:])
+        model.balance_exits()
+        model(x[:, :-1], x[:, 1:])
+        assert model.balance_exits() == nearest
+
+
+def test_balancing_without_an_update_gives_the_share_and_leaves_the_bias_where_it_was():
+    model = tiny(**EXITS).train()
+    x = torch.randint(0, 64, (2, 33))
+    with torch.no_grad():
+        model.exit_bias.fill_(9.0)
+        model(x[:, :-1], x[:, 1:])
+        assert model.balance_exits(update=False) == 1.0 and float(model.exit_bias) == 9.0
+        assert model.balance_exits(update=False) is None   # nothing read since
+
+
+@pytest.mark.parametrize("changes", [dict(exit_share=0.0), dict(exit_share=1.5), dict(deep_loops=0), dict(deep_loops=2),
+                                     dict(exit_layer=4), dict(exit_layer=2, exit_share=0.0)])
+def test_a_model_refuses_exit_settings_that_do_nothing_or_cannot_be(changes):
+    with pytest.raises(ValueError):
+        GPT(GPTConfig(sequence_len=64, vocab_size=64, n_layer=4, n_embd=32, short_window=8, train_length=16,
+                      head_group=16, **changes))

@@ -484,6 +484,9 @@ def build(name, vocab, args, bos=0):
         raise ValueError("--mlp-blocks requires a GPT recipe")
     if getattr(args, "code_syntax", False):
         raise ValueError("--code-syntax requires a GPT recipe")
+    if (getattr(args, "exit_layer", 0) or getattr(args, "exit_share", 0.5) != 0.5
+            or getattr(args, "deep_loops", 1) != 1):
+        raise ValueError("--exit-layer, --exit-share and --deep-loops require a GPT recipe")
     # the original's own size knob: width = 64 * depth rounded up to heads of 128 (depth 8: width 512, 4 heads)
     width = -(-64 * args.depth // 128) * 128
     return OriginalGPT(OriginalConfig(sequence_len=EVAL_LENGTH, vocab_size=vocab, n_layer=args.depth,
@@ -513,6 +516,20 @@ def current_commit(root="."):
         text = open(stamp).read().strip()
         return text or None
     return None
+
+
+def held_weights(model, only):
+    """The weights that --only (prefixes of names) leaves out, with the values that they keep: none without it."""
+    return [(parameter, parameter.detach().clone()) for name, parameter in model.named_parameters()
+            if only and not name.startswith(SPARSE) and not name.startswith(tuple(only))]
+
+
+def balance_exits(model, learn, held):
+    """After an update, the share of its tokens that went on through the blocks after --exit-layer (gpt.GPT.deep;
+    None without a router). The router's bias moves toward letting on --exit-share of them, unless the layers do not
+    learn (--learn tables) or --only leaves the bias out."""
+    frozen = learn == "tables" or any(parameter is model.exit_bias for parameter, _ in held)
+    return model.balance_exits(update=not frozen)
 
 
 def main():
@@ -632,6 +649,12 @@ def main():
         parser.error("--mlp-blocks requires a GPT recipe")
     if args.code_syntax and args.model == "original":
         parser.error("--code-syntax requires a GPT recipe")
+    if args.model == "original" and (args.exit_layer or args.exit_share != 0.5 or args.deep_loops != 1):
+        parser.error("--exit-layer, --exit-share and --deep-loops require a GPT recipe")
+    if not 0 < args.exit_share <= 1 or args.deep_loops < 1 or args.exit_layer < 0:
+        parser.error("--exit-share is in (0, 1], --deep-loops at least 1 and --exit-layer at least 0")
+    if args.deep_loops != 1 and not args.exit_layer:
+        parser.error("--deep-loops loops the blocks after --exit-layer")
     if args.decay_over is not None and args.cooldown:
         parser.error("--decay-over plans the run's own fall; --cooldown cools a copy of a run at its rates")
     os.makedirs(args.out, exist_ok=True)
@@ -720,9 +743,7 @@ def main():
         added = load(checkpoint)
         print(f"resumed at step {state['step']} after {state['seconds'] / 3600:.2f} h"
               + (f", with new tables {added}" if added else ""), flush=True)
-    # the weights that --only leaves out, with the values that they keep
-    held = [(parameter, parameter.detach().clone()) for name, parameter in model.named_parameters()
-            if args.only and not name.startswith(SPARSE) and not name.startswith(tuple(args.only))]
+    held = held_weights(model, args.only)
     if args.only:
         learning = sum(parameter.numel() for parameter in dense) - sum(value.numel() for _, value in held)
         print(f"only {' '.join(args.only)} learn among the layers: {learning:,} weights", flush=True)
@@ -814,8 +835,8 @@ def main():
         if lookahead:
             lookahead.step()
         model.zero_grad(set_to_none=True)
-        if hasattr(model, "balance_exits"):  # the router's share of tokens that go on, toward the one asked for
-            loop["deep_share"] = model.balance_exits()
+        if hasattr(model, "balance_exits"):
+            loop["deep_share"] = balance_exits(model, args.learn, held)
         if not math.isfinite(total):
             raise RuntimeError(f"the loss became {total} at step {state['step']}")
         state["step"] += 1

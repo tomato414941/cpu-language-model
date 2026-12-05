@@ -721,12 +721,13 @@ class GPT(nn.Module):
         # Its bias does not learn by gradient: balance_exits sets it so that exit_share of the tokens go on, and as a
         # weight it is averaged with the router's. The tokens that go on read the deep blocks as a row of their own,
         # so the others cost those blocks nothing.
+        if not 0 < config.exit_share <= 1 or config.deep_loops < 1:
+            raise ValueError("a share in (0, 1] of the tokens goes on, through the blocks at least once")
         if config.deep_loops != 1 and not config.exit_layer:
             raise ValueError("the blocks that loop are those after exit_layer")
         if config.exit_layer:
-            if not 0 < config.exit_layer < config.n_layer or not 0 < config.exit_share <= 1 or config.deep_loops < 1:
-                raise ValueError(f"tokens leave after 1 to {config.n_layer - 1} blocks, a share in (0, 1] of them "
-                                 f"goes on, at least once")
+            if not 0 < config.exit_layer < config.n_layer:
+                raise ValueError(f"tokens leave after 1 to {config.n_layer - 1} blocks")
             if config.memory_sub_keys and config.memory_layer >= config.exit_layer:
                 raise ValueError("the memory reads every token, so it comes before the blocks that tokens may skip")
         with torch.random.fork_rng(devices=[]):  # the other weights start as they would without it
@@ -810,7 +811,7 @@ class GPT(nn.Module):
             torch.nn.init.uniform_(ve.weight, -s, s)
         if self.exit_router is not None:  # logits about one wide, and the bias where exit_share of them are above zero
             torch.nn.init.uniform_(self.exit_router.weight, -s, s)
-            self.exit_bias.fill_(float(torch.special.ndtri(torch.tensor(self.config.exit_share))))
+            self.exit_bias.fill_(float(torch.special.ndtri(torch.tensor(self.config.exit_share, dtype=torch.float64))))
         self.cos, self.sin = self._rotary(self.rotary_seq_len, self.head_dim)
 
     def _rotary(self, seq_len, head_dim, base=10000):
@@ -1018,27 +1019,34 @@ class GPT(nn.Module):
         x = norm(x)
         return x if self.state_tables is None else x + self.state_tables(x)
 
-    def exit_logits(self, x):
-        """The router's logit at each position of x (B, T, C), from that position's state alone: above zero, the
-        token goes on through the blocks after exit_layer."""
-        return (self.exit_router(norm(x)) + self.exit_bias).squeeze(-1)
+    def exit_scores(self, x):
+        """The router's logit at each position of x (B, T, C), from that position's state alone and without its bias:
+        above minus the bias, the token goes on through the blocks after exit_layer."""
+        return self.exit_router(norm(x)).squeeze(-1)
 
     def deep(self, x, x0, idx, hint):
         """x (B, T, C) after the blocks after exit_layer: each row's tokens that go on, in their order, read those
         blocks deep_loops times as a row of their own, at positions 0, 1, ... of it, and the others keep x."""
         B, T, _ = x.shape
-        logits = self.exit_logits(x) if self.exit_router is not None else None
-        on = logits > 0 if logits is not None else torch.ones(B, T, dtype=torch.bool)
-        if self.training and logits is not None:
-            self.exit_tally.append((logits.detach() - self.exit_bias).flatten())
+        if self.exit_router is not None:
+            scores = self.exit_scores(x)
+            if self.training:
+                self.exit_tally.append(scores.detach().flatten())
+            logits = scores + self.exit_bias
+            on = logits > 0
+        else:
+            logits, on = None, torch.ones(B, T, dtype=torch.bool)
         counts = on.sum(1)
-        # at least one position, which adds nothing if no token went on, so that the deep blocks still get gradients
+        # at least one position, so that the deep blocks still get gradients if no token went on
         width = max(int(counts.max()), 1)
-        # each row's positions that go on, first and in order (the rest after them, which they cannot read)
+        # each row's positions that go on, first and in order; after them, padding that holds zeros
         order = torch.argsort((~on).to(torch.uint8), dim=1, stable=True)[:, :width]
         rows = torch.arange(B)[:, None].expand(B, width)
-        start, h0, deep_idx = x[rows, order], x0[rows, order], idx[rows, order]
-        deep_hint = hint[rows, order] if hint is not None else None
+        real = torch.arange(width)[None, :] < counts[:, None]
+        pad = ~real[..., None]
+        start, h0 = x[rows, order].masked_fill(pad, 0.0), x0[rows, order].masked_fill(pad, 0.0)
+        deep_idx = idx[rows, order].masked_fill(~real, 0)
+        deep_hint = hint[rows, order].masked_fill(pad, 0.0) if hint is not None else None
         cos_sin = self.cos[:, :width], self.sin[:, :width]
         h, mid = start, self.config.n_layer // 2
         for loop in range(self.config.deep_loops):
@@ -1046,26 +1054,31 @@ class GPT(nn.Module):
                 h = self.resid_lambdas[i] * h + self.x0_lambdas[i] * h0
                 if deep_hint is not None and i == mid and loop == 0:
                     h = h + self.count_gates[1] * deep_hint
-                ve = self.value_embeds[str(i)](deep_idx) if str(i) in self.value_embeds else None
+                ve = self.value_embeds[str(i)](deep_idx).masked_fill(pad, 0.0) if str(i) in self.value_embeds else None
                 h = self.transformer.h[i](h, ve, cos_sin, self.windows[i], deep_idx)
-        change = h - start
-        if logits is not None:  # unchanged, but the router learns how going on moved the loss
+        out = h
+        if logits is not None:  # h as it is, but the router learns how going on moved the loss
             gate = torch.sigmoid(logits[rows, order])[..., None]
-            change = change + (gate - gate.detach()) * change
-        real = (torch.arange(width)[None, :] < counts[:, None])[..., None]
-        return x.index_put((rows, order), change * real, accumulate=True)
+            out = h + (gate - gate.detach()) * (h - start)
+        out = x.index_put((rows[real], order[real]), out[real])
+        return out if counts.any() else out + 0.0 * h.sum()
 
     @torch.no_grad()
-    def balance_exits(self):
-        """After an update: set the router's bias where it would have let on exit_share of the tokens that training
-        read since the last call, as their logits were then; gives the share of them that went on (None if it read
-        none or there is no router)."""
+    def balance_exits(self, update=True):
+        """After an update: give the share of the tokens that training read since the last call that went on (None if
+        it read none or there is no router), and with `update`, set the router's bias where it would have let on
+        exit_share of them, as their scores were then. Of the two biases at the scores' quantile, one letting on the
+        tokens that score it and one not, it takes the one whose share is nearer."""
         tally, self.exit_tally = self.exit_tally, []
         if self.exit_router is None or not tally:
             return None
-        logits = torch.cat(tally)
-        share = float((logits + self.exit_bias > 0).float().mean())
-        self.exit_bias.fill_(-float(torch.quantile(logits, 1 - self.config.exit_share)))
+        scores = torch.cat(tally)
+        share = float((scores + self.exit_bias > 0).float().mean())
+        if update:
+            below = -torch.quantile(scores, 1 - self.config.exit_share)
+            biases = [below, torch.nextafter(below, torch.tensor(float("inf")))]
+            self.exit_bias.copy_(min(biases, key=lambda bias: abs(float((scores + bias > 0).float().mean())
+                                                                    - self.config.exit_share)))
         return share
 
     def forward(self, idx, targets=None, reduction="mean", hidden=False):
@@ -1117,7 +1130,7 @@ class GPT(nn.Module):
                 x = x + self.count_gates[1] * hint
             ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
             x = block.step(x, ve, cos_sin, self.windows[i], layers[i], idx)
-        if self.config.exit_layer and (self.exit_router is None or self.exit_logits(x)[0, 0] > 0):
+        if self.config.exit_layer and (self.exit_router is None or (self.exit_scores(x) + self.exit_bias)[0, 0] > 0):
             # the next position of the row of the tokens that went on, one set of caches for each time through
             at = cache.get("deep_position", 0)
             deep_cos_sin = self.cos[:, at:at + 1], self.sin[:, at:at + 1]
@@ -1131,7 +1144,7 @@ class GPT(nn.Module):
                         h = h + self.count_gates[1] * hint
                     ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
                     h = self.transformer.h[i].step(h, ve, deep_cos_sin, self.windows[i], caches[i - shallow], idx)
-            x = x + (h - x)  # as deep adds the change
+            x = h
             cache["deep_position"] = at + 1
         if hint is not None:
             x = x + self.count_gates[2] * hint

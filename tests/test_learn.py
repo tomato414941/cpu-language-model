@@ -2,6 +2,7 @@ import argparse
 import copy
 import dataclasses
 import math
+import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -423,4 +424,48 @@ def test_current_commit_prefers_git_over_stamp(tmp_path):
 
     (tmp_path / "code.py").write_text("x = 2\n")
     assert current_commit(tmp_path) == f"{sha}-dirty"
+
+
+@pytest.mark.parametrize("learn, only, moves", [("all", None, True), ("all", ["exit_"], True),
+                                                ("tables", None, False), ("all", ["transformer.h.3."], False)],
+                         ids=["every-layer", "only-the-router", "tables-alone", "only-another-block"])
+def test_an_update_logs_the_share_that_went_on_and_moves_the_bias_only_where_it_learns(learn, only, moves):
+    from learn import balance_exits, held_weights
+    settings = dict(width=64, layers=4, window_pattern=None, long_window=0, ngram_orders=[], ngram_rows=0,
+                    ngram_width=0, match_table=0, state_heads=0, state_keys=256, state_dims=16)
+    model = build("hybrid-pairs", 512, argparse.Namespace(**settings, exit_layer=2))
+    model.init_weights()
+    model.train()
+    x = torch.randint(0, 512, (2, 33))
+    with torch.no_grad():
+        model.exit_bias.fill_(9.0)   # every token goes on
+        model(x[:, :-1], x[:, 1:])
+    assert balance_exits(model, learn, held_weights(model, only)) == 1.0
+    assert (float(model.exit_bias) != 9.0) == moves
+
+
+@pytest.mark.parametrize("flags", [["--exit-layer", "2"], ["--exit-share", "0.3"], ["--deep-loops", "2"]])
+def test_the_original_model_refuses_exits_and_loops(flags, monkeypatch):
+    import learn
+    with pytest.raises(ValueError, match="exit"):
+        build("original", 512, argparse.Namespace(depth=4, **{flag[2:].replace("-", "_"): float(value)
+                                                             for flag, value in [flags]}))
+    monkeypatch.setattr(sys, "argv", ["learn.py", "--model", "original", *flags])
+    monkeypatch.setattr(learn.os, "makedirs", refuse_to_run)
+    with pytest.raises(SystemExit):
+        learn.main()
+
+
+@pytest.mark.parametrize("flags", [["--exit-share", "0"], ["--exit-share", "1.5"], ["--deep-loops", "0"],
+                                   ["--deep-loops", "2"], ["--exit-layer", "-1"]])
+def test_learning_refuses_exit_settings_that_do_nothing_or_cannot_be(flags, monkeypatch):
+    import learn
+    monkeypatch.setattr(sys, "argv", ["learn.py", *flags])
+    monkeypatch.setattr(learn.os, "makedirs", refuse_to_run)
+    with pytest.raises(SystemExit):
+        learn.main()
+
+
+def refuse_to_run(*args, **kwargs):
+    raise AssertionError("learn.py accepted the flags and began the run")
 

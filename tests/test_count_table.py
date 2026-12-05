@@ -359,3 +359,33 @@ def test_count_table_spread_across_worker_threads_matches_sequential(tmp_path):
     assert got.keys() == expected.keys()
     assert "count_embed.weight" in got and "count_gates" in got
     assert all(torch.allclose(got[name], expected[name], atol=1e-6) for name in expected)
+
+
+def test_tokens_that_go_on_take_the_middle_hint_in_the_blocks_after_the_exit_alike_by_row_and_by_step(tmp_path):
+    vocab, bos = 64, 0
+    stream = _synthetic_stream(vocab, bos, seed=5)
+    build_from_tokens(stream, tmp_path / "count", vocab=vocab, bos=bos, floor=4, parts=2, workers=1)
+    torch.manual_seed(0)
+    # four blocks: tokens leave after the first, so the hint of the middle (the third) is the deep blocks' to add
+    model = GPT(GPTConfig(sequence_len=64, vocab_size=vocab, n_layer=4, n_embd=32, short_window=8, train_length=16,
+                          head_group=16, count_table=True, exit_layer=1, deep_loops=2))
+    model.init_weights()
+    model.count = CountTable(tmp_path / "count")
+    with torch.no_grad():
+        model.count_gates.fill_(1.0)
+        for block in model.transformer.h:
+            block.attn.c_proj.weight.normal_(0, 0.1)
+            block.mlp.c_proj.weight.normal_(0, 0.1)
+    model.eval()
+    x = torch.tensor(stream[:96].astype(np.int64)).view(2, 48)
+    with torch.no_grad():
+        whole = model(x)
+        for row, expected in zip(x, whole):
+            cache = {}
+            cached = torch.stack([model.step(token, cache)[0] for token in row.tolist()])
+            torch.testing.assert_close(cached, expected, atol=1e-5, rtol=0)
+        without = model.count_gates.clone()
+        model.count_gates[1] = 0.0
+        assert not torch.allclose(model(x), whole, atol=1e-4)   # the middle hint reached the tokens that went on
+        model.count_gates.copy_(without)
+
