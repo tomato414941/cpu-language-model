@@ -13,6 +13,7 @@ The autoresearch version is in turn adapted from karpathy/autoresearch, itself t
 """
 import itertools
 from dataclasses import dataclass
+from math import gcd
 
 import torch
 import torch.nn as nn
@@ -22,6 +23,7 @@ from torch.optim.adamw import adamw
 
 import spelling
 from state_tables import StateTables
+from syntax_features import SYNTAX_ROWS, SyntaxVocabulary
 
 
 @dataclass
@@ -64,6 +66,7 @@ class GPTConfig:
     memory_layer: int = 1      # the block after which the memory adds what it read
     index_suggestions: bool = False  # a table of what a corpus index suggests next (model.suggest), added to the input
     count_table: bool = False        # precomputed COUNT n-gram table hints (model.count), gated into the residual stream
+    code_syntax: bool = False        # learned input features of the causal syntax state of token bytes
     # what cpu-language-model-autoresearch found after dfc078c (learn.py's FINDINGS), each off unless asked
     attention_local: bool = False  # each query, key and value channel mixed with its two earlier positions' (1b14440)
     attention_norm: bool = False   # the attention's output normalized before its projection (18e5029)
@@ -213,9 +216,17 @@ class CausalSelfAttention(nn.Module):
         """forward's output at a row's next position for its one token, x (1, 1, C), with what the row's earlier
         positions left in `cache` (a dict that this method keeps): their keys and values, the last `window` of them
         before the new position's, as forward's mask lets a query see."""
-        q = self.c_q(x).view(1, 1, self.n_head, self.head_dim)
-        k = self.c_k(x).view(1, 1, self.n_kv_head, self.head_dim)
-        v = self.c_v(x).view(1, 1, self.n_kv_head, self.head_dim)
+        q, k, v = self.c_q(x), self.c_k(x), self.c_v(x)
+        if self.qkv_temporal is not None:
+            widths = (q.size(-1), k.size(-1), v.size(-1))
+            recent = torch.cat((q, k, v), dim=-1)
+            if "qkv" in cache:
+                recent = torch.cat((cache["qkv"], recent), dim=1)
+            cache["qkv"] = recent[:, -2:]
+            q, k, v = local_mix(recent, self.qkv_temporal)[:, -1:].split(widths, dim=-1)
+        q = q.view(1, 1, self.n_head, self.head_dim)
+        k = k.view(1, 1, self.n_kv_head, self.head_dim)
+        v = v.view(1, 1, self.n_kv_head, self.head_dim)
         if ve is not None:
             v = v + ve.view(1, 1, self.n_kv_head, self.head_dim)
         cos, sin = cos_sin
@@ -242,9 +253,9 @@ class MLP(nn.Module):
         # each channel's share of the position before, at first none
         self.time_mix = nn.Parameter(torch.empty(config.n_embd)) if config.mlp_shift else None
 
-    def forward(self, x, idx=None):
+    def forward(self, x, idx=None, previous=None):
         if self.time_mix is not None:
-            x = torch.lerp(x, F.pad(x[:, :-1], (0, 0, 1, 0)), self.time_mix)
+            x = mix_previous(x, self.time_mix, previous)
         if self.gated:
             gate, value = self.c_fc(x).chunk(2, dim=-1)
             hidden = F.silu(gate) * value
@@ -291,9 +302,9 @@ class HashedMLP(nn.Module):
         return torch.stack([g * per + _hash32(idx ^ (0x9E3779B1 * (self.layer * self.active + g + 1) & 0xFFFFFFFF))
                             % per for g in range(self.active)], dim=-1)
 
-    def forward(self, x, idx):
+    def forward(self, x, idx, previous=None):
         if self.time_mix is not None:  # along the rows as they are, before their tokens are grouped by block
-            x = torch.lerp(x, F.pad(x[:, :-1], (0, 0, 1, 0)), self.time_mix)
+            x = mix_previous(x, self.time_mix, previous)
         flat = x.reshape(-1, x.size(-1))
         if not len(flat):
             return x.new_zeros(x.shape)
@@ -316,6 +327,12 @@ class HashedMLP(nn.Module):
         proj_weights = self.c_proj.weight.unbind(0)
         out = torch.cat([rows @ proj_weights[i].T for (i, _), rows in zip(active, hidden.split(nonempty))])
         return out.new_zeros(flat.shape).index_add(0, tokens, out).view(x.shape)
+
+
+def mix_previous(x, share, previous):
+    if previous is None:
+        previous = F.pad(x[:, :-1], (0, 0, 1, 0))
+    return torch.lerp(x, previous, share)
 
 
 def local_mix(x, weights):
@@ -562,7 +579,11 @@ class Block(nn.Module):
             x = x + self.attn.step(read, ve, cos_sin, window, cache)
         else:
             x = x + self.attn.step(read, ve, cache)
-        return x + self.mlp(self.mlp_norm(x) if self.mlp_norm else norm(x), idx)
+        read = self.mlp_norm(x) if self.mlp_norm else norm(x)
+        previous = cache.get("mlp_input")
+        if self.mlp.time_mix is not None:
+            cache["mlp_input"] = read
+        return x + self.mlp(read, idx, previous)
 
 
 class HierarchicalHead(nn.Module):
@@ -679,6 +700,11 @@ class GPT(nn.Module):
         self.count_embed = nn.Embedding(config.vocab_size, config.n_embd) if config.count_table else None
         self.count_gates = nn.Parameter(torch.tensor([0.1, 0.1, 0.1])) if config.count_table else None
         self.count = None
+        self.syntax_vocab = None
+        self.syntax_embed = None
+        if config.code_syntax:
+            with torch.random.fork_rng(devices=[]):
+                self.syntax_embed = nn.Embedding(SYNTAX_ROWS, gcd(config.n_embd, 16))
         tabled = len(self.ngrams) or config.match_table or config.index_suggestions
         self.ngram_proj = nn.Linear(table_width, config.n_embd, bias=False) \
             if tabled and table_width != config.n_embd else None
@@ -745,6 +771,8 @@ class GPT(nn.Module):
         if self.count_embed is not None:
             torch.nn.init.normal_(self.count_embed.weight, mean=0.0, std=0.02)
             self.count_gates.fill_(0.1)
+        if self.syntax_embed is not None:
+            self.syntax_embed.weight.zero_()
         if self.state_tables is not None:
             torch.nn.init.zeros_(self.state_tables.rows.weight)
         if self.memory is not None:  # its rows at zero: a model that gains a memory predicts as it did
@@ -775,6 +803,7 @@ class GPT(nn.Module):
                     + (self.suggested.weight.numel() if self.suggested is not None else 0)
                     + (self.count_embed.weight.numel() if self.count_embed is not None else 0)
                     + (self.count_gates.numel() if self.count_gates is not None else 0)
+                    + (self.syntax_embed.weight.numel() if self.syntax_embed is not None else 0)
                     + (self.state_tables.rows.weight.numel() if self.state_tables is not None else 0)
                     + (self.memory.values.weight.numel() if self.memory is not None else 0)
                     + self.resid_lambdas.numel() + self.x0_lambdas.numel()
@@ -810,7 +839,8 @@ class GPT(nn.Module):
         groups = head + [
             dict(adam, params=list(self.transformer.wte.parameters())
                  + (list(self.spelling.parameters()) if self.spelling is not None else [])
-                 + (list(self.count_embed.parameters()) if self.count_embed is not None else []),
+                 + (list(self.count_embed.parameters()) if self.count_embed is not None else [])
+                 + (list(self.syntax_embed.parameters()) if self.syntax_embed is not None else []),
                  lr=embedding_lr * scale),
             *([dict(adam, kind="sparse_adam", params=[self.pairs.weight], lr=embedding_lr * scale)]
               if self.pairs is not None else []),
@@ -851,7 +881,8 @@ class GPT(nn.Module):
     def configure(self, tokenizer):
         """Make what the model knows of its tokens' spellings from the tokenizer's vocabulary (spelling.py): which
         tokens the pair tables read as one, each token's byte trigrams, and each token's place in the head's groups.
-        Done before weights are loaded, which bring them with them."""
+        Done before weights are loaded, which bring the spelling buffers with them."""
+        self.configure_syntax(tokenizer)
         if not (self.config.spelling_groups or self.config.spelling_trigrams or self.config.output_spelling):
             return
         pieces, special = spelling.vocabulary(tokenizer)
@@ -864,16 +895,23 @@ class GPT(nn.Module):
         if self.config.output_spelling:
             self.lm_head.places.copy_(torch.tensor(spelling.output_places(pieces, special)))
 
+    def configure_syntax(self, tokenizer):
+        """Prepare the exact vocabulary bytes used by the syntax automaton."""
+        if self.syntax_embed is not None:
+            if tokenizer.vocab != self.config.vocab_size:
+                raise ValueError("the tokenizer vocabulary size does not match the model")
+            self.syntax_vocab = SyntaxVocabulary(tokenizer)
+
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         # the trigrams of a vocabulary are as many as it has: the buffer takes the saved size
         if self.spelling is not None and prefix + "spelling_rows" in state_dict:
             self.spelling_rows = torch.empty_like(state_dict[prefix + "spelling_rows"])
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
-    def embed(self, idx, pairs_of):
+    def embed(self, idx, pairs_of, syntax_rows=None):
         """The normalized input of the blocks at idx's positions: the token's embedding, its pair's features in the
         pair tables (of `pairs_of`, whose last positions are idx's: the token before each and the token) and the mean
-        of its spelling's byte trigrams."""
+        of its spelling's byte trigrams. With syntax features, add the row for the bytes read through each token."""
         x = self.transformer.wte(idx)
         if self.pairs is not None:
             read = self.pair_ids[pairs_of] if self.config.spelling_groups else pairs_of
@@ -881,12 +919,33 @@ class GPT(nn.Module):
             x = x + self.pairs(rows).flatten(-2)
         if self.spelling is not None:
             x = x + F.embedding(idx, self.spelling(self.spelling_rows, self.spelling_offsets))
+        if self.syntax_embed is not None:
+            if syntax_rows is None:
+                if self.syntax_vocab is None:
+                    raise RuntimeError("syntax features require model.configure(tokenizer)")
+                syntax_rows = self.syntax_vocab.rows(idx)
+            # One learned offset per channel group keeps the feature and optimizer state small.
+            feature = self.syntax_embed(syntax_rows).unsqueeze(-1)
+            x = (x.unflatten(-1, (feature.size(-2), -1)) + feature).flatten(-2)
         return norm(x)
+
+    def count_hint(self, idx, last=False):
+        if self.count is None:
+            raise RuntimeError("a model with count_table=True requires a CountTable attached at model.count")
+        with torch.no_grad():
+            toks, wts = self.count.candidates(idx)
+        if last:
+            toks, wts = toks[:, -1:], wts[:, -1:]
+        B, T, m = toks.shape
+        offsets = torch.arange(0, B * T * m, m, device=idx.device)
+        rows = F.embedding_bag(toks.reshape(-1), self.count_embed.weight, offsets, mode="sum",
+                               per_sample_weights=wts.reshape(-1).to(self.count_embed.weight.dtype))
+        return norm(rows).view(B, T, -1)
 
     def states(self, idx):
         """The final normalized hidden states, (B, T, n_embd), from which the head predicts: with state tables, what
         they add is in them."""
-        B, T = idx.size()
+        T = idx.size(1)
         cos_sin = self.cos[:, :T], self.sin[:, :T]
         x = self.embed(idx, idx)
         added = [table(ngram_rows(idx, order, self.config.ngram_rows, self.config.vocab_size))
@@ -903,17 +962,8 @@ class GPT(nn.Module):
             added = [self.ngram_proj(sum(added))]
         for rows in added:
             x = x + rows
-        hint = None
-        if self.count_embed is not None:
-            if self.count is None:
-                raise RuntimeError("a model with count_table=True requires a CountTable attached at model.count")
-            with torch.no_grad():
-                toks, wts = self.count.candidates(idx)
-            m = toks.size(-1)
-            offsets = torch.arange(0, B * T * m, m, device=idx.device)
-            rows = F.embedding_bag(toks.reshape(-1), self.count_embed.weight, offsets, mode="sum",
-                                   per_sample_weights=wts.reshape(-1).to(self.count_embed.weight.dtype))
-            hint = norm(rows).view(B, T, -1)
+        hint = self.count_hint(idx) if self.count_embed is not None else None
+        if hint is not None:
             x = x + self.count_gates[0] * hint
         x0 = x
         mid = self.config.n_layer // 2
@@ -938,13 +988,11 @@ class GPT(nn.Module):
         return (out, x) if hidden else out
 
     def steps(self):
-        """Whether the model can read a row one token at a time (step): it has none of the tables that read more
-        than a token and the one before it, no memory, and no channels mixed with earlier positions' (the findings
-        attention_local and mlp_shift)."""
+        """Whether cached generation supports the configured modules."""
+        needs_history = self.count_embed is not None or self.config.attention_local or self.config.mlp_shift
         return not (len(self.ngrams) or self.match_rows is not None or self.suggested is not None
-                    or self.count_embed is not None
                     or self.state_tables is not None or self.memory is not None
-                    or self.config.attention_local or self.config.mlp_shift)
+                    or needs_history and not self.config.code_syntax)
 
     @torch.no_grad()
     def step(self, token, cache):
@@ -957,14 +1005,33 @@ class GPT(nn.Module):
         position = cache.get("position", 0)
         idx = torch.tensor([[token]])
         # the pair of the token before (none at the row's start) and the token
-        x = self.embed(idx, idx if position == 0 else torch.tensor([[cache["previous"], token]]))
+        pair = idx if position == 0 else torch.tensor([[cache["previous"], token]])
+        syntax_rows = None
+        if self.syntax_embed is not None:
+            if self.syntax_vocab is None:
+                raise RuntimeError("syntax features require model.configure(tokenizer)")
+            syntax_rows, cache["syntax"] = self.syntax_vocab.step(idx, cache.get("syntax"))
+        x = self.embed(idx, pair, syntax_rows)
+        hint = None
+        if self.count_embed is not None:
+            if self.count is None:
+                raise RuntimeError("a model with count_table=True requires a CountTable attached at model.count")
+            history = (*cache.get("count_tokens", ()), token)[-self.count.history_length:]
+            cache["count_tokens"] = history
+            hint = self.count_hint(torch.tensor([history]), last=True)
+            x = x + self.count_gates[0] * hint
         x0 = x
         cos_sin = self.cos[:, position:position + 1], self.sin[:, position:position + 1]
         layers = cache.setdefault("layers", [{} for _ in self.transformer.h])
+        mid = self.config.n_layer // 2
         for i, block in enumerate(self.transformer.h):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
+            if hint is not None and i == mid:
+                x = x + self.count_gates[1] * hint
             ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
             x = block.step(x, ve, cos_sin, self.windows[i], layers[i], idx)
+        if hint is not None:
+            x = x + self.count_gates[2] * hint
         x = norm(x)
         cache["position"], cache["previous"] = position + 1, token
         return self.lm_head(x)[0, 0], x[0, 0]

@@ -11,4 +11,4 @@ fetch() {  # NAME PATH SHA256
 }
 fetch libsais16.h include/libsais16.h 7a1521f44366afb49ca4b6e0e95e3666225c6db2e2979cf6f50cb9467dc83fa7
 fetch libsais16.c src/libsais16.c e6ba7e0d418411e8692b4aed702b939ff76c88b140efe9efe2cdb407f4c23f5d
-gcc -O3 -march=x86-64-v3 -shared -fPIC -Ilibsais -o libcpulm.so match.c ngram.c corpus_index.c count_lookup.c libsais/libsais16.c -lm
+gcc -O3 -march=x86-64-v3 -shared -fPIC -Ilibsais -o libcpulm.so match.c ngram.c corpus_index.c count_lookup.c syntax.c libsais/libsais16.c -lm

@@ -290,6 +290,8 @@ def build_from_tokens(
 class CountTable:
     """Precomputed COUNT n-gram table on CPU for native C/AVX2 or PyTorch reference lookup."""
 
+    history_length = LENGTHS[-1]
+
     def __init__(self, directory, use_native=True):
         import torch
 

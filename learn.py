@@ -476,9 +476,12 @@ def build(name, vocab, args, bos=0):
                              memory_layer=getattr(args, "memory_layer", 1),
                              mlp_blocks=getattr(args, "mlp_blocks", 0), mlp_active=getattr(args, "mlp_active", 1),
                              index_suggestions=bool(getattr(args, "index_suggestions", None)),
-                             count_table=bool(getattr(args, "count_table", None)), **architecture))
+                             count_table=bool(getattr(args, "count_table", None)),
+                             code_syntax=getattr(args, "code_syntax", False), **architecture))
     if getattr(args, "mlp_blocks", 0) or getattr(args, "mlp_active", 1) != 1:
         raise ValueError("--mlp-blocks requires a GPT recipe")
+    if getattr(args, "code_syntax", False):
+        raise ValueError("--code-syntax requires a GPT recipe")
     # the original's own size knob: width = 64 * depth rounded up to heads of 128 (depth 8: width 512, 4 heads)
     width = -(-64 * args.depth // 128) * 128
     return OriginalGPT(OriginalConfig(sequence_len=EVAL_LENGTH, vocab_size=vocab, n_layer=args.depth,
@@ -566,6 +569,8 @@ def main():
     parser.add_argument("--count-table", default=None, metavar="DIRECTORY",
                         help="a precomputed COUNT n-gram table (count_table.py) whose candidate hints are gated "
                              "into the residual stream; it must hold none of the documents that the run learns from")
+    parser.add_argument("--code-syntax", action="store_true",
+                        help="condition predictions on the brackets, strings, comments and indentation read so far")
     parser.add_argument("--ngram-orders", type=int, nargs="*", default=[])
     parser.add_argument("--ngram-rows", type=int, default=1 << 19)
     parser.add_argument("--ngram-width", type=int, default=0,
@@ -615,6 +620,8 @@ def main():
     findings = recipe_findings(args.model, args.findings)
     if args.model == "original" and (args.mlp_blocks or args.mlp_active != 1):
         parser.error("--mlp-blocks requires a GPT recipe")
+    if args.code_syntax and args.model == "original":
+        parser.error("--code-syntax requires a GPT recipe")
     if args.decay_over is not None and args.cooldown:
         parser.error("--decay-over plans the run's own fall; --cooldown cools a copy of a run at its rates")
     os.makedirs(args.out, exist_ok=True)
@@ -627,7 +634,7 @@ def main():
     tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
     model = build(args.model, tokenizer.vocab, args, tokenizer.bos)
     model.init_weights()
-    if hasattr(model, "configure"):  # what it knows of its tokens' spellings, before any weights are loaded
+    if hasattr(model, "configure"):  # prepare the vocabulary features before weights are loaded
         model.configure(tokenizer)
     if args.index_suggestions:
         model.suggest = suggester(args.index_suggestions, tokenizer.vocab, tokenizer.bos)

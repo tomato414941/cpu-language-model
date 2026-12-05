@@ -82,6 +82,8 @@ def load_point(point, data="data", names=None, corpus_indexes=(), count_table=No
     model.load_state_dict(saved["model"])
     model.eval()
     tokenizer = Tokenizer.load(os.path.join(data, "tokenizer"))
+    if config.get("code_syntax"):
+        model.configure_syntax(tokenizer)
     if config.get("index_suggestions"):
         model.suggest = suggester(saved["index_suggestions"], tokenizer.vocab, tokenizer.bos)
     if config.get("count_table"):
