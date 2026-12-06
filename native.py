@@ -358,3 +358,250 @@ def context_cache_mix_logprobs(idx, lam, base_logp, bos, max_order=16, learn_mas
     del mask_u8
     _check_context_cache_status(status)
     return out
+
+
+_float = ctypes.c_float
+
+
+@cache
+def _ops_kernels():
+    try:
+        gs_fwd = _native.gated_state_fwd_f32
+        gs_bwd = _native.gated_state_bwd_f32
+        dt_fwd = _native.dynamic_tanh_fwd_f32
+        dt_bwd = _native.dynamic_tanh_bwd_f32
+        lm_fwd = _native.local_mix_fwd_f32
+        lm_bwd = _native.local_mix_bwd_f32
+        mp_fwd = _native.mix_previous_fwd_f32
+        mp_bwd = _native.mix_previous_bwd_f32
+        sp_fwd = _native.scalar_prelu_fwd_f32
+        sp_bwd = _native.scalar_prelu_bwd_f32
+    except (AttributeError, OSError):
+        return None
+    gs_fwd.argtypes = [_pointer, _pointer, _pointer, _int64, _int64, _int64, _int]
+    gs_fwd.restype = None
+    gs_bwd.argtypes = [_pointer, _pointer, _pointer, _pointer, _pointer, _pointer, _int64, _int64, _int64, _int]
+    gs_bwd.restype = _int
+    dt_fwd.argtypes = [_pointer, _float, _pointer, _pointer, _pointer, _int64, _int64, _int]
+    dt_fwd.restype = None
+    dt_bwd.argtypes = [_pointer, _float, _pointer, _pointer, _pointer, _pointer, _pointer, _pointer,
+                       _int64, _int64, _int]
+    dt_bwd.restype = _int
+    lm_fwd.argtypes = [_pointer, _pointer, _pointer, _pointer, _pointer, _int64, _int64, _int64, _int]
+    lm_fwd.restype = None
+    lm_bwd.argtypes = [_pointer, _pointer, _pointer, _pointer, _pointer, _pointer, _pointer, _int64, _int64, _int64, _int]
+    lm_bwd.restype = _int
+    mp_fwd.argtypes = [_pointer, _pointer, _pointer, _int64, _int64, _int64, _int]
+    mp_fwd.restype = None
+    mp_bwd.argtypes = [_pointer, _pointer, _pointer, _pointer, _pointer, _int64, _int64, _int64, _int]
+    mp_bwd.restype = _int
+    sp_fwd.argtypes = [_pointer, _float, _pointer, _int64, _int]
+    sp_fwd.restype = None
+    sp_bwd.argtypes = [_pointer, _pointer, _float, _pointer, _pointer, _int64, _int]
+    sp_bwd.restype = None
+    return gs_fwd, gs_bwd, dt_fwd, dt_bwd, lm_fwd, lm_bwd, mp_fwd, mp_bwd, sp_fwd, sp_bwd
+
+
+def has_ops():
+    """Whether native/ops.c kernels are compiled into libcpulm.so."""
+    return _ops_kernels() is not None
+
+
+def _check_ops_status(status):
+    if status != 0:
+        raise MemoryError(f"native ops kernel failed with status {status}")
+
+
+def _f32_contig(tensor):
+    return tensor.resolve_neg().contiguous()
+
+
+def _local_mix_weight_ptrs(weights):
+    weights = weights.resolve_neg()
+    if weights.stride(1) != 1:
+        weights = weights.contiguous()
+    base = weights.data_ptr()
+    step = weights.stride(0) * 4
+    return weights, base, base + step, base + 2 * step
+
+
+def gated_state_fwd(values, decay, num_threads=None):
+    """Forward recurrence s[t] = decay[t] * s[t - 1] + (1 - decay[t]) * values[t] for CPU float32 (..., T, C)."""
+    values = _f32_contig(values)
+    decay = _f32_contig(decay)
+    T, C = values.shape[-2], values.shape[-1]
+    B = values.numel() // (T * C) if (T and C) else 0
+    states = torch.empty_like(values)
+    if B and T and C:
+        nt = torch.get_num_threads() if num_threads is None else num_threads
+        _ops_kernels()[0](values.data_ptr(), decay.data_ptr(), states.data_ptr(), B, T, C, nt)
+    return states
+
+
+def gated_state_bwd(values, decay, states, grad_out, need_values=True, need_decay=True, num_threads=None):
+    """Backward recurrence for GatedState on CPU float32 tensors."""
+    if not (need_values or need_decay):
+        return None, None
+    values = _f32_contig(values)
+    decay = _f32_contig(decay)
+    states = _f32_contig(states)
+    grad_out = _f32_contig(grad_out)
+    T, C = values.shape[-2], values.shape[-1]
+    B = values.numel() // (T * C) if (T and C) else 0
+    grad_values = torch.empty_like(values) if need_values else None
+    grad_decay = torch.empty_like(decay) if need_decay else None
+    if B and T and C:
+        nt = torch.get_num_threads() if num_threads is None else num_threads
+        status = _ops_kernels()[1](
+            values.data_ptr(), decay.data_ptr(), states.data_ptr(), grad_out.data_ptr(),
+            None if grad_values is None else grad_values.data_ptr(),
+            None if grad_decay is None else grad_decay.data_ptr(),
+            B, T, C, nt,
+        )
+        _check_ops_status(status)
+    return grad_values, grad_decay
+
+
+def dynamic_tanh_fwd(x, alpha, weight, bias, num_threads=None):
+    """Fused tanh(alpha * x) * weight + bias for CPU float32 x (..., C)."""
+    x = _f32_contig(x)
+    weight = _f32_contig(weight)
+    bias = _f32_contig(bias)
+    C = weight.numel()
+    N = x.numel() // C if C else 0
+    out = torch.empty_like(x)
+    if N and C:
+        nt = torch.get_num_threads() if num_threads is None else num_threads
+        _ops_kernels()[2](
+            x.data_ptr(), float(alpha.item()), weight.data_ptr(), bias.data_ptr(),
+            out.data_ptr(), N, C, nt,
+        )
+    return out
+
+
+def dynamic_tanh_bwd(x, alpha, weight, grad_out,
+                     need_x=True, need_alpha=True, need_weight=True, need_bias=True, num_threads=None):
+    """Fused backward pass for DynamicTanh on CPU float32 tensors."""
+    if not (need_x or need_alpha or need_weight or need_bias):
+        return None, None, None, None
+    x = _f32_contig(x)
+    weight = _f32_contig(weight)
+    grad_out = _f32_contig(grad_out)
+    C = weight.numel()
+    N = x.numel() // C if C else 0
+    grad_x = torch.empty_like(x) if need_x else None
+    grad_alpha = torch.empty_like(alpha) if need_alpha else None
+    grad_weight = torch.empty_like(weight) if need_weight else None
+    grad_bias = torch.empty_like(weight) if need_bias else None
+    nt = torch.get_num_threads() if num_threads is None else num_threads
+    status = _ops_kernels()[3](
+        x.data_ptr(), float(alpha.item()),
+        weight.data_ptr(), grad_out.data_ptr(),
+        None if grad_x is None else grad_x.data_ptr(),
+        None if grad_alpha is None else grad_alpha.data_ptr(),
+        None if grad_weight is None else grad_weight.data_ptr(),
+        None if grad_bias is None else grad_bias.data_ptr(),
+        N, C, nt,
+    )
+    _check_ops_status(status)
+    return grad_x, grad_alpha, grad_weight, grad_bias
+
+
+def local_mix_fwd(x, weights, num_threads=None):
+    """Fused 3-tap causal channel mix for CPU float32 x (B, T, C) and weights (3, C)."""
+    x = _f32_contig(x)
+    B, T, C = x.shape
+    out = torch.empty_like(x)
+    if B and T and C:
+        weights_ref, w0, w1, w2 = _local_mix_weight_ptrs(weights)
+        nt = torch.get_num_threads() if num_threads is None else num_threads
+        _ops_kernels()[4](x.data_ptr(), w0, w1, w2, out.data_ptr(), B, T, C, nt)
+        del weights_ref
+    return out
+
+
+def local_mix_bwd(x, weights, grad_out, need_x=True, need_weights=True, num_threads=None):
+    """Fused backward pass for local_mix on CPU float32 tensors."""
+    if not (need_x or need_weights):
+        return None, None
+    x = _f32_contig(x)
+    grad_out = _f32_contig(grad_out)
+    B, T, C = x.shape
+    grad_x = torch.empty_like(x) if need_x else None
+    grad_weights = weights.new_empty((3, C)) if need_weights else None
+    if C:
+        weights_ref, w0, w1, w2 = _local_mix_weight_ptrs(weights)
+        nt = torch.get_num_threads() if num_threads is None else num_threads
+        status = _ops_kernels()[5](
+            x.data_ptr(), w0, w1, w2, grad_out.data_ptr(),
+            None if grad_x is None else grad_x.data_ptr(),
+            None if grad_weights is None else grad_weights.data_ptr(),
+            B, T, C, nt,
+        )
+        del weights_ref
+        _check_ops_status(status)
+    return grad_x, grad_weights
+
+
+def mix_previous_fwd(x, share, num_threads=None):
+    """Fused lerp(x, pad(x[:, :-1], (0, 0, 1, 0)), share) for CPU float32 x (B, T, C) and share (C,)."""
+    x = _f32_contig(x)
+    share = _f32_contig(share)
+    B, T, C = x.shape
+    out = torch.empty_like(x)
+    if B and T and C:
+        nt = torch.get_num_threads() if num_threads is None else num_threads
+        _ops_kernels()[6](x.data_ptr(), share.data_ptr(), out.data_ptr(), B, T, C, nt)
+    return out
+
+
+def mix_previous_bwd(x, share, grad_out, need_x=True, need_share=True, num_threads=None):
+    """Fused backward pass for mix_previous on CPU float32 tensors."""
+    if not (need_x or need_share):
+        return None, None
+    x = _f32_contig(x)
+    share = _f32_contig(share)
+    grad_out = _f32_contig(grad_out)
+    B, T, C = x.shape
+    grad_x = torch.empty_like(x) if need_x else None
+    grad_share = torch.empty_like(share) if need_share else None
+    if C:
+        nt = torch.get_num_threads() if num_threads is None else num_threads
+        status = _ops_kernels()[7](
+            x.data_ptr(), share.data_ptr(), grad_out.data_ptr(),
+            None if grad_x is None else grad_x.data_ptr(),
+            None if grad_share is None else grad_share.data_ptr(),
+            B, T, C, nt,
+        )
+        _check_ops_status(status)
+    return grad_x, grad_share
+
+
+def scalar_prelu_fwd(x, slope, num_threads=None):
+    """Fused scalar-slope PReLU for CPU float32 tensors."""
+    x = _f32_contig(x)
+    N = x.numel()
+    out = torch.empty_like(x)
+    if N:
+        nt = torch.get_num_threads() if num_threads is None else num_threads
+        _ops_kernels()[8](x.data_ptr(), float(slope.item()), out.data_ptr(), N, nt)
+    return out
+
+
+def scalar_prelu_bwd(x, slope, grad_out, need_x=True, need_slope=True, num_threads=None):
+    """Fused backward pass for scalar-slope PReLU on CPU float32 tensors."""
+    if not (need_x or need_slope):
+        return None, None
+    x = _f32_contig(x)
+    grad_out = _f32_contig(grad_out)
+    N = x.numel()
+    grad_x = torch.empty_like(x) if need_x else None
+    grad_slope = torch.empty_like(slope) if need_slope else None
+    nt = torch.get_num_threads() if num_threads is None else num_threads
+    _ops_kernels()[9](
+        x.data_ptr(), grad_out.data_ptr(), float(slope.item()),
+        None if grad_x is None else grad_x.data_ptr(),
+        None if grad_slope is None else grad_slope.data_ptr(),
+        N, nt,
+    )
+    return grad_x, grad_slope
