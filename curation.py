@@ -16,10 +16,12 @@ import re
 import struct
 import time
 import zlib
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 _NON_ALNUM_RE = re.compile(r"[\W_]+")
-DEFAULT_BLOOM_BITS = 1 << 24  # 2 MiB per source
+_BLOOM_CHUNK_CHARS = 65536
+DEFAULT_BLOOM_BITS = 1 << 24
 
 
 @dataclass(frozen=True)
@@ -32,12 +34,14 @@ class QualityRule:
     min_chars: int = 0
     min_alnum_ratio: float = 0.0
     max_repeated_line_ratio: float = 1.0
-    max_repeated_4gram_ratio: float = 1.0
+    max_repeated_ngram_ratio: float = 1.0
+    ngram_size: int = 8
+    min_ngram_words: int = 24
     min_zlib_ratio: float = 0.0
     max_zlib_ratio: float = 1.0
-    min_4gram_words: int = 16
-    min_zlib_bytes: int = 256
+    min_zlib_bytes: int = 1024
     zlib_prefix_bytes: int = 8192
+    max_inspect_chars: int = 65536
 
     def __post_init__(self) -> None:
         if self.min_chars < 0:
@@ -45,7 +49,7 @@ class QualityRule:
         for name in (
             "min_alnum_ratio",
             "max_repeated_line_ratio",
-            "max_repeated_4gram_ratio",
+            "max_repeated_ngram_ratio",
             "min_zlib_ratio",
             "max_zlib_ratio",
         ):
@@ -54,12 +58,20 @@ class QualityRule:
                 raise ValueError(f"{name} must be finite and in [0.0, 1.0]")
         if self.min_zlib_ratio > 0.0 and self.max_zlib_ratio < 1.0 and self.min_zlib_ratio > self.max_zlib_ratio:
             raise ValueError("min_zlib_ratio must not exceed max_zlib_ratio")
-        if self.min_4gram_words < 4:
-            raise ValueError("min_4gram_words must be >= 4")
+        if isinstance(self.ngram_size, bool) or not isinstance(self.ngram_size, int) or self.ngram_size < 1:
+            raise ValueError("ngram_size must be an integer >= 1")
+        if (
+            isinstance(self.min_ngram_words, bool)
+            or not isinstance(self.min_ngram_words, int)
+            or self.min_ngram_words < self.ngram_size
+        ):
+            raise ValueError("min_ngram_words must be an integer >= ngram_size")
         if self.min_zlib_bytes < 0:
             raise ValueError("min_zlib_bytes must be >= 0")
         if self.zlib_prefix_bytes <= 0:
             raise ValueError("zlib_prefix_bytes must be > 0")
+        if self.max_inspect_chars <= 0:
+            raise ValueError("max_inspect_chars must be > 0")
 
 
 PRESETS: dict[str, QualityRule] = {
@@ -67,7 +79,7 @@ PRESETS: dict[str, QualityRule] = {
         min_chars=64,
         min_alnum_ratio=0.25,
         max_repeated_line_ratio=0.50,
-        max_repeated_4gram_ratio=0.35,
+        max_repeated_ngram_ratio=0.30,
         min_zlib_ratio=0.12,
         max_zlib_ratio=0.88,
     ),
@@ -75,7 +87,7 @@ PRESETS: dict[str, QualityRule] = {
         min_chars=128,
         min_alnum_ratio=0.32,
         max_repeated_line_ratio=0.35,
-        max_repeated_4gram_ratio=0.25,
+        max_repeated_ngram_ratio=0.20,
         min_zlib_ratio=0.18,
         max_zlib_ratio=0.82,
     ),
@@ -105,30 +117,45 @@ class FilterStats:
 
 def rejection_reason(text: str, rule: QualityRule) -> str | None:
     """Return the first failing quality reason for `text` under `rule`, or None if kept."""
-    if rule.min_chars > 0 and len(text.strip()) < rule.min_chars:
-        return "too_short"
+    prefix = text[:rule.max_inspect_chars]
+
+    if rule.min_chars > 0:
+        if len(prefix.strip()) < rule.min_chars and (
+            len(text) <= rule.max_inspect_chars or len(text.strip()) < rule.min_chars
+        ):
+            return "too_short"
 
     if rule.min_alnum_ratio > 0.0:
-        total = len(text)
+        total = len(prefix)
         if total == 0:
             return "low_alnum"
-        alnum = len(_NON_ALNUM_RE.sub("", text))
+        alnum = len(_NON_ALNUM_RE.sub("", prefix))
         if (alnum / total) < rule.min_alnum_ratio:
             return "low_alnum"
 
     if rule.max_repeated_line_ratio < 1.0:
-        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        lines = [line.strip() for line in prefix.splitlines() if line.strip()]
         if len(lines) >= 2:
-            repeated = len(lines) - len(set(lines))
-            if (repeated / len(lines)) > rule.max_repeated_line_ratio:
+            seen_lines: set[str] = set()
+            total_line_chars = 0
+            duplicate_chars = 0
+            for line in lines:
+                line_len = len(line)
+                total_line_chars += line_len
+                if line in seen_lines:
+                    duplicate_chars += line_len
+                else:
+                    seen_lines.add(line)
+            if (duplicate_chars / total_line_chars) > rule.max_repeated_line_ratio:
                 return "repeated_lines"
 
-    if rule.max_repeated_4gram_ratio < 1.0:
-        words = text.lower().split()
-        if len(words) >= rule.min_4gram_words:
-            total_grams = len(words) - 3
-            unique_grams = len(set(zip(words, words[1:], words[2:], words[3:])))
-            if ((total_grams - unique_grams) / total_grams) > rule.max_repeated_4gram_ratio:
+    if rule.max_repeated_ngram_ratio < 1.0:
+        words = prefix.lower().split()
+        n = rule.ngram_size
+        if len(words) >= rule.min_ngram_words:
+            total_grams = len(words) - n + 1
+            unique_grams = len(set(zip(*(words[i:] for i in range(n)))))
+            if ((total_grams - unique_grams) / total_grams) > rule.max_repeated_ngram_ratio:
                 return "repeated_ngrams"
 
     if rule.min_zlib_ratio > 0.0 or rule.max_zlib_ratio < 1.0:
@@ -155,27 +182,39 @@ class BloomDeduplicator:
         self.k = k
         self._mask = bits - 1
         self._array = bytearray(bits >> 3)
+        self.items_added = 0
 
     @property
     def memory_bytes(self) -> int:
         return len(self._array)
 
+    @property
+    def estimated_fp_rate(self) -> float:
+        if self.items_added <= 0:
+            return 0.0
+        return (1.0 - math.exp(-self.k * self.items_added / self.bits)) ** self.k
+
     @staticmethod
     def _digest_pair(text: str) -> tuple[int, int]:
-        normalized = " ".join(text.lower().split()).encode("utf-8")
-        digest = hashlib.blake2b(normalized, digest_size=16).digest()
-        h1, h2 = struct.unpack("<QQ", digest)
+        hasher = hashlib.blake2b(digest_size=16)
+        started = False
+        pending_space = False
+        for start in range(0, len(text), _BLOOM_CHUNK_CHARS):
+            chunk = text[start:start + _BLOOM_CHUNK_CHARS]
+            starts_ws = chunk[0].isspace()
+            ends_ws = chunk[-1].isspace()
+            words = chunk.lower().split()
+            if not words:
+                if started:
+                    pending_space = True
+                continue
+            if started and (pending_space or starts_ws):
+                hasher.update(b" ")
+            hasher.update(" ".join(words).encode("utf-8"))
+            started = True
+            pending_space = ends_ws
+        h1, h2 = struct.unpack("<QQ", hasher.digest())
         return h1, h2 | 1
-
-    def __contains__(self, text: str) -> bool:
-        h1, step = self._digest_pair(text)
-        array = self._array
-        mask = self._mask
-        for i in range(self.k):
-            pos = (h1 + i * step) & mask
-            if not (array[pos >> 3] & (1 << (pos & 7))):
-                return False
-        return True
 
     def seen_or_add(self, text: str) -> bool:
         """Return True if `text` was likely seen before; otherwise insert it and return False."""
@@ -190,10 +229,13 @@ class BloomDeduplicator:
             if not (array[byte_index] & flag):
                 seen = False
                 array[byte_index] |= flag
+        if not seen:
+            self.items_added += 1
         return seen
 
     def clear(self) -> None:
         self._array = bytearray(self.bits >> 3)
+        self.items_added = 0
 
 
 class DocumentFilter:
@@ -241,10 +283,50 @@ class DocumentFilter:
 
     __call__ = filter
 
+    def summary(self) -> dict[str, object]:
+        result = self.stats.to_dict()
+        if self.deduplicator is not None:
+            result["bloom_fp_rate"] = round(self.deduplicator.estimated_fp_rate, 6)
+        return result
+
     def reset_epoch(self) -> None:
         """Reset per-epoch deduplication state when an endless document stream wraps around."""
         if self.deduplicator is not None:
             self.deduplicator.clear()
+
+
+def audit_documents(
+    documents: Iterable[str],
+    preset: str = "basic",
+    samples: int = 0,
+    sample_chars: int = 200,
+) -> dict[str, object]:
+    """Audit an iterable of document texts under `preset`."""
+    if samples < 0:
+        raise ValueError("samples must be >= 0")
+    doc_filter = DocumentFilter.from_preset(preset)
+    collected: dict[str, list[str]] = {}
+    filter_elapsed = 0.0
+    start = time.perf_counter()
+    for text in documents:
+        filter_start = time.perf_counter()
+        reason = doc_filter.reject(text)
+        filter_elapsed += time.perf_counter() - filter_start
+        if reason is not None and samples > 0:
+            bucket = collected.setdefault(reason, [])
+            if len(bucket) < samples:
+                bucket.append(text[:sample_chars])
+    elapsed = max(time.perf_counter() - start, 1e-9)
+    filter_elapsed = max(filter_elapsed, 1e-9)
+    report: dict[str, object] = {
+        "preset": preset,
+        **doc_filter.summary(),
+        "docs_per_sec": round(doc_filter.stats.seen / elapsed, 1),
+        "filter_docs_per_sec": round(doc_filter.stats.seen / filter_elapsed, 1),
+    }
+    if samples > 0:
+        report["samples"] = collected
+    return report
 
 
 def audit_source(
@@ -261,27 +343,13 @@ def audit_source(
         raise ValueError("documents must be > 0")
     if samples < 0:
         raise ValueError("samples must be >= 0")
-    import stream  # lazy import so curation.py keeps zero PyTorch dependency at import time
+    import stream
 
-    doc_filter = DocumentFilter.from_preset(preset)
-    collected: dict[str, list[str]] = {}
-    start = time.perf_counter()
-    for text in itertools.islice(stream.source(data, name, workers=workers).once(), documents):
-        reason = doc_filter.reject(text)
-        if reason is not None and samples > 0:
-            bucket = collected.setdefault(reason, [])
-            if len(bucket) < samples:
-                bucket.append(text[:sample_chars])
-    elapsed = max(time.perf_counter() - start, 1e-9)
-    report: dict[str, object] = {
+    stream_docs = itertools.islice(stream.source(data, name, workers=workers).once(), documents)
+    return {
         "source": name,
-        "preset": preset,
-        **doc_filter.stats.to_dict(),
-        "docs_per_sec": round(doc_filter.stats.seen / elapsed, 1),
+        **audit_documents(stream_docs, preset=preset, samples=samples, sample_chars=sample_chars),
     }
-    if samples > 0:
-        report["samples"] = collected
-    return report
 
 
 def main(argv: list[str] | None = None) -> None:

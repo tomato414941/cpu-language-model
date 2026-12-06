@@ -153,6 +153,21 @@ class Documents:
     def take(self, count):
         return [next(self) for _ in range(count)]
 
+    def close(self):
+        if self.documents is not None:
+            self.documents.close()
+            self.documents = None
+
+
+def source_paths(data, name):
+    """The sorted files that `source(data, name)` reads, without opening them."""
+    directory = Path(data) / name
+    if name in JSON_LINES:
+        return sorted(directory.glob(JSON_LINES[name]))
+    if name == "tinystories":
+        return sorted(directory.glob("TinyStoriesV2-GPT4-train.txt"))
+    return [path for path in sorted(directory.glob("*.parquet")) if path.name != HELD_OUT.get(name)]
+
 
 def source(data, name, skip=0, whole=False, workers=0, keep=None):
     """A training source's documents: fineweb-edu (without its held-out shard), tinystories, the Common Pile's sets
@@ -162,18 +177,16 @@ def source(data, name, skip=0, whole=False, workers=0, keep=None):
     cosmopedia-v2). Those that overlap the evaluation are left out, as the data directory's artifact tells them
     (evaluation.OVERLAP), unless the source is asked for `whole`; with `workers`, so many processes tell them, for a
     reader that takes documents faster than one process tells them. Optional `keep` filters non-overlapping documents."""
-    directory = Path(data) / name
+    paths = source_paths(data, name)
     found = None if whole else overlap.load(Path(data) / evaluation.OVERLAP)
     leave_out = None if whole else found.among(workers) if workers else found.holds
     if name in JSON_LINES:
-        paths = sorted(directory.glob(JSON_LINES[name]))
         read = records = read_articles if name == "wikipedia" else read_json_lines
         if name in COMMON_PILE_TEXT:
             read = lambda path: (piece for text in records(path) for piece in pieces(text))
     elif name == "tinystories":
-        paths, read = sorted(directory.glob("TinyStoriesV2-GPT4-train.txt")), read_stories
+        read = read_stories
     else:
-        paths = [path for path in sorted(directory.glob("*.parquet")) if path.name != HELD_OUT.get(name)]
         read = read_parquet
     return Documents(paths, read, skip, leave_out, many=bool(workers) and not whole,
                      interleave=name in COMMON_PILE_TEXT, keep=keep)

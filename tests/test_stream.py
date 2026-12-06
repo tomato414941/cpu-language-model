@@ -7,8 +7,9 @@ import gzip
 import json
 
 from helpers import PARAGRAPH, QUESTION, told
+from sources import HELD_OUT
 from stream import (PIECE, Documents, best_fit_rows, count, in_turn, interleaved_rows, packed_rows, pieces,
-                    read_parquet, source)
+                    read_parquet, source, source_paths)
 
 
 class Bytes:
@@ -148,3 +149,24 @@ def test_a_source_hands_out_its_documents_without_those_that_overlap_the_evaluat
     assert several.take(4) == ["one", "two", "three", "one"]
     assert count(tmp_path, "finemath-4plus", 4) == dict(  # of the first four, whole
         source="finemath-4plus", documents=4, with_a_question=1, with_a_paragraph=1, with_a_stretch=0, left_out=2)
+
+
+def test_source_paths_resolves_files_per_source_kind_and_excludes_held_out(tmp_path):
+    (tmp_path / "fineweb-edu").mkdir()
+    (tmp_path / "fineweb-edu" / "shard_00001.parquet").write_bytes(b"")
+    (tmp_path / "fineweb-edu" / HELD_OUT["fineweb-edu"]).write_bytes(b"")
+    assert [path.name for path in source_paths(tmp_path, "fineweb-edu")] == ["shard_00001.parquet"]
+
+    (tmp_path / "wikipedia").mkdir()
+    (tmp_path / "wikipedia" / "wikimedia-0002.json.gz").write_bytes(b"")
+    (tmp_path / "wikipedia" / "wikimedia-0001.json.gz").write_bytes(b"")
+    assert [path.name for path in source_paths(tmp_path, "wikipedia")] == [
+        "wikimedia-0001.json.gz",
+        "wikimedia-0002.json.gz",
+    ]
+
+    (tmp_path / "tinystories").mkdir()
+    (tmp_path / "tinystories" / "TinyStoriesV2-GPT4-train.txt").write_text("")
+    assert [path.name for path in source_paths(tmp_path, "tinystories")] == ["TinyStoriesV2-GPT4-train.txt"]
+
+    assert source_paths(tmp_path, "nonexistent-source") == []

@@ -62,7 +62,7 @@ from olmes import RC_SUITES, SUITES
 from olmes import evaluate as evaluate_olmes
 from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, Mixture, mix, part_outputs
-from stream import best_fit_rows, held_out, interleaved_rows, mixture, packed_rows, source
+from stream import best_fit_rows, held_out, interleaved_rows, mixture, packed_rows, source, source_paths
 from tokenizer import Tokenizer
 
 EVAL_LENGTH = 2048  # the longest input read when scoring
@@ -798,6 +798,9 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     selection = args.selection or os.path.join(args.data, SELECTION)
     olmes_measure.check(selection)  # its name and every file, before hours of training lead to its scoring
+    for name in schedule.all_sources():
+        if not source_paths(args.data, name):
+            raise FileNotFoundError(f"source {name!r} has no files under {args.data}")
     named = os.path.basename(os.path.normpath(selection))
     recipe = RECIPES[args.model]
     torch.manual_seed(42)
@@ -828,7 +831,7 @@ def main():
     gate_optimizer = torch.optim.AdamW(gate.parameters(), lr=args.gate_lr, weight_decay=0.0) if parts else None
     dense = model.dense_parameters()
     average = [parameter.detach().clone() for parameter in dense]
-    state = dict(step=0, seconds=0.0, consumed={}, last_eval=-1.0)
+    state = dict(step=0, seconds=0.0, consumed={}, last_eval=-1.0, curate=args.curate)
     checkpoint = os.path.join(args.out, "checkpoint.pt")
     log = open(os.path.join(args.out, "log.jsonl"), "a")
 
@@ -879,6 +882,13 @@ def main():
 
     if os.path.exists(checkpoint):
         added = load(checkpoint)
+        saved_curate = state.get("curate", "off")
+        if saved_curate != args.curate:
+            log.close()
+            raise RuntimeError(
+                f"checkpoint was trained with --curate {saved_curate!r}, cannot resume with --curate {args.curate!r}"
+            )
+        state["curate"] = args.curate
         print(f"resumed at step {state['step']} after {state['seconds'] / 3600:.2f} h"
               + (f", with new tables {added}" if added else ""), flush=True)
     held = held_weights(model, args.only)
@@ -928,6 +938,28 @@ def main():
 
     def activate_phase(phase, emit=False):
         phase_mix = schedule.mix_for(phase)
+        active_names = {name for name, _ in phase_mix}
+        previous_batches = loop.pop("batches", None)
+        if hasattr(previous_batches, "close"):
+            previous_batches.close()
+        del previous_batches
+        retired = False
+        for name in list(loop["streams"]):
+            if name not in active_names:
+                retired_stream = loop["streams"].pop(name)
+                retired_loader = loop["loaders"].pop(name)
+                retired_filter = loop["filters"].pop(name, None)
+                state["consumed"][name] = retired_stream.consumed
+                if retired_filter is not None:
+                    loop["retired_curate_stats"][name] = retired_filter.summary()
+                if hasattr(retired_loader, "close"):
+                    retired_loader.close()
+                if hasattr(retired_stream, "close"):
+                    retired_stream.close()
+                del retired_stream, retired_loader, retired_filter
+                retired = True
+        if retired:
+            gc.collect()
         for name, _ in phase_mix:
             open_source(name)
         loop["batches"] = mixture(*[loop["loaders"][name] for name, weight in phase_mix for _ in range(weight)])
@@ -937,11 +969,14 @@ def main():
                        phase=phase, mix=[f"{name}:{weight}" for name, weight in phase_mix]))
 
     def start_streams():
-        loop["streams"], loop["loaders"], loop["filters"] = {}, {}, {}
+        loop["streams"], loop["loaders"], loop["filters"], loop["retired_curate_stats"] = {}, {}, {}, {}
         activate_phase(schedule.phase_for(run_progress(state["seconds"])), emit=False)
 
     def curate_summary():
-        return {name: doc_filter.stats.to_dict() for name, doc_filter in loop["filters"].items()}
+        return {
+            **loop["retired_curate_stats"],
+            **{name: doc_filter.summary() for name, doc_filter in loop["filters"].items()},
+        }
 
     start_streams()
 
@@ -1059,7 +1094,7 @@ def main():
                       cooldown=args.cooldown, cooldown_seconds=round(cooled, 1), selection=named,
                       **result, seconds=round(time.time() - start, 1),
                       peak_rss_mb=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024))
-        if loop["filters"]:
+        if loop["filters"] or loop["retired_curate_stats"]:
             record["curate_stats"] = curate_summary()
         if live is None and (args.go_on_cooled or args.decay_over is not None):
             # the cooled copy is the run from here on, at its rates again; a planned run was not changed by its scoring
@@ -1098,7 +1133,7 @@ def main():
             last_save = measure()
             if state["seconds"] >= stop_at:
                 stop_record = dict(event="stop", step=state["step"], hours=round(state["seconds"] / 3600, 4))
-                if loop["filters"]:
+                if loop["filters"] or loop["retired_curate_stats"]:
                     stop_record["curate_stats"] = curate_summary()
                 write(stop_record)
                 log.close()
@@ -1130,7 +1165,7 @@ def main():
                 record["mixed_loss"] = round(sum(mixed_losses) / len(mixed_losses), 4)
                 record["weights"] = dict(zip(["model"] + gate.names,
                                              [round(w, 4) for w in (weight_sums / len(losses)).tolist()]))
-            if loop["filters"]:
+            if loop["filters"] or loop["retired_curate_stats"]:
                 record["curate_stats"] = curate_summary()
             write(record)
             losses, mixed_losses, tokens_since, seconds_since = [], [], 0, 0.0
@@ -1140,7 +1175,7 @@ def main():
         if stop:
             checkpoint_now()
             stop_record = dict(event="stop", step=state["step"], hours=round(state["seconds"] / 3600, 4))
-            if loop["filters"]:
+            if loop["filters"] or loop["retired_curate_stats"]:
                 stop_record["curate_stats"] = curate_summary()
             write(stop_record)
             log.close()
