@@ -1,6 +1,5 @@
 - [doing] 2 vCPU の VPS をテストと採点の置き場として試す。12-15 より前に利用実績と費用をユーザーに報告し、更新か返却かを決めてもらう。
-- [doing] Track A ベースライン（`qa 1.9692`, `math 1.2237`, `code 1.4929`, `val 1.2917`）上で、CPU データ精選＋終盤 20% 教育配合カリキュラム（`--curate basic --final-mix ... --final-mix-share 0.2`）を 4 時間 A/B で検証中。
-- [todo] 勾配分離済み `--count-output`（`50ed1ae` で実装・レビュー済み）を、現在の 4 時間 A/B 完了後に勝者ベースライン上で 4 時間比較する。
+- [doing] Track A ベースライン（`qa 1.9692`, `math 1.2237`, `code 1.4929`, `val 1.2917`）上で、勾配分離済み `--count-output`（`50ed1ae`）を 4 時間 A/B で検証中。
 - [doing] 16 vCPU / 32 GiB 機の入荷自動購入を監視中。取得でき次第セットアップし、既存 4 台の集約・整理を相談する。
 - [todo] 4 時間で勝った新ベースラインを 16 時間（WSD `--eval-at` 途中採点付き）で長期スケーリング検証し、COUNT 系の優位が長期でも保つか確認する。
 - [todo] 疎 FFN（`--mlp-blocks 8`＋`--mlp-blocks 1` 対照）と 1B+ トークン COUNT テーブル（`--count-table-mmap`）を検証する。
