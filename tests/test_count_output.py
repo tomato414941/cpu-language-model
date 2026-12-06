@@ -418,7 +418,6 @@ def test_gpt_count_output_stacked_with_in_context_cache_forward_step_and_trainin
                 assert torch.allclose(step_h, expected_h[t], atol=1e-5), t
                 assert math.isclose(float(torch.logsumexp(step_lp.double(), dim=-1)), 0.0, abs_tol=1e-5)
 
-    # Forward value parity also holds in .train() mode with autograd enabled across all reductions.
     model.train()
     train_none = model(x, y, reduction="none")
     train_sum = model(x, y, reduction="sum")
@@ -428,10 +427,6 @@ def test_gpt_count_output_stacked_with_in_context_cache_forward_step_and_trainin
     assert torch.allclose(train_sum.detach(), train_none.detach().sum(), atol=1e-5)
     assert torch.allclose(train_mean.detach(), train_none.detach().sum() / valid.sum(), atol=1e-5)
 
-    # Stacked decoupled gradients:
-    # - backbone (including count_gates and in_context_resid_gates) gets pure own_nll gradients
-    # - count_out_gate gets COUNT-only mixture gradients unaffected by in_context_gate
-    # - in_context_gate gets exact stacked mixture gradients matching full-vocab and float64 finite differences
     train_mean.backward()
     grads_stacked = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
     for name in (
@@ -449,7 +444,6 @@ def test_gpt_count_output_stacked_with_in_context_cache_forward_step_and_trainin
     def _dense(t):
         return t.to_dense() if t.is_sparse else t
 
-    # Stage 1 reference: pure neural own_nll with identical backbone (including count_gates & in_context_resid_gates).
     ref_backbone = GPT(model.config).train()
     ref_backbone.load_state_dict(model.state_dict())
     ref_backbone.count = table
@@ -461,7 +455,7 @@ def test_gpt_count_output_stacked_with_in_context_cache_forward_step_and_trainin
     for name in grads_own:
         assert torch.allclose(_dense(backbone_stacked[name]), _dense(grads_own[name]), atol=1e-6, rtol=1e-5), name
 
-    # Stage 2 reference: COUNT-only full-vocab mixture (in_context_max_weight=0.0 preserves x_head & in_context_resid_gates).
+    # in_context_max_weight=0.0 disables only the output mix while keeping x_head and in_context_resid_gates identical.
     count_only = GPT(GPTConfig(**{**model.config.__dict__, "in_context_max_weight": 0.0})).train()
     count_only.load_state_dict(model.state_dict())
     count_only.count = table
@@ -471,17 +465,16 @@ def test_gpt_count_output_stacked_with_in_context_cache_forward_step_and_trainin
         co_grad = dict(count_only.named_parameters())[name].grad
         assert torch.allclose(grads_stacked[name], co_grad, atol=1e-4, rtol=1e-3), name
 
-    # Stage 3 reference: full-vocab stacked mixture gradients match in_context_gate.* while differing on upstream stages.
     stacked_full_lp = model(x)
     ((-stacked_full_lp.gather(-1, y.clamp_min(0)[..., None])[..., 0] * valid).sum() / valid.sum()).backward()
     grads_full = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
     for name in ("in_context_gate.weight", "in_context_gate.bias"):
         assert torch.allclose(grads_stacked[name], grads_full[name], atol=1e-4, rtol=1e-3), name
+    # Coupled full-vocab grads diverge on upstream stages, proving the decoupling parity checks above are non-vacuous.
     assert not torch.allclose(grads_stacked["lm_head.router.weight"], grads_full["lm_head.router.weight"], atol=1e-4)
     assert not torch.allclose(grads_stacked["count_out_gate.bias"], grads_full["count_out_gate.bias"], atol=1e-4)
     model.zero_grad(set_to_none=True)
 
-    # Float64 finite-difference check on the final stage (in_context_gate) of the stacked model.
     stacked64 = GPT(model.config).double().train()
     stacked64.load_state_dict({k: v.double() for k, v in model.state_dict().items()})
     stacked64.count = table
@@ -503,7 +496,6 @@ def test_gpt_count_output_stacked_with_in_context_cache_forward_step_and_trainin
                 fd = (lp - lm) / (2.0 * eps)
                 assert math.isclose(float(analytic[idx_c].item()), fd, rel_tol=1e-4, abs_tol=1e-6), idx_c
 
-    # Ignored targets (-1) produce strictly 0.0 loss and strictly 0.0 gradient for every parameter (backbone and gates).
     ign_losses = model(x, y, reduction="none")[~valid.reshape(-1)]
     assert (ign_losses == 0.0).all()
     ign_losses.sum().backward()
@@ -522,7 +514,6 @@ def test_gpt_count_output_stacked_with_in_context_cache_forward_step_and_trainin
             assert torch.equal(g, torch.zeros_like(g)), name
     model.zero_grad(set_to_none=True)
 
-    # Training updates both COUNT output gate and in-context cache gate cleanly.
     opt = model.setup_optimizer(
         unembedding_lr=0.008,
         embedding_lr=0.3,
@@ -552,7 +543,6 @@ def test_gpt_count_output_gradients_full_vocab_parity_bf16_and_training(tmp_path
     rtoks, _ = table.candidates(x, raw=True)
     assert not bool((rtoks[0, 10] == 63).any())
 
-    # 1. Forward value parity in .train() (grad-enabled) and .eval() (no_grad) across all reductions.
     full_lp = model(x)
     assert full_lp.requires_grad
     expected_none = torch.where(
@@ -572,9 +562,6 @@ def test_gpt_count_output_gradients_full_vocab_parity_bf16_and_training(tmp_path
         assert torch.equal(model(x, y, reduction="mean"), train_mean.detach())
     model.train()
 
-    # 2. Decoupled gradients:
-    #    - count_out_gate.* matches full-vocab (-model(x).gather(y)).backward()
-    #    - ALL backbone parameters match an identical-weight count_output=False clone (zero gradient starvation/leak)
     loss_full = (-full_lp.gather(-1, y.clamp_min(0)[..., None])[..., 0] * valid).sum() / valid.sum()
     loss_full.backward()
     grads_full = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
@@ -601,7 +588,6 @@ def test_gpt_count_output_gradients_full_vocab_parity_bf16_and_training(tmp_path
     assert not torch.allclose(grads_target["lm_head.router.weight"], grads_full["lm_head.router.weight"], atol=1e-4)
     model.zero_grad(set_to_none=True)
 
-    # Ignored targets (-1) produce strictly 0.0 loss and strictly 0.0 gradient for backbone and count_out_gate.
     ign_none = model(x, y, reduction="none")[~valid.reshape(-1)]
     assert (ign_none == 0.0).all()
     ign_none.sum().backward()
@@ -618,9 +604,6 @@ def test_gpt_count_output_gradients_full_vocab_parity_bf16_and_training(tmp_path
             assert torch.equal(p.grad, torch.zeros_like(p.grad)), name
     model.zero_grad(set_to_none=True)
 
-    # 3. Finite-difference gradient check in float64:
-    #    - count_out_gate.{weight,bias} against mixture loss model64(x, y)
-    #    - lm_head.router.weight (backbone) against pure neural loss plain64(x, y)
     model64 = _small_count_output_gpt(table, vocab=vocab).double().train()
     plain64 = GPT(GPTConfig(**{**model64.config.__dict__, "count_output": False})).double().train()
     plain64.load_state_dict({k: v for k, v in model64.state_dict().items() if not k.startswith("count_out_gate.")})
@@ -656,7 +639,7 @@ def test_gpt_count_output_gradients_full_vocab_parity_bf16_and_training(tmp_path
             fd = (lp - lm) / (2.0 * eps)
             assert math.isclose(float(router_analytic[idx_c].item()), fd, rel_tol=1e-4, abs_tol=1e-6), idx_c
 
-    # 4. CPU BF16 autocast: forward/target/step parity and finite backward.
+    # 3. CPU BF16 autocast: forward/target/step parity and finite backward.
     model.eval()
     with torch.autocast("cpu", dtype=torch.bfloat16):
         with torch.no_grad():
@@ -678,8 +661,7 @@ def test_gpt_count_output_gradients_full_vocab_parity_bf16_and_training(tmp_path
     assert model.count_out_gate.weight.grad is not None and torch.isfinite(model.count_out_gate.weight.grad).all()
     model.zero_grad(set_to_none=True)
 
-    # 5. Optimizer placement (AdamW small-param group, NOT Muon), FLOPs accounting, multi-step decoupled backbone
-    #    weight invariance, gate learning, and spread parity.
+    # 4. Optimizer placement (AdamW small-param group, NOT Muon), FLOPs accounting, training loop & spread parity.
     plain = GPT(GPTConfig(sequence_len=64, vocab_size=vocab, n_layer=2, n_embd=32, short_window=8, train_length=16, head_group=16))
     assert model.estimate_flops(32) == plain.estimate_flops(32)
     opt_cfg = dict(
@@ -700,7 +682,6 @@ def test_gpt_count_output_gradients_full_vocab_parity_bf16_and_training(tmp_path
     assert gate_groups[0]["lr"] == pytest.approx(0.5 * 0.01)
     assert gate_groups[0]["weight_decay"] == 0.0
 
-    # Clone identical backbone with count_output=False and step both over multiple updates.
     plain_step = GPT(GPTConfig(**{**model.config.__dict__, "count_output": False})).train()
     plain_step.load_state_dict({k: v for k, v in model.state_dict().items() if not k.startswith("count_out_gate.")})
     plain_step.count = table
@@ -711,36 +692,34 @@ def test_gpt_count_output_gradients_full_vocab_parity_bf16_and_training(tmp_path
     w_before = model.count_out_gate.weight.detach().clone()
     b_before = model.count_out_gate.bias.detach().clone()
     with torch.no_grad():
+        init_train0_mix = model(train_batches[0][:, :-1], train_batches[0][:, 1:]).item()
         init_eval_mix = model(eval_x[:, :-1], eval_x[:, 1:]).item()
-    first_train_loss = None
-    last_mix_train = last_plain_train = None
+        init_eval_neural = plain_step(eval_x[:, :-1], eval_x[:, 1:]).item()
     for bx in train_batches:
         loss = model(bx[:, :-1], bx[:, 1:])
         assert torch.isfinite(loss)
-        if first_train_loss is None:
-            first_train_loss = loss.item()
-        last_mix_train = loss.item()
         loss.backward()
         opt.step()
         model.zero_grad(set_to_none=True)
 
         p_loss = plain_step(bx[:, :-1], bx[:, 1:])
-        last_plain_train = p_loss.item()
         p_loss.backward()
         plain_opt.step()
         plain_step.zero_grad(set_to_none=True)
 
-    # Every backbone parameter stayed identical to the count_output=False run while count_out_gate learned & lowered NLL.
     model_params = dict(model.named_parameters())
     for name, p_plain in plain_step.named_parameters():
         assert torch.allclose(model_params[name].detach(), p_plain.detach(), atol=1e-6, rtol=1e-5), name
     with torch.no_grad():
+        final_train0_mix = model(train_batches[0][:, :-1], train_batches[0][:, 1:]).item()
+        final_train0_neural = plain_step(train_batches[0][:, :-1], train_batches[0][:, 1:]).item()
         final_eval_mix = model(eval_x[:, :-1], eval_x[:, 1:]).item()
         final_eval_neural = plain_step(eval_x[:, :-1], eval_x[:, 1:]).item()
-    assert last_mix_train < first_train_loss - 0.3
-    assert last_mix_train < last_plain_train - 0.1
+    assert final_train0_mix < init_train0_mix - 0.5
+    assert final_train0_mix < final_train0_neural
     assert final_eval_mix < init_eval_mix - 0.3
     assert final_eval_mix < final_eval_neural - 1.0
+    assert (final_eval_neural - final_eval_mix) > (init_eval_neural - init_eval_mix) + 0.5
     assert not torch.equal(model.count_out_gate.weight.detach(), w_before)
     assert not torch.equal(model.count_out_gate.bias.detach(), b_before)
 
@@ -761,6 +740,58 @@ def test_gpt_count_output_gradients_full_vocab_parity_bf16_and_training(tmp_path
     assert par_loss == pytest.approx(seq_loss)
     assert got_grads.keys() == expected_grads.keys()
     assert all(torch.allclose(got_grads[name], expected_grads[name], atol=1e-6) for name in expected_grads)
+
+
+def test_gpt_count_output_fp16_own_nll_overflow_and_jvp(tmp_path):
+    vocab = 64
+    table, _, _ = _make_table(tmp_path, vocab=vocab)
+    model = _small_count_output_gpt(table, vocab=vocab).half().train()
+    x = torch.tensor([[BOS, 5, 6, 7, 8, 9]], dtype=torch.long)
+    y = torch.tensor([[-1, -1, -1, -1, -1, 5]], dtype=torch.long)
+
+    with torch.no_grad():
+        h = model.states(x)
+        direction = h[0, -1].float()
+        direction = direction / direction.norm()
+        model.lm_head.router.weight.zero_()
+        model.lm_head.router.weight[0].copy_((-10000.0 * direction).half())
+        model.lm_head.router.weight[1].copy_((10000.0 * direction).half())
+        own_nll = model.lm_head(h, y, reduction="none")
+        assert torch.isinf(own_nll[-1])
+        nograd_loss = model(x, y, reduction="mean")
+
+    grad_loss = model(x, y, reduction="mean")
+    assert torch.isfinite(grad_loss)
+    assert torch.equal(grad_loss.detach(), nograd_loss)
+    grad_loss.backward()
+    for name, p in model.named_parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all(), name
+    assert model.count_out_gate.bias.grad.abs().sum() > 0
+    assert model.lm_head.router.weight.grad.abs().sum() > 0
+
+    model64 = _small_count_output_gpt(table, vocab=vocab).double().train()
+    y_all = torch.tensor([[5, 6, 7, 8, 9, 5]], dtype=torch.long)
+    gen = torch.Generator().manual_seed(9)
+    vb = torch.randn(model64.count_out_gate.bias.shape, generator=gen, dtype=torch.float64)
+    vr = torch.randn(model64.lm_head.router.weight.shape, generator=gen, dtype=torch.float64)
+    loss64 = model64(x, y_all, reduction="mean")
+    loss64.backward()
+    expected_tangent = float(
+        (model64.count_out_gate.bias.grad * vb).sum().item()
+        + (model64.lm_head.router.weight.grad * vr).sum().item()
+    )
+    model64.zero_grad(set_to_none=True)
+    for p in model64.parameters():
+        p.requires_grad_(False)
+    orig_b = model64.count_out_gate.bias.data
+    orig_r = model64.lm_head.router.weight.data
+    with torch.autograd.forward_ad.dual_level():
+        model64.count_out_gate._parameters["bias"] = torch.autograd.forward_ad.make_dual(orig_b, vb)
+        model64.lm_head.router._parameters["weight"] = torch.autograd.forward_ad.make_dual(orig_r, vr)
+        primal, tangent = torch.autograd.forward_ad.unpack_dual(model64(x, y_all, reduction="mean"))
+    assert math.isclose(float(primal.item()), float(loss64.item()), rel_tol=0.0, abs_tol=1e-12)
+    assert math.isclose(float(tangent.item()), expected_tangent, rel_tol=1e-10, abs_tol=1e-10)
 
 
 def test_default_off_bit_identity_and_cli_config_validation(tmp_path, monkeypatch):

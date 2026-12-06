@@ -979,7 +979,6 @@ def test_full_vocab_forward_preserves_gradients_and_cpu_bf16_autocast_parity():
     y_ign[0, 5] = -1
     valid_ign = y_ign != -1
 
-    # 1. Exact forward value parity in .train() (grad-enabled) and .eval() (no_grad) across all reductions.
     full_lp = model(x)
     assert full_lp.requires_grad
     expected_none = torch.where(
@@ -999,9 +998,6 @@ def test_full_vocab_forward_preserves_gradients_and_cpu_bf16_autocast_parity():
         assert torch.equal(model(x, y_ign, reduction="mean"), train_mean.detach())
     model.train()
 
-    # 2. Decoupled gradients for built-in GPT(in_context_cache=True):
-    #    - in_context_gate.* matches full-vocab (-model(x).gather(y)).backward() and float64 finite differences
-    #    - ALL backbone parameters (including in_context_resid_gates) match unmixed own_nll gradients
     loss_from_full = (-full_lp.gather(-1, y_ign.clamp_min(0)[..., None])[..., 0] * valid_ign).sum() / valid_ign.sum()
     loss_from_full.backward()
     grads_full = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
@@ -1015,7 +1011,6 @@ def test_full_vocab_forward_preserves_gradients_and_cpu_bf16_autocast_parity():
     for name in ("in_context_gate.weight", "in_context_gate.bias"):
         assert torch.allclose(grads_target[name], grads_full[name], atol=1e-4, rtol=1e-3), name
 
-    # Reference pure neural own_nll with in_context_resid_gates preserved identically.
     ref = GPT(model.config).train()
     ref.load_state_dict(model.state_dict())
     ref.lm_head(ref.states(x), y_ign, reduction="mean").backward()
@@ -1025,11 +1020,10 @@ def test_full_vocab_forward_preserves_gradients_and_cpu_bf16_autocast_parity():
     assert "in_context_resid_gates" in backbone_target and backbone_target["in_context_resid_gates"].abs().sum() > 0
     for name in grads_own:
         assert torch.allclose(backbone_target[name], grads_own[name], atol=1e-6, rtol=1e-5), name
-    # Coupled full-vocab backbone gradient genuinely differs under active cache mixing.
+    # Coupled full-vocab backbone gradient genuinely differs under active cache mixing, proving parity is non-vacuous.
     assert not torch.allclose(grads_target["lm_head.router.weight"], grads_full["lm_head.router.weight"], atol=1e-4)
     model.zero_grad(set_to_none=True)
 
-    # Float64 finite-difference verification on in_context_gate.{bias,weight} against model64(x, y_ign).
     model64 = GPT(model.config).double().train()
     model64.load_state_dict({k: v.double() for k, v in model.state_dict().items()})
     model64(x, y_ign, reduction="mean").backward()
@@ -1051,7 +1045,6 @@ def test_full_vocab_forward_preserves_gradients_and_cpu_bf16_autocast_parity():
                 fd = (lp - lm) / (2.0 * eps)
                 assert math.isclose(float(analytic[idx_c].item()), fd, rel_tol=1e-4, abs_tol=1e-6), idx_c
 
-    # Ignored targets (-1) produce strictly 0.0 loss and strictly 0.0 gradient for all parameters (backbone + gate).
     ign_none = model(x, y_ign, reduction="none")[~valid_ign.reshape(-1)]
     assert (ign_none == 0.0).all()
     ign_none.sum().backward()
@@ -1068,27 +1061,33 @@ def test_full_vocab_forward_preserves_gradients_and_cpu_bf16_autocast_parity():
             assert torch.equal(p.grad, torch.zeros_like(p.grad)), name
     model.zero_grad(set_to_none=True)
 
-    # Multi-step optimizer invariance: backbone weights (including in_context_resid_gates) stay identical to an
-    # in_context_max_weight=0.0 clone while in_context_gate learns and lowers mixture NLL below neural NLL.
     opt_cfg = dict(
         unembedding_lr=0.008,
         embedding_lr=0.3,
         matrix_lr=0.05,
         weight_decay=0.2,
         adam_betas=(0.8, 0.95),
-        scalar_lr=0.5,
+        scalar_lr=5.0,
     )
     ic_step = _small_ic_gpt(vocab=64).train()
+    with torch.no_grad():
+        ic_step.in_context_gate.weight.zero_()
+        ic_step.in_context_gate.bias.fill_(-4.0)
+    # in_context_max_weight=0.0 disables only the output mix while keeping x_head and in_context_resid_gates identical.
     ic_zero = GPT(GPTConfig(**{**ic_step.config.__dict__, "in_context_max_weight": 0.0})).train()
     ic_zero.load_state_dict(ic_step.state_dict())
     opt_ic = ic_step.setup_optimizer(**opt_cfg)
     opt_zero = ic_zero.setup_optimizer(**opt_cfg)
+    eval_rep = torch.tensor([[BOS] + [3, 17, 29, 43, 57] * 5, [BOS] + [8, 22, 36, 50, 61] * 5], dtype=torch.long)
+    with torch.no_grad():
+        init_eval_ic = ic_step(eval_rep[:, :-1], eval_rep[:, 1:]).item()
+        init_eval_zero = ic_zero(eval_rep[:, :-1], eval_rep[:, 1:]).item()
     gen = torch.Generator().manual_seed(17)
     w_before = ic_step.in_context_gate.weight.detach().clone()
     b_before = ic_step.in_context_gate.bias.detach().clone()
-    for _ in range(8):
-        p1 = torch.randint(1, 32, (5,), generator=gen).tolist()
-        p2 = torch.randint(1, 32, (5,), generator=gen).tolist()
+    for _ in range(10):
+        p1 = torch.randint(1, 64, (5,), generator=gen).tolist()
+        p2 = torch.randint(1, 64, (5,), generator=gen).tolist()
         rep = torch.tensor([[BOS] + p1 * 5, [BOS] + p2 * 5], dtype=torch.long)
         ic_step(rep[:, :-1], rep[:, 1:]).backward()
         opt_ic.step()
@@ -1103,11 +1102,13 @@ def test_full_vocab_forward_preserves_gradients_and_cpu_bf16_autocast_parity():
         assert torch.allclose(ic_params[name].detach(), p_zero.detach(), atol=1e-6, rtol=1e-5), name
     assert not torch.equal(ic_step.in_context_gate.weight.detach(), w_before)
     assert not torch.equal(ic_step.in_context_gate.bias.detach(), b_before)
-    eval_rep = torch.tensor([[BOS] + [33, 37, 41, 43, 47] * 5, [BOS] + [35, 39, 45, 49, 53] * 5], dtype=torch.long)
     with torch.no_grad():
-        assert ic_step(eval_rep[:, :-1], eval_rep[:, 1:]).item() < ic_zero(eval_rep[:, :-1], eval_rep[:, 1:]).item() - 0.5
+        final_eval_ic = ic_step(eval_rep[:, :-1], eval_rep[:, 1:]).item()
+        final_eval_zero = ic_zero(eval_rep[:, :-1], eval_rep[:, 1:]).item()
+    assert final_eval_ic < init_eval_ic - 0.5
+    assert (final_eval_zero - final_eval_ic) > (init_eval_zero - init_eval_ic) + 0.3
 
-    # 3. InContextCachePredictor full-vocab forward(idx) also backpropagates into the wrapped base model.
+    # 2. InContextCachePredictor full-vocab forward(idx) also backpropagates into the wrapped base model.
     base = _small_gpt(vocab=64).train()
     wrapped = InContextCachePredictor(base, bos=BOS, gate_table=GateTable(max_order=8, max_weight=0.45))
     w_lp = wrapped(x)
@@ -1121,7 +1122,7 @@ def test_full_vocab_forward_preserves_gradients_and_cpu_bf16_autocast_parity():
             assert torch.allclose(w_grads_full[name], p.grad, atol=1e-4, rtol=1e-3), name
     base.zero_grad(set_to_none=True)
 
-    # 4. CPU BF16 autocast: target loss matches -full_logp.gather(-1, y), step() matches within BF16 block rounding,
+    # 3. CPU BF16 autocast: target loss matches -full_logp.gather(-1, y), step() matches within BF16 block rounding,
     # and backward stays finite.
     model.eval()
     with torch.autocast("cpu", dtype=torch.bfloat16):

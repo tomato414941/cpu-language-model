@@ -855,6 +855,32 @@ class HierarchicalHead(nn.Module):
         return total if reduction == "sum" else total / valid_count
 
 
+class _CombineGrads(torch.autograd.Function):
+    """Return `value` identically while forwarding upstream gradients to `value` and each decoupled `term`."""
+
+    @staticmethod
+    def forward(value, *terms):
+        return value.clone()
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        pass
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return tuple(grad_output if need else None for need in ctx.needs_input_grad)
+
+    @staticmethod
+    def jvp(ctx, *grad_inputs):
+        tangents = [g for g in grad_inputs if g is not None]
+        if not tangents:
+            return None
+        total = tangents[0]
+        for g in tangents[1:]:
+            total = total + g
+        return total
+
+
 class GPT(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -1437,8 +1463,8 @@ class GPT(nn.Module):
                 target_grid = targets.view(idx.shape)
                 nll = self.lm_head(x_head, target_grid, reduction="none").to(mix_dtype).view(idx.shape)
                 valid = target_grid != -1
-                # Decouple output-mixture gates from upstream NLLs and x_head during training so the neural backbone
-                # learns from pure neural NLL without mixture gradient starvation; straight-through keeps exact NLLs.
+                # Decouple output-mixture gates from upstream NLLs and x_head when gradients are enabled so the neural
+                # backbone learns from pure neural NLL without mixture gradient starvation while keeping exact NLLs.
                 grad = torch.is_grad_enabled()
                 gate_x = x_head.detach() if grad else x_head
                 grad_terms = [nll] if grad else ()
@@ -1453,9 +1479,8 @@ class GPT(nn.Module):
                     order, ic_feats, target_prob = ic_payload
                     lam_mix = self._in_context_lambda(gate_x, order, ic_feats, mix_dtype)
                     nll = mix_target_nll(nll.detach() if grad else nll, lam_mix, target_prob, valid=valid)
-                for term in grad_terms:
-                    if term.requires_grad:
-                        nll = nll + (term - term.detach())
+                if grad_terms:
+                    nll = _CombineGrads.apply(nll, *grad_terms)
                 losses = nll.reshape(-1)
                 if reduction == "none":
                     out = losses
