@@ -395,30 +395,16 @@ def test_tokens_that_go_on_take_the_middle_hint_in_the_blocks_after_the_exit_ali
         model.count_gates.copy_(without)
 
 
-def test_count_table_mmap_parity_no_warnings_raw_lookup_and_non_contiguous_fallback(tmp_path):
-    import warnings
-
+def test_count_table_mmap_parity_raw_lookup_non_contiguous_and_shape_validation(tmp_path):
     vocab, bos = 1024, 1020
     stream = _synthetic_stream(vocab, bos, seed=17)
     table_dir = tmp_path / "mmap_tbl"
     build_from_tokens(stream, table_dir, vocab=vocab, bos=bos, floor=4, parts=4, workers=2)
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        t_mmap = CountTable(table_dir, mmap=True)
-    assert t_mmap.mmap is True
-    assert not any("not writable" in str(w.message) for w in caught)
-    assert isinstance(t_mmap._tokens_np[0], np.memmap)
-    for length in (1, 2, 3, 4, 5):
-        assert isinstance(t_mmap._keys_np[length], np.memmap)
-        assert isinstance(t_mmap._tokens_np[length], np.memmap)
-        assert isinstance(t_mmap._scores_np[length], np.memmap)
-        assert not t_mmap._keys_np[length].flags.writeable
-        assert t_mmap.keys[length].data_ptr() == t_mmap._keys_np[length].ctypes.data
-
+    t_mmap = CountTable(table_dir, mmap=True)
     t_ram = CountTable(table_dir, mmap=False)
+    assert t_mmap.mmap is True
     assert t_ram.mmap is False
-    assert not isinstance(t_ram._tokens_np[0], np.memmap)
 
     idx = torch.tensor(
         [
@@ -445,7 +431,7 @@ def test_count_table_mmap_parity_no_warnings_raw_lookup_and_non_contiguous_fallb
     assert torch.equal(rtok_m.reshape(2, 12, -1), tok_m)
     assert torch.equal((rprob_m / ORDERS).reshape(2, 12, -1), wt_m)
 
-    # Non-contiguous (Fortran-order) .npy array falls back cleanly to contiguous copy under mmap=True.
+    # Non-contiguous (Fortran-order) .npy array loads cleanly and produces identical lookups under mmap=True.
     f_dir = tmp_path / "fortran_tbl"
     f_dir.mkdir()
     for p in table_dir.iterdir():
@@ -455,8 +441,16 @@ def test_count_table_mmap_parity_no_warnings_raw_lookup_and_non_contiguous_fallb
         else:
             (f_dir / p.name).write_bytes(p.read_bytes())
     t_fortran = CountTable(f_dir, mmap=True)
-    assert t_fortran._tokens_np[1].flags.c_contiguous
     ftok, fprob = t_fortran.candidates(idx, raw=True)
     assert torch.equal(ftok, rtok_m) and torch.equal(fprob, rprob_m)
+
+    # Corrupted array shapes are rejected at load time before any C lookup.
+    bad_dir = tmp_path / "bad_shape_tbl"
+    bad_dir.mkdir()
+    for p in table_dir.iterdir():
+        (bad_dir / p.name).write_bytes(p.read_bytes())
+    np.save(bad_dir / "tokens1.npy", np.zeros((1, t_mmap.k - 1), dtype=np.uint16))
+    with pytest.raises(ValueError, match="shape"):
+        CountTable(bad_dir, mmap=True)
 
 

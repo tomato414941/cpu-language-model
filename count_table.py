@@ -167,12 +167,16 @@ def _count_part(tokens, length, mine, bound, bos, chunk, floor, k):
 
 def _save_ordered_npy(path, arr, order, chunk):
     """Write `arr[order]` to a standard C-contiguous .npy file in chunks without allocating a full sorted copy."""
-    out = np.lib.format.open_memmap(path, mode="w+", dtype=arr.dtype, shape=arr.shape)
-    for start in range(0, len(order), chunk):
-        end = min(start + chunk, len(order))
-        out[start:end] = arr[order[start:end]]
-    out.flush()
-    del out
+    header = {
+        "descr": np.lib.format.dtype_to_descr(arr.dtype),
+        "fortran_order": False,
+        "shape": (len(order), *arr.shape[1:]),
+    }
+    with open(path, "wb") as file:
+        np.lib.format.write_array_header_1_0(file, header)
+        for start in range(0, len(order), chunk):
+            end = min(start + chunk, len(order))
+            np.ascontiguousarray(arr[order[start:end]]).tofile(file)
 
 
 def _part_rows(task):
@@ -344,19 +348,25 @@ class CountTable:
         if self.k < 1:
             raise ValueError(f"COUNT table k must be >= 1, got {self.k}")
 
-        def load_array(name, expected_dtype):
+        def load_array(name, expected_dtype, expected_shape=None):
             raw = np.load(directory / f"{name}.npy", mmap_mode="r" if self.mmap else None)
             if raw.dtype != expected_dtype:
                 raise ValueError(f"{name}.npy has dtype {raw.dtype}, expected {expected_dtype}")
+            if expected_shape is not None and raw.shape != expected_shape:
+                raise ValueError(f"{name}.npy has shape {raw.shape}, expected {expected_shape}")
             return raw if raw.flags.c_contiguous else np.ascontiguousarray(raw)
 
-        self._tokens_np = [load_array("tokens0", np.uint16)]
-        self._scores_np = [load_array("scores0", np.uint8)]
+        self._tokens_np = [load_array("tokens0", np.uint16, (self.k,))]
+        self._scores_np = [load_array("scores0", np.uint8, (self.k,))]
         self._keys_np = [None]
         for length in LENGTHS:
-            self._keys_np.append(load_array(f"keys{length}", np.int64))
-            self._tokens_np.append(load_array(f"tokens{length}", np.uint16))
-            self._scores_np.append(load_array(f"scores{length}", np.uint8))
+            keys_arr = load_array(f"keys{length}", np.int64)
+            if keys_arr.ndim != 1:
+                raise ValueError(f"keys{length}.npy has shape {keys_arr.shape}, expected 1D")
+            rows = len(keys_arr)
+            self._keys_np.append(keys_arr)
+            self._tokens_np.append(load_array(f"tokens{length}", np.uint16, (rows, self.k)))
+            self._scores_np.append(load_array(f"scores{length}", np.uint8, (rows, self.k)))
         self._levels_np = np.ascontiguousarray(score_levels())
 
         # Table arrays are strictly read-only views (backed by mmap_mode="r" when mmap=True);
@@ -520,6 +530,8 @@ def mix_count_logprobs(base_logp, alpha, toks, p_norm, S):
 
     Supports any leading batch shape (including 1D `(V,)` for single-step decoding and `(B, T, V)` for batch forward),
     accumulates duplicate candidate tokens across orders accurately, and preserves exact gradients when active.
+    Note: under autograd, the differentiable branch materializes dense float64 full-vocab intermediates (training uses
+    the O(1) `mix_count_target_nll` path instead, and eval/decoding run under `no_grad`).
     """
     import torch
 

@@ -619,6 +619,9 @@ def main():
     parser.add_argument("--count-table", default=None, metavar="DIRECTORY",
                         help="a precomputed COUNT n-gram table (count_table.py) whose candidate hints are gated "
                              "into the residual stream; it must hold none of the documents that the run learns from")
+    parser.add_argument("--count-table-mmap", action="store_true",
+                        help="keep the COUNT table memory-mapped during training instead of preloading it into RAM "
+                             "(requires --count-table; useful for multi-GB tables)")
     parser.add_argument("--count-output", action="store_true",
                         help="mix the output distribution directly with the COUNT n-gram table's conditional "
                              "probabilities (requires --count-table)")
@@ -693,6 +696,8 @@ def main():
         parser.error("--exit-share is in (0, 1], --deep-loops at least 1 and --exit-layer at least 0")
     if args.deep_loops != 1 and not args.exit_layer:
         parser.error("--deep-loops loops the blocks after --exit-layer")
+    if args.count_table_mmap and not args.count_table:
+        parser.error("--count-table-mmap requires --count-table")
     if args.count_output_max_weight is not None and not args.count_output:
         parser.error("--count-output-max-weight requires --count-output")
     if args.count_output and args.model == "original":
@@ -730,7 +735,7 @@ def main():
     if args.index_suggestions:
         model.suggest = suggester(args.index_suggestions, tokenizer.vocab, tokenizer.bos)
     if args.count_table:
-        model.count = CountTable(args.count_table)
+        model.count = CountTable(args.count_table, mmap=args.count_table_mmap)
         if model.count.bos != tokenizer.bos or model.count.vocab != tokenizer.vocab:
             raise ValueError(f"COUNT table (vocab={model.count.vocab}, bos={model.count.bos}) "
                              f"does not match tokenizer (vocab={tokenizer.vocab}, bos={tokenizer.bos})")

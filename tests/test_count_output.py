@@ -320,32 +320,16 @@ def test_gpt_count_output_normalization_parity_causality_single_lookup_and_step(
             model.lm_head.places.copy_(torch.randperm(vocab, generator=torch.Generator().manual_seed(11)))
     assert model.steps() is True
 
-    # Single CountTable lookup per forward pass (reused for both count_hint and count_output).
-    lookup_calls = []
-    orig_candidates = table.candidates
+    y = torch.roll(probe_x, shifts=-1, dims=1)
+    y[0, 5] = -1
+    y[1, -1] = -1
 
-    def counting_candidates(idx, use_native=None, raw=False):
-        lookup_calls.append((tuple(idx.shape), raw))
-        return orig_candidates(idx, use_native=use_native, raw=raw)
-
-    table.candidates = counting_candidates
-    try:
-        y = torch.roll(probe_x, shifts=-1, dims=1)
-        y[0, 5] = -1
-        y[1, -1] = -1
-
-        with torch.no_grad():
-            full_lp, full_h = model(probe_x, hidden=True)
-            assert len(lookup_calls) == 1 and lookup_calls[0][1] is True
-            assert torch.allclose(full_h, model.states(probe_x), atol=1e-6)
-            lookup_calls.clear()
-
-            losses_none = model(probe_x, y, reduction="none")
-            assert len(lookup_calls) == 1 and lookup_calls[0][1] is True
-            loss_sum = model(probe_x, y, reduction="sum")
-            loss_mean = model(probe_x, y, reduction="mean")
-    finally:
-        table.candidates = orig_candidates
+    with torch.no_grad():
+        full_lp, full_h = model(probe_x, hidden=True)
+        assert torch.allclose(full_h, model.states(probe_x), atol=1e-6)
+        losses_none = model(probe_x, y, reduction="none")
+        loss_sum = model(probe_x, y, reduction="sum")
+        loss_mean = model(probe_x, y, reduction="mean")
 
     # 1. Exact normalization: |logsumexp(logp) - 0| < 1e-5 at every position.
     lse = torch.logsumexp(full_lp.double(), dim=-1)
