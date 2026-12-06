@@ -19,6 +19,7 @@ import os
 import shutil
 import tempfile
 import time
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -31,6 +32,8 @@ NEXT_BITS = 16  # low 16 bits hold the uint16 next token during counting; top 48
 KEY_MASK = -(1 << NEXT_BITS)
 EMPTY = 255  # score byte for an unused slot (weight 0.0)
 STEPS_PER_HALVING = 16  # scores stored as round(-log2(p) * 16) in uint8
+DEFAULT_COUNT_OUTPUT_MAX_WEIGHT = 0.85
+COUNT_OUTPUT_FEATURES = 2 * ORDERS
 
 
 def signed(value):
@@ -162,6 +165,16 @@ def _count_part(tokens, length, mine, bound, bos, chunk, floor, k):
     return tuple(np.concatenate(column) for column in zip(*rows))
 
 
+def _save_ordered_npy(path, arr, order, chunk):
+    """Write `arr[order]` to a standard C-contiguous .npy file in chunks without allocating a full sorted copy."""
+    out = np.lib.format.open_memmap(path, mode="w+", dtype=arr.dtype, shape=arr.shape)
+    for start in range(0, len(order), chunk):
+        end = min(start + chunk, len(order))
+        out[start:end] = arr[order[start:end]]
+    out.flush()
+    del out
+
+
 def _part_rows(task):
     path, total_len, length, mine, bound, bos, chunk, floor, k = task
     tokens = np.memmap(path, dtype=np.uint16, mode="r", shape=(total_len,))
@@ -244,21 +257,40 @@ def build_from_tokens(
             for length in LENGTHS:
                 began = time.time()
                 if pool is None:
-                    pieces = [_count_part(arr, length, mine, bound, bos, chunk, floor, k) for mine, bound in groups]
+                    pieces = [list(_count_part(arr, length, mine, bound, bos, chunk, floor, k)) for mine, bound in groups]
                 else:
                     tasks = [(memmap_path, len(arr), length, mine, bound, bos, chunk, floor, k)
                              for mine, bound in groups]
-                    pieces = list(pool.imap(_part_rows, tasks))
-                keys, candidates, scores = (np.concatenate(column) for column in zip(*pieces))
+                    pieces = [list(piece) for piece in pool.imap(_part_rows, tasks)]
+                total_rows = sum(len(piece[0]) for piece in pieces)
+
+                def take_column(col, dtype, shape):
+                    col_arr = np.empty(shape, dtype=dtype)
+                    offset = 0
+                    for piece in pieces:
+                        part = piece[col]
+                        piece[col] = None
+                        n = len(part)
+                        col_arr[offset : offset + n] = part
+                        offset += n
+                        del part
+                    return col_arr
+
+                keys = take_column(0, np.int64, (total_rows,))
                 order = np.argsort(keys, kind="stable")
-                np.save(staging / f"keys{length}.npy", keys[order])
-                np.save(staging / f"tokens{length}.npy", candidates[order])
-                np.save(staging / f"scores{length}.npy", scores[order])
-                rows[length] = int(len(keys))
+                _save_ordered_npy(staging / f"keys{length}.npy", keys, order, chunk)
+                del keys
+                candidates = take_column(1, np.uint16, (total_rows, k))
+                _save_ordered_npy(staging / f"tokens{length}.npy", candidates, order, chunk)
+                del candidates
+                scores = take_column(2, np.uint8, (total_rows, k))
+                del pieces
+                _save_ordered_npy(staging / f"scores{length}.npy", scores, order, chunk)
+                del scores, order
+                rows[length] = int(total_rows)
                 if metadata is not None:
                     print(json.dumps({"history_tokens": length, "rows": rows[length],
                                       "seconds": round(time.time() - began, 1)}), flush=True)
-                del keys, candidates, scores, order
         finally:
             if pool is not None:
                 pool.close()
@@ -292,7 +324,7 @@ class CountTable:
 
     history_length = LENGTHS[-1]
 
-    def __init__(self, directory, use_native=True):
+    def __init__(self, directory, use_native=True, mmap=True):
         import torch
 
         directory = Path(directory)
@@ -304,6 +336,7 @@ class CountTable:
         self.vocab = int(self.manifest["vocab"])
         self.k = int(self.manifest["k"])
         self.use_native = bool(use_native)
+        self.mmap = bool(mmap)
         if self.vocab <= 0 or self.vocab > MAX_VOCAB:
             raise ValueError(f"COUNT table vocab {self.vocab} out of range 1..{MAX_VOCAB}")
         if not (0 <= self.bos < self.vocab):
@@ -312,10 +345,10 @@ class CountTable:
             raise ValueError(f"COUNT table k must be >= 1, got {self.k}")
 
         def load_array(name, expected_dtype):
-            arr = np.ascontiguousarray(np.load(directory / f"{name}.npy"))
-            if arr.dtype != expected_dtype:
-                raise ValueError(f"{name}.npy has dtype {arr.dtype}, expected {expected_dtype}")
-            return arr
+            raw = np.load(directory / f"{name}.npy", mmap_mode="r" if self.mmap else None)
+            if raw.dtype != expected_dtype:
+                raise ValueError(f"{name}.npy has dtype {raw.dtype}, expected {expected_dtype}")
+            return raw if raw.flags.c_contiguous else np.ascontiguousarray(raw)
 
         self._tokens_np = [load_array("tokens0", np.uint16)]
         self._scores_np = [load_array("scores0", np.uint8)]
@@ -326,13 +359,21 @@ class CountTable:
             self._scores_np.append(load_array(f"scores{length}", np.uint8))
         self._levels_np = np.ascontiguousarray(score_levels())
 
-        self.keys = [None] + [torch.from_numpy(arr) for arr in self._keys_np[1:]]
-        self.tokens = [torch.from_numpy(arr) for arr in self._tokens_np]
-        self.scores = [torch.from_numpy(arr) for arr in self._scores_np]
+        # Table arrays are strictly read-only views (backed by mmap_mode="r" when mmap=True);
+        # neither native.count_lookup nor candidates_ref ever mutates them.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="The given NumPy array is not writable", category=UserWarning)
+            self.keys = [None] + [torch.from_numpy(arr) for arr in self._keys_np[1:]]
+            self.tokens = [torch.from_numpy(arr) for arr in self._tokens_np]
+            self.scores = [torch.from_numpy(arr) for arr in self._scores_np]
         self.levels = torch.from_numpy(self._levels_np)
 
-    def candidates_ref(self, idx):
-        """Pure PyTorch searchsorted reference lookup returning (tokens, weights) of shape (B, T, ORDERS * k)."""
+    def candidates_ref(self, idx, raw=False):
+        """Pure PyTorch searchsorted reference lookup.
+
+        When raw=False (default), returns (tokens, weights) of shape (B, T, ORDERS * k) with weights divided by ORDERS.
+        When raw=True, returns (tokens, probs) of shape (B, T, ORDERS, k) with unscaled per-order probabilities.
+        """
         import torch
 
         if idx.ndim != 2:
@@ -364,15 +405,29 @@ class CountTable:
             gap = (b, length - 1, k)
             tokens.append(torch.cat((torch.zeros(gap, dtype=torch.int64, device=idx.device), cand), dim=1))
             weights.append(torch.cat((torch.zeros(gap, dtype=torch.float32, device=idx.device), weight), dim=1))
+        if raw:
+            return torch.stack(tokens, dim=2), torch.stack(weights, dim=2)
         return torch.cat(tokens, dim=-1), torch.cat(weights, dim=-1) / ORDERS
 
-    def candidates(self, idx, use_native=None):
-        """Return (tokens: LongTensor[B, T, ORDERS*k], weights: FloatTensor[B, T, ORDERS*k])."""
+    def candidates(self, idx, use_native=None, raw=False):
+        """Look up candidate next tokens and probabilities/weights for idx (B, T).
+
+        When raw=False (default), returns (tokens: int64[B, T, ORDERS*k], weights: float32[B, T, ORDERS*k]).
+        When raw=True, returns (tokens: int64[B, T, ORDERS, k], probs: float32[B, T, ORDERS, k]) unscaled per order.
+        """
         native_flag = self.use_native if use_native is None else use_native
         if not native_flag:
-            return self.candidates_ref(idx)
+            return self.candidates_ref(idx, raw=raw)
         if idx.ndim != 2:
             raise ValueError(f"expected 2D idx (B, T), got shape {tuple(idx.shape)}")
+        if raw:
+            from native import count_lookup_raw
+
+            return count_lookup_raw(
+                idx, self.bos, self.k,
+                self.keys[1:], self.tokens[1:], self.scores[1:],
+                self.tokens[0], self.scores[0], self.levels,
+            )
         from native import count_lookup
 
         return count_lookup(
@@ -380,6 +435,148 @@ class CountTable:
             self.keys[1:], self.tokens[1:], self.scores[1:],
             self.tokens[0], self.scores[0], self.levels,
         )
+
+
+def normalize_count_probs(probs):
+    """Renormalize per-order candidate probabilities (..., ORDERS, k) in float64 whenever sum_j p_o[j] > 1.0.
+
+    Returns (p_norm, S) in float64 where 0 <= S <= 1.0 strictly and S == p_norm.sum(dim=-1) identically.
+    """
+    import torch
+
+    p_d = probs.to(torch.float64).clamp_min(0.0)
+    S_d = p_d.sum(dim=-1)
+    scale = S_d.clamp_min(1.0)
+    p_norm = p_d / scale.unsqueeze(-1)
+    S_after = p_norm.sum(dim=-1)
+    # Guard against 1-ULP float64 overshoot above 1.0 after division.
+    p_norm = torch.where((S_after > 1.0).unsqueeze(-1), p_norm * (1.0 - 1e-15), p_norm)
+    S_norm = p_norm.sum(dim=-1)
+    return p_norm, S_norm
+
+
+def count_output_features(p_norm, S):
+    """Compact no-grad per-position features [S_o, max_j p_o[j]] for each order o, shape (..., 2 * ORDERS) float32."""
+    import torch
+
+    max_p = p_norm.max(dim=-1).values
+    return torch.stack((S, max_p), dim=-1).flatten(-2).to(torch.float32)
+
+
+def _log_mix_count_smooth(base_d, neural_weight, alpha_d, matched_p):
+    """Exact log(neural_weight * exp(base_d) + sum_o alpha_o * matched_p_o) in float64 with exact finite gradients
+    even when matched_p == 0 or alpha == 0."""
+    import torch
+
+    log_neural = base_d + torch.log(neural_weight)
+    has_p = matched_p > 0.0
+    ones = torch.ones_like(matched_p)
+    zeros = torch.zeros_like(matched_p)
+    log_p = torch.log(torch.where(has_p, matched_p, ones))
+    active = has_p & (alpha_d > 0.0)
+    log_terms = torch.where(
+        active,
+        log_p + torch.log(alpha_d.clamp_min(1e-300)),
+        log_neural.unsqueeze(-1),
+    )
+    m = torch.maximum(log_neural, log_terms.max(dim=-1).values).detach()
+    neural_scaled = neural_weight * torch.exp(base_d - m)
+    count_scaled = torch.where(
+        has_p,
+        alpha_d * torch.exp((log_p - m.unsqueeze(-1)).clamp(max=700.0)),
+        zeros,
+    ).sum(dim=-1)
+    return m + torch.log(neural_scaled + count_scaled)
+
+
+def mix_count_target_nll(nll_neural, alpha, toks, p_norm, S, targets, valid=None):
+    """Exact O(1)-per-position NLL for P_mix(y) = (1 - sum_o alpha_o S_o) * P_neural(y) + sum_o alpha_o p_o(y).
+
+    Zeroes ignored positions (`targets == -1` or `valid == False`) and preserves exact finite gradients everywhere.
+    """
+    import torch
+
+    out_dtype = nll_neural.dtype
+    device = nll_neural.device
+    target_t = targets.to(device=device, dtype=torch.int64)
+    is_valid = (target_t != -1) if valid is None else valid.to(device=device, dtype=torch.bool)
+    nll_d = nll_neural.to(torch.float64)
+    nll_d = torch.where(is_valid, nll_d, torch.zeros_like(nll_d))
+    alpha_d = alpha.to(device=device, dtype=torch.float64)
+    p_d = p_norm.to(device=device, dtype=torch.float64)
+    S_d = S.to(device=device, dtype=torch.float64)
+    toks_t = toks.to(device=device, dtype=torch.int64)
+
+    matched = (toks_t == target_t[..., None, None]) & is_valid[..., None, None]
+    matched_p = (p_d * matched.to(torch.float64)).sum(dim=-1)
+    neural_weight = (1.0 - (alpha_d * S_d).sum(dim=-1)).clamp_min(1e-12)
+    nll = -_log_mix_count_smooth(-nll_d, neural_weight, alpha_d, matched_p)
+    nll = torch.where(is_valid, nll, torch.zeros_like(nll))
+    return nll.to(out_dtype)
+
+
+def mix_count_logprobs(base_logp, alpha, toks, p_norm, S):
+    """Exact full-vocab log-probabilities for P_mix(v) = (1 - sum_o alpha_o S_o) * P_neural(v) + sum_o alpha_o p_o(v).
+
+    Supports any leading batch shape (including 1D `(V,)` for single-step decoding and `(B, T, V)` for batch forward),
+    accumulates duplicate candidate tokens across orders accurately, and preserves exact gradients when active.
+    """
+    import torch
+
+    out_dtype = torch.float64 if base_logp.dtype == torch.float64 else torch.float32
+    device = base_logp.device
+    batch_shape = base_logp.shape[:-1]
+    vocab = base_logp.shape[-1]
+    n_pos = base_logp[..., 0].numel() if batch_shape else 1
+    if n_pos == 0 or vocab == 0:
+        return base_logp.to(out_dtype)
+
+    alpha_d = alpha.to(device=device, dtype=torch.float64)
+    p_d = p_norm.to(device=device, dtype=torch.float64)
+    S_d = S.to(device=device, dtype=torch.float64)
+    toks_t = toks.to(device=device, dtype=torch.int64)
+    m_slots = toks_t.shape[-2] * toks_t.shape[-1]
+
+    flat_toks = toks_t.reshape(n_pos, m_slots)
+    if flat_toks.numel() and (int(flat_toks.min()) < 0 or int(flat_toks.max()) >= vocab):
+        raise ValueError(f"COUNT candidate token id out of range [0, {vocab})")
+
+    neural_weight = (1.0 - (alpha_d * S_d).sum(dim=-1)).clamp_min(1e-12)
+    flat_contrib = (alpha_d.unsqueeze(-1) * p_d).reshape(n_pos, m_slots)
+
+    if torch.is_grad_enabled() and (base_logp.requires_grad or alpha.requires_grad):
+        base_d = base_logp.reshape(n_pos, vocab).to(torch.float64)
+        nw_col = neural_weight.reshape(n_pos, 1)
+        log_neural = base_d + torch.log(nw_col)
+        add_prob = torch.zeros_like(base_d).scatter_add(-1, flat_toks, flat_contrib)
+        has_add = add_prob > 0.0
+        log_add_est = torch.where(has_add, torch.log(torch.where(has_add, add_prob, torch.ones_like(add_prob))), log_neural)
+        m = torch.maximum(log_neural, log_add_est).detach()
+        cand_mask = torch.zeros_like(base_d).scatter_add(-1, flat_toks, p_d.reshape(n_pos, m_slots)) > 0.0
+        p_scaled = (
+            nw_col * torch.exp(base_d - m)
+            + torch.where(cand_mask, add_prob * torch.exp((-m).clamp(max=700.0)), torch.zeros_like(add_prob))
+        )
+        return (m + torch.log(p_scaled)).reshape(*batch_shape, vocab).to(out_dtype)
+
+    base_flat = base_logp.detach().reshape(n_pos, vocab)
+    log_nw_flat = torch.log(neural_weight).reshape(n_pos, 1)
+    out_flat = base_flat.to(out_dtype) + log_nw_flat.to(out_dtype)
+    chunk = 64
+    for start in range(0, n_pos, chunk):
+        end = min(start + chunk, n_pos)
+        t_c = flat_toks[start:end]
+        c_c = flat_contrib[start:end]
+        same = t_c[:, :, None] == t_c[:, None, :]
+        tot_c = (same.to(torch.float64) * c_c[:, None, :]).sum(dim=-1)
+        has_add = tot_c > 0.0
+        if not has_add.any():
+            continue
+        base_c = base_flat[start:end].gather(1, t_c).to(torch.float64) + log_nw_flat[start:end]
+        log_add = torch.log(torch.where(has_add, tot_c, torch.ones_like(tot_c)))
+        mixed_c = torch.where(has_add, torch.logaddexp(base_c, log_add), base_c)
+        out_flat[start:end].scatter_(1, t_c, mixed_c.to(out_dtype))
+    return out_flat.reshape(*batch_shape, vocab)
 
 
 def parse_mix(entries):

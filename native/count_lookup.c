@@ -27,6 +27,7 @@ static void flush_batch(
     const uint8_t *score_tab,
     const float *levels,
     float denom,
+    int scale_by_orders,
     int k,
     int count,
     const int64_t *qkey,
@@ -75,16 +76,21 @@ static void flush_batch(
         const uint8_t *src_sc = score_tab + p * k;
         int64_t *dst_tok = out_tokens + qpos[q];
         float *dst_wt = out_weights + qpos[q];
-        for (int j = 0; j < k; j++) {
-            dst_tok[j] = (int64_t)src_tok[j];
-            dst_wt[j] = levels[src_sc[j]] / denom;
+        if (scale_by_orders) {
+            for (int j = 0; j < k; j++) {
+                dst_tok[j] = (int64_t)src_tok[j];
+                dst_wt[j] = levels[src_sc[j]] / denom;
+            }
+        } else {
+            for (int j = 0; j < k; j++) {
+                dst_tok[j] = (int64_t)src_tok[j];
+                dst_wt[j] = levels[src_sc[j]];
+            }
         }
     }
 }
 
-// Look up candidates for B rows of T tokens across order 0 (empty history) and orders 1..num_orders.
-// Output buffers hold B * T * (num_orders + 1) * k entries; misses and invalid positions receive token 0 and weight 0.
-void count_lookup(
+static void count_lookup_impl(
     const int64_t *idx,
     int B,
     int T,
@@ -98,6 +104,7 @@ void count_lookup(
     const uint16_t *tokens0,
     const uint8_t *scores0,
     const float *levels,
+    int scale_by_orders,
     int64_t *out_tokens,
     float *out_weights
 ) {
@@ -110,9 +117,16 @@ void count_lookup(
     int64_t n_pos = (int64_t)B * T;
 
     // Populate position 0 with order-0 candidates and zeros for orders 1..num_orders, then stamp all positions.
-    for (int j = 0; j < k; j++) {
-        out_tokens[j] = (int64_t)tokens0[j];
-        out_weights[j] = levels[scores0[j]] / denom;
+    if (scale_by_orders) {
+        for (int j = 0; j < k; j++) {
+            out_tokens[j] = (int64_t)tokens0[j];
+            out_weights[j] = levels[scores0[j]] / denom;
+        }
+    } else {
+        for (int j = 0; j < k; j++) {
+            out_tokens[j] = (int64_t)tokens0[j];
+            out_weights[j] = levels[scores0[j]];
+        }
     }
     if (num_orders > 0) {
         size_t rest = (size_t)((int64_t)num_orders * k);
@@ -156,15 +170,60 @@ void count_lookup(
                 qpos[count] = ((int64_t)b * T + t) * stride + (int64_t)L * k;
                 count++;
                 if (count == COUNT_BATCH) {
-                    flush_batch(table, n, tok_tab, score_tab, levels, denom, k, count,
+                    flush_batch(table, n, tok_tab, score_tab, levels, denom, scale_by_orders, k, count,
                                 qkey, qpos, out_tokens, out_weights);
                     count = 0;
                 }
             }
         }
         if (count > 0) {
-            flush_batch(table, n, tok_tab, score_tab, levels, denom, k, count,
+            flush_batch(table, n, tok_tab, score_tab, levels, denom, scale_by_orders, k, count,
                         qkey, qpos, out_tokens, out_weights);
         }
     }
+}
+
+// Look up candidates for B rows of T tokens across order 0 (empty history) and orders 1..num_orders.
+// Output buffers hold B * T * (num_orders + 1) * k entries; weights are divided by (num_orders + 1).
+void count_lookup(
+    const int64_t *idx,
+    int B,
+    int T,
+    int64_t bos,
+    int k,
+    int num_orders,
+    const int64_t *const *keys,
+    const int64_t *lengths,
+    const uint16_t *const *tokens,
+    const uint8_t *const *scores,
+    const uint16_t *tokens0,
+    const uint8_t *scores0,
+    const float *levels,
+    int64_t *out_tokens,
+    float *out_weights
+) {
+    count_lookup_impl(idx, B, T, bos, k, num_orders, keys, lengths, tokens, scores,
+                      tokens0, scores0, levels, 1, out_tokens, out_weights);
+}
+
+// Same lookup returning exact unscaled quantized conditional probabilities per order (no division by num_orders + 1).
+void count_lookup_raw(
+    const int64_t *idx,
+    int B,
+    int T,
+    int64_t bos,
+    int k,
+    int num_orders,
+    const int64_t *const *keys,
+    const int64_t *lengths,
+    const uint16_t *const *tokens,
+    const uint8_t *const *scores,
+    const uint16_t *tokens0,
+    const uint8_t *scores0,
+    const float *levels,
+    int64_t *out_tokens,
+    float *out_probs
+) {
+    count_lookup_impl(idx, B, T, bos, k, num_orders, keys, lengths, tokens, scores,
+                      tokens0, scores0, levels, 0, out_tokens, out_probs);
 }

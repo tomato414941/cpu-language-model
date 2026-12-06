@@ -51,7 +51,7 @@ from concurrent.futures import ThreadPoolExecutor
 import olmes_measure
 import torch
 
-from count_table import CountTable
+from count_table import CountTable, DEFAULT_COUNT_OUTPUT_MAX_WEIGHT
 from corpus_index import suggester
 from corpus_index_server import open_corpus_index
 from gpt import GPT, GPTConfig, SPARSE, TABLES, current_names
@@ -452,12 +452,18 @@ def next_point(eval_at, every, after):
 
 def build(name, vocab, args, bos=0):
     recipe = RECIPES[name]
+    count_output = bool(getattr(args, "count_output", False))
+    raw_count_out_max_weight = getattr(args, "count_output_max_weight", None)
+    count_output_max_weight = (DEFAULT_COUNT_OUTPUT_MAX_WEIGHT if raw_count_out_max_weight is None
+                               else raw_count_out_max_weight)
     in_context_cache = bool(getattr(args, "in_context_cache", False))
     raw_ic_order = getattr(args, "in_context_order", None)
     raw_ic_max_weight = getattr(args, "in_context_max_weight", None)
     in_context_order = DEFAULT_MAX_ORDER if raw_ic_order is None else raw_ic_order
     in_context_max_weight = DEFAULT_MAX_WEIGHT if raw_ic_max_weight is None else raw_ic_max_weight
     if name != "original":
+        if raw_count_out_max_weight is not None and not count_output:
+            raise ValueError("--count-output-max-weight requires --count-output")
         # heads of 128 dimensions of the model's width (or as wide as the recipe says), one head below that
         heads = max(1, args.width // recipe.get("head_width", 128))
         architecture = recipe.get("architecture", lambda width: {})(args.width)
@@ -485,6 +491,8 @@ def build(name, vocab, args, bos=0):
                              deep_loops=getattr(args, "deep_loops", 1),
                              index_suggestions=bool(getattr(args, "index_suggestions", None)),
                              count_table=bool(getattr(args, "count_table", None)),
+                             count_output=count_output,
+                             count_output_max_weight=count_output_max_weight,
                              code_syntax=getattr(args, "code_syntax", False),
                              in_context_cache=in_context_cache,
                              in_context_order=in_context_order,
@@ -498,6 +506,8 @@ def build(name, vocab, args, bos=0):
     if (getattr(args, "exit_layer", 0) or getattr(args, "exit_share", 0.5) != 0.5
             or getattr(args, "deep_loops", 1) != 1):
         raise ValueError("--exit-layer, --exit-share and --deep-loops require a GPT recipe")
+    if count_output or raw_count_out_max_weight is not None:
+        raise ValueError("--count-output is supported only for the line's GPT models, not --model original")
     if in_context_cache or raw_ic_order is not None or raw_ic_max_weight is not None:
         raise ValueError("--in-context-cache is supported only for the line's GPT models, not --model original")
     # the original's own size knob: width = 64 * depth rounded up to heads of 128 (depth 8: width 512, 4 heads)
@@ -609,6 +619,12 @@ def main():
     parser.add_argument("--count-table", default=None, metavar="DIRECTORY",
                         help="a precomputed COUNT n-gram table (count_table.py) whose candidate hints are gated "
                              "into the residual stream; it must hold none of the documents that the run learns from")
+    parser.add_argument("--count-output", action="store_true",
+                        help="mix the output distribution directly with the COUNT n-gram table's conditional "
+                             "probabilities (requires --count-table)")
+    parser.add_argument("--count-output-max-weight", type=float, default=None,
+                        help=f"upper bound on the COUNT output mixture weight "
+                             f"(default: {DEFAULT_COUNT_OUTPUT_MAX_WEIGHT:g})")
     parser.add_argument("--code-syntax", action="store_true",
                         help="condition predictions on the brackets, strings, comments and indentation read so far")
     parser.add_argument("--in-context-cache", action="store_true",
@@ -677,6 +693,16 @@ def main():
         parser.error("--exit-share is in (0, 1], --deep-loops at least 1 and --exit-layer at least 0")
     if args.deep_loops != 1 and not args.exit_layer:
         parser.error("--deep-loops loops the blocks after --exit-layer")
+    if args.count_output_max_weight is not None and not args.count_output:
+        parser.error("--count-output-max-weight requires --count-output")
+    if args.count_output and args.model == "original":
+        parser.error("--count-output requires a GPT recipe")
+    if args.count_output and not args.count_table:
+        parser.error("--count-output requires --count-table")
+    if args.count_output_max_weight is not None and (
+        not math.isfinite(args.count_output_max_weight) or not (0.0 <= args.count_output_max_weight < 1.0)
+    ):
+        parser.error("--count-output-max-weight must be finite and in [0.0, 1.0)")
     if (args.in_context_order is not None or args.in_context_max_weight is not None) and not args.in_context_cache:
         parser.error("--in-context-order and --in-context-max-weight require --in-context-cache")
     if args.in_context_cache and args.model == "original":

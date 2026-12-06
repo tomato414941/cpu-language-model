@@ -22,6 +22,15 @@ from torch.optim._functional import sparse_adam
 from torch.optim.adamw import adamw
 
 import spelling
+from count_table import (
+    COUNT_OUTPUT_FEATURES,
+    DEFAULT_COUNT_OUTPUT_MAX_WEIGHT,
+    ORDERS as COUNT_ORDERS,
+    count_output_features,
+    mix_count_logprobs,
+    mix_count_target_nll,
+    normalize_count_probs,
+)
 from in_context_cache import (
     CACHE_FEATURES,
     DEFAULT_MAX_ORDER,
@@ -79,6 +88,8 @@ class GPTConfig:
     memory_layer: int = 1      # the block after which the memory adds what it read
     index_suggestions: bool = False  # a table of what a corpus index suggests next (model.suggest), added to the input
     count_table: bool = False        # precomputed COUNT n-gram table hints (model.count), gated into the residual stream
+    count_output: bool = False       # direct convex output probability mixture with the COUNT table (requires count_table)
+    count_output_max_weight: float = DEFAULT_COUNT_OUTPUT_MAX_WEIGHT  # upper bound on total COUNT output mixture weight
     code_syntax: bool = False        # learned input features of the causal syntax state of token bytes
     exit_layer: int = 0        # the blocks that every token reads: after them a router at each position lets the token
                                # on through the others or has it leave (0: every token reads every block)
@@ -723,6 +734,20 @@ class GPT(nn.Module):
         self.count_embed = nn.Embedding(config.vocab_size, config.n_embd) if config.count_table else None
         self.count_gates = nn.Parameter(torch.tensor([0.1, 0.1, 0.1])) if config.count_table else None
         self.count = None
+        if config.count_output:
+            if not config.count_table:
+                raise ValueError("count_output=True requires count_table=True")
+            if (isinstance(config.count_output_max_weight, bool)
+                    or not isinstance(config.count_output_max_weight, (int, float))
+                    or not math.isfinite(config.count_output_max_weight)
+                    or not (0.0 <= config.count_output_max_weight < 1.0)):
+                raise ValueError(
+                    f"count_output_max_weight must be finite and in [0.0, 1.0), got {config.count_output_max_weight!r}"
+                )
+            with torch.random.fork_rng(devices=[]):  # keep RNG alignment with baseline models
+                self.count_out_gate = nn.Linear(config.n_embd + COUNT_OUTPUT_FEATURES, COUNT_ORDERS + 1)
+        else:
+            self.count_out_gate = None
         self.syntax_vocab = None
         self.syntax_embed = None
         if config.code_syntax:
@@ -831,6 +856,10 @@ class GPT(nn.Module):
         if self.count_embed is not None:
             torch.nn.init.normal_(self.count_embed.weight, mean=0.0, std=0.02)
             self.count_gates.fill_(0.1)
+        if self.count_out_gate is not None:
+            torch.nn.init.zeros_(self.count_out_gate.weight)
+            self.count_out_gate.bias.zero_()
+            self.count_out_gate.bias[0] = 4.0
         if self.syntax_embed is not None:
             self.syntax_embed.weight.zero_()
         if self.in_context_resid_gates is not None:
@@ -870,6 +899,8 @@ class GPT(nn.Module):
                     + (self.suggested.weight.numel() if self.suggested is not None else 0)
                     + (self.count_embed.weight.numel() if self.count_embed is not None else 0)
                     + (self.count_gates.numel() if self.count_gates is not None else 0)
+                    + (sum(p.numel() for p in self.count_out_gate.parameters())
+                       if self.count_out_gate is not None else 0)
                     + (self.syntax_embed.weight.numel() if self.syntax_embed is not None else 0)
                     + (self.in_context_resid_gates.numel() if self.in_context_resid_gates is not None else 0)
                     + (sum(p.numel() for p in self.in_context_gate.parameters())
@@ -917,6 +948,8 @@ class GPT(nn.Module):
             decays.append(self.lm_head.log_slope)
         if self.exit_router is not None:
             decays += [self.exit_router.weight, self.exit_bias]   # the bias has no gradient: balance_exits sets it
+        if self.count_out_gate is not None:
+            decays.extend(self.count_out_gate.parameters())
         if self.in_context_gate is not None:
             decays.extend(self.in_context_gate.parameters())
         groups = head + [
@@ -1013,6 +1046,13 @@ class GPT(nn.Module):
             x = x + feature.reshape_as(x)
         return norm(x)
 
+    def _count_hint_from_candidates(self, toks, wts):
+        B, T, m = toks.shape
+        offsets = torch.arange(0, B * T * m, m, device=toks.device)
+        rows = F.embedding_bag(toks.reshape(-1), self.count_embed.weight, offsets, mode="sum",
+                               per_sample_weights=wts.reshape(-1).to(self.count_embed.weight.dtype))
+        return norm(rows).view(B, T, -1)
+
     def count_hint(self, idx, last=False):
         if self.count is None:
             raise RuntimeError("a model with count_table=True requires a CountTable attached at model.count")
@@ -1020,11 +1060,31 @@ class GPT(nn.Module):
             toks, wts = self.count.candidates(idx)
         if last:
             toks, wts = toks[:, -1:], wts[:, -1:]
-        B, T, m = toks.shape
-        offsets = torch.arange(0, B * T * m, m, device=idx.device)
-        rows = F.embedding_bag(toks.reshape(-1), self.count_embed.weight, offsets, mode="sum",
-                               per_sample_weights=wts.reshape(-1).to(self.count_embed.weight.dtype))
-        return norm(rows).view(B, T, -1)
+        return self._count_hint_from_candidates(toks, wts)
+
+    def _count_hint_and_payload(self, idx, last=False):
+        if self.count is None:
+            raise RuntimeError("a model with count_table=True requires a CountTable attached at model.count")
+        with torch.no_grad():
+            toks, probs = self.count.candidates(idx, raw=True)
+            if last:
+                toks, probs = toks[:, -1:], probs[:, -1:]
+            p_norm, S = normalize_count_probs(probs)
+            count_feats = count_output_features(p_norm, S)
+            hint_toks = toks.reshape(toks.shape[0], toks.shape[1], -1)
+            hint_wts = (probs / COUNT_ORDERS).reshape(probs.shape[0], probs.shape[1], -1)
+        hint = self._count_hint_from_candidates(hint_toks, hint_wts)
+        return hint, (toks, p_norm, S, count_feats)
+
+    def _count_output_alpha(self, x_head, count_feats):
+        gate_in = torch.cat([x_head, count_feats.to(x_head.dtype)], dim=-1)
+        gate_probs = F.softmax(self.count_out_gate(gate_in).to(torch.float64), dim=-1)
+        return self.config.count_output_max_weight * gate_probs[..., 1:]
+
+    def _in_context_lambda(self, x_head, order, ic_feats, mix_dtype):
+        lam = ((order > 0).to(x_head.dtype) * self.config.in_context_max_weight
+               * torch.sigmoid(self.in_context_gate(torch.cat([x_head, ic_feats.to(x_head.dtype)], dim=-1))[..., 0]))
+        return lam.to(mix_dtype)
 
     def _in_context_hint(self, cand_toks, cand_probs, matched):
         """Weighted sum of token embeddings for top-k in-context suffix continuations, zeroed where unmatched."""
@@ -1058,7 +1118,13 @@ class GPT(nn.Module):
             added = [self.ngram_proj(sum(added))]
         for rows in added:
             x = x + rows
-        hint = self.count_hint(idx) if self.count_embed is not None else None
+        hint = None
+        count_payload = None
+        if self.count_embed is not None:
+            if self.count_out_gate is not None:
+                hint, count_payload = self._count_hint_and_payload(idx)
+            else:
+                hint = self.count_hint(idx)
         if hint is not None:
             x = x + self.count_gates[0] * hint
         ic_hint = None
@@ -1092,7 +1158,7 @@ class GPT(nn.Module):
             x = x + self.in_context_resid_gates[2] * ic_hint
         x = norm(x)
         x = x if self.state_tables is None else x + self.state_tables(x)
-        return x, ic_payload
+        return x, count_payload, ic_payload
 
     def states(self, idx):
         """The final normalized hidden states, (B, T, n_embd), from which the head predicts: with state tables, what
@@ -1167,29 +1233,41 @@ class GPT(nn.Module):
     def forward(self, idx, targets=None, reduction="mean", hidden=False):
         """Log-probabilities of every next token (no targets) or the loss of the targets; with hidden, also the final
         normalized hidden states, which the gate of parts.py reads."""
-        if self.in_context_gate is None:
+        if self.count_out_gate is None and self.in_context_gate is None:
             x = self.states(idx)
             out = self.lm_head(x, targets, reduction)
             return (out, x) if hidden else out
-        x, (order, ic_feats, target_prob) = self._states(idx, targets=targets)
+        x, count_payload, ic_payload = self._states(idx, targets=targets)
         with torch.autocast(x.device.type, enabled=False):
             head_dtype = self.lm_head.router.weight.dtype
             x_head = x.to(head_dtype)
             mix_dtype = torch.float64 if head_dtype == torch.float64 else torch.float32
-            lam = ((order > 0).to(head_dtype) * self.config.in_context_max_weight
-                   * torch.sigmoid(self.in_context_gate(torch.cat([x_head, ic_feats.to(head_dtype)], dim=-1))[..., 0]))
-            lam_mix = lam.to(mix_dtype)
             if targets is None:
-                base_logp = self.lm_head(x_head, None, reduction).to(mix_dtype)
-                out = mix_logprobs(idx, lam_mix, base_logp, self.config.in_context_bos,
-                                   self.config.in_context_order)
+                out = self.lm_head(x_head, None, reduction).to(mix_dtype)
+                if self.count_out_gate is not None:
+                    toks, p_norm, S, count_feats = count_payload
+                    alpha = self._count_output_alpha(x_head, count_feats)
+                    out = mix_count_logprobs(out, alpha, toks, p_norm, S)
+                if self.in_context_gate is not None:
+                    order, ic_feats, _ = ic_payload
+                    lam_mix = self._in_context_lambda(x_head, order, ic_feats, mix_dtype)
+                    out = mix_logprobs(idx, lam_mix, out, self.config.in_context_bos,
+                                       self.config.in_context_order)
             else:
                 if reduction not in ("none", "sum", "mean"):
                     raise ValueError(f"unsupported reduction: {reduction!r}")
                 target_grid = targets.view(idx.shape)
                 nll = self.lm_head(x_head, target_grid, reduction="none").to(mix_dtype).view(idx.shape)
                 valid = target_grid != -1
-                losses = mix_target_nll(nll, lam_mix, target_prob, valid=valid).reshape(-1)
+                if self.count_out_gate is not None:
+                    toks, p_norm, S, count_feats = count_payload
+                    alpha = self._count_output_alpha(x_head, count_feats)
+                    nll = mix_count_target_nll(nll, alpha, toks, p_norm, S, target_grid, valid=valid)
+                if self.in_context_gate is not None:
+                    order, ic_feats, target_prob = ic_payload
+                    lam_mix = self._in_context_lambda(x_head, order, ic_feats, mix_dtype)
+                    nll = mix_target_nll(nll, lam_mix, target_prob, valid=valid)
+                losses = nll.reshape(-1)
                 if reduction == "none":
                     out = losses
                 elif reduction == "sum":
@@ -1236,12 +1314,16 @@ class GPT(nn.Module):
             syntax_rows, cache["syntax"] = self.syntax_vocab.step(idx, cache.get("syntax"))
         x = self.embed(idx, pair, syntax_rows)
         hint = None
+        count_payload = None
         if self.count_embed is not None:
             if self.count is None:
                 raise RuntimeError("a model with count_table=True requires a CountTable attached at model.count")
             history = (*cache.get("count_tokens", ()), token)[-self.count.history_length:]
             cache["count_tokens"] = history
-            hint = self.count_hint(torch.tensor([history]), last=True)
+            if self.count_out_gate is not None:
+                hint, count_payload = self._count_hint_and_payload(torch.tensor([history]), last=True)
+            else:
+                hint = self.count_hint(torch.tensor([history]), last=True)
             x = x + self.count_gates[0] * hint
         ic_match = None
         ic_hint = None
@@ -1303,17 +1385,25 @@ class GPT(nn.Module):
         x = norm(x)
         cache["position"], cache["previous"] = position + 1, token
         h = x[0, 0]
-        if self.in_context_gate is None:
+        if self.count_out_gate is None and self.in_context_gate is None:
             return self.lm_head(x)[0, 0], h
         with torch.autocast(x.device.type, enabled=False):
-            x_head = x.to(self.lm_head.router.weight.dtype)
-            logp = self.lm_head(x_head)[0, 0].float()
-            if ic_match is not None and ic_match.order > 0:
-                h_gate = x_head[0, 0]
-                feats = ic_match.features(self.config.in_context_order).to(h_gate.dtype)
-                lam = float(self.config.in_context_max_weight
-                            * torch.sigmoid(self.in_context_gate(torch.cat([h_gate, feats], dim=-1)))[0].item())
-                logp = mix_vector_logprobs(logp, lam, ic_match.counts, ic_match.total)
+            head_dtype = self.lm_head.router.weight.dtype
+            x_head = x.to(head_dtype)
+            mix_dtype = torch.float64 if head_dtype == torch.float64 else torch.float32
+            logp = self.lm_head(x_head)[0, 0].to(mix_dtype)
+            if self.count_out_gate is not None:
+                toks, p_norm, S, count_feats = count_payload
+                alpha = self._count_output_alpha(x_head, count_feats)[0, 0]
+                logp = mix_count_logprobs(logp, alpha, toks[0, 0], p_norm[0, 0], S[0, 0])
+            if self.in_context_gate is not None:
+                logp = logp.float()
+                if ic_match is not None and ic_match.order > 0:
+                    h_gate = x_head[0, 0]
+                    feats = ic_match.features(self.config.in_context_order).to(h_gate.dtype)
+                    lam = float(self.config.in_context_max_weight
+                                * torch.sigmoid(self.in_context_gate(torch.cat([h_gate, feats], dim=-1)))[0].item())
+                    logp = mix_vector_logprobs(logp, lam, ic_match.counts, ic_match.total)
         return logp, h
 
 

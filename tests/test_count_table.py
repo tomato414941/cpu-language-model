@@ -147,6 +147,11 @@ def test_empty_orders_match_between_native_and_reference(tmp_path):
     assert torch.equal(t_nat, t_ref) and torch.equal(w_nat, w_ref)
     assert (w_nat[..., : table.k] > 0).all()
     assert (w_nat[..., table.k :] == 0).all()
+    rt_nat, rp_nat = table.candidates(idx, raw=True)
+    rt_ref, rp_ref = table.candidates_ref(idx, raw=True)
+    assert torch.equal(rt_nat, rt_ref) and torch.equal(rp_nat, rp_ref)
+    assert (rp_nat[:, :, 0, :] > 0).all()
+    assert (rp_nat[:, :, 1:, :] == 0).all()
 
 
 def test_gpt_with_count_table_trains_updates_gates_and_requires_attached_table(tmp_path):
@@ -388,4 +393,70 @@ def test_tokens_that_go_on_take_the_middle_hint_in_the_blocks_after_the_exit_ali
         model.count_gates[1] = 0.0
         assert not torch.allclose(model(x), whole, atol=1e-4)   # the middle hint reached the tokens that went on
         model.count_gates.copy_(without)
+
+
+def test_count_table_mmap_parity_no_warnings_raw_lookup_and_non_contiguous_fallback(tmp_path):
+    import warnings
+
+    vocab, bos = 1024, 1020
+    stream = _synthetic_stream(vocab, bos, seed=17)
+    table_dir = tmp_path / "mmap_tbl"
+    build_from_tokens(stream, table_dir, vocab=vocab, bos=bos, floor=4, parts=4, workers=2)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        t_mmap = CountTable(table_dir, mmap=True)
+    assert t_mmap.mmap is True
+    assert not any("not writable" in str(w.message) for w in caught)
+    assert isinstance(t_mmap._tokens_np[0], np.memmap)
+    for length in (1, 2, 3, 4, 5):
+        assert isinstance(t_mmap._keys_np[length], np.memmap)
+        assert isinstance(t_mmap._tokens_np[length], np.memmap)
+        assert isinstance(t_mmap._scores_np[length], np.memmap)
+        assert not t_mmap._keys_np[length].flags.writeable
+        assert t_mmap.keys[length].data_ptr() == t_mmap._keys_np[length].ctypes.data
+
+    t_ram = CountTable(table_dir, mmap=False)
+    assert t_ram.mmap is False
+    assert not isinstance(t_ram._tokens_np[0], np.memmap)
+
+    idx = torch.tensor(
+        [
+            [bos, 5, 17, vocab // 2, vocab - 4, vocab - 1, 42, 9, bos, 7, 8, 9],
+            [bos, bos, 5, 17, vocab // 2, 12, 13, 14, 15, 16, 17, 18],
+        ],
+        dtype=torch.int64,
+    )
+    # Default (scaled) parity: mmap vs RAM, native vs ref
+    tok_m, wt_m = t_mmap.candidates(idx)
+    tok_r, wt_r = t_ram.candidates(idx)
+    tok_ref, wt_ref = t_mmap.candidates(idx, use_native=False)
+    assert torch.equal(tok_m, tok_r) and torch.equal(wt_m, wt_r)
+    assert torch.equal(tok_m, tok_ref) and torch.equal(wt_m, wt_ref)
+
+    # Raw per-order probability parity: mmap vs RAM, native vs ref, and exact / ORDERS relation
+    rtok_m, rprob_m = t_mmap.candidates(idx, raw=True)
+    rtok_r, rprob_r = t_ram.candidates(idx, raw=True)
+    rtok_ref, rprob_ref = t_mmap.candidates(idx, use_native=False, raw=True)
+    assert rtok_m.shape == (2, 12, ORDERS, t_mmap.k)
+    assert rprob_m.shape == (2, 12, ORDERS, t_mmap.k)
+    assert torch.equal(rtok_m, rtok_r) and torch.equal(rprob_m, rprob_r)
+    assert torch.equal(rtok_m, rtok_ref) and torch.equal(rprob_m, rprob_ref)
+    assert torch.equal(rtok_m.reshape(2, 12, -1), tok_m)
+    assert torch.equal((rprob_m / ORDERS).reshape(2, 12, -1), wt_m)
+
+    # Non-contiguous (Fortran-order) .npy array falls back cleanly to contiguous copy under mmap=True.
+    f_dir = tmp_path / "fortran_tbl"
+    f_dir.mkdir()
+    for p in table_dir.iterdir():
+        if p.name == "tokens1.npy":
+            arr = np.load(p)
+            np.save(f_dir / p.name, np.asfortranarray(arr))
+        else:
+            (f_dir / p.name).write_bytes(p.read_bytes())
+    t_fortran = CountTable(f_dir, mmap=True)
+    assert t_fortran._tokens_np[1].flags.c_contiguous
+    ftok, fprob = t_fortran.candidates(idx, raw=True)
+    assert torch.equal(ftok, rtok_m) and torch.equal(fprob, rprob_m)
+
 
