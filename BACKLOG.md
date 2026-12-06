@@ -1,7 +1,7 @@
 - [doing] 2 vCPU の VPS をテストと採点の置き場として試す。12-15 より前に利用実績と費用をユーザーに報告し、更新か返却かを決めてもらう。
-- [doing] Track A（ネイティブ AVX2/OpenMP カーネル）込みの 200M COUNT 4 時間ベースラインを 4 vCPU 学習機で検証中（実測 1.35x 評価高速化を確認済み、訓練スループットと BPB ベースラインを確定）。
+- [doing] Track A ベースライン（`42.35M tok/4h`, `math 1.2237`, `code 1.4929`, `val 1.2917`, `qa 1.9692`）と同バイナリ上で、出力側 COUNT 確率混合（`--count-output`）のペア 4 時間 A/B を 4 vCPU 学習機で検証中。
 - [doing] 16 vCPU / 32 GiB 機の入荷自動購入を監視中。取得でき次第セットアップし、既存 4 台の集約・整理を相談する。
-- [todo] Track A ベースライン確定直後に、同バイナリ上で出力側 COUNT 確率混合（`--count-output`）と終盤カリキュラム（`--final-mix`＋`--curate basic`）を 4 時間 A/B で順次検証する。
+- [todo] `--count-output` の判定後、終盤カリキュラム（`--final-mix`＋`--curate basic`）を 4 時間 A/B で検証する。
 - [todo] 4 時間で勝った新ベースラインを 16 時間（WSD `--eval-at` 途中採点付き）で長期スケーリング検証し、COUNT 系の優位が長期でも保つか確認する。
 - [todo] 疎 FFN（`--mlp-blocks 8`＋`--mlp-blocks 1` 対照）と 1B+ トークン COUNT テーブル（`--count-table-mmap`）を検証する。
 - [todo] 生成の反復崩壊を場当たり閾値ではなく評価側で正しく測る設計を詰める。
