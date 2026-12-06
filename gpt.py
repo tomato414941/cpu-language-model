@@ -1437,14 +1437,25 @@ class GPT(nn.Module):
                 target_grid = targets.view(idx.shape)
                 nll = self.lm_head(x_head, target_grid, reduction="none").to(mix_dtype).view(idx.shape)
                 valid = target_grid != -1
+                # Decouple output-mixture gates from upstream NLLs and x_head during training so the neural backbone
+                # learns from pure neural NLL without mixture gradient starvation; straight-through keeps exact NLLs.
+                grad = torch.is_grad_enabled()
+                gate_x = x_head.detach() if grad else x_head
+                grad_terms = [nll] if grad else ()
                 if self.count_out_gate is not None:
                     toks, p_norm, S, count_feats = count_payload
-                    alpha = self._count_output_alpha(x_head, count_feats)
-                    nll = mix_count_target_nll(nll, alpha, toks, p_norm, S, target_grid, valid=valid)
+                    alpha = self._count_output_alpha(gate_x, count_feats)
+                    nll = mix_count_target_nll(nll.detach() if grad else nll, alpha, toks, p_norm, S,
+                                               target_grid, valid=valid)
+                    if grad and self.in_context_gate is not None:
+                        grad_terms.append(nll)
                 if self.in_context_gate is not None:
                     order, ic_feats, target_prob = ic_payload
-                    lam_mix = self._in_context_lambda(x_head, order, ic_feats, mix_dtype)
-                    nll = mix_target_nll(nll, lam_mix, target_prob, valid=valid)
+                    lam_mix = self._in_context_lambda(gate_x, order, ic_feats, mix_dtype)
+                    nll = mix_target_nll(nll.detach() if grad else nll, lam_mix, target_prob, valid=valid)
+                for term in grad_terms:
+                    if term.requires_grad:
+                        nll = nll + (term - term.detach())
                 losses = nll.reshape(-1)
                 if reduction == "none":
                     out = losses
