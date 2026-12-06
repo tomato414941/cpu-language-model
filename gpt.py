@@ -38,6 +38,17 @@ from in_context_cache import (
 from state_tables import StateTables
 from syntax_features import SYNTAX_ROWS, SyntaxVocabulary
 
+try:
+    import native as _native
+except OSError:
+    _native = None
+
+
+def _use_native_f32(*tensors):
+    return (_native is not None and _native.has_ops()
+            and all(isinstance(t, torch.Tensor) and t.device.type == "cpu" and t.dtype == torch.float32
+                    for t in tensors))
+
 
 @dataclass
 class GPTConfig:
@@ -351,19 +362,85 @@ class HashedMLP(nn.Module):
         return out.new_zeros(flat.shape).index_add(0, tokens, out).view(x.shape)
 
 
+class _MixPreviousFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, share):
+        out = _native.mix_previous_fwd(x, share)
+        ctx.save_for_backward(x, share)
+        return out
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_output):
+        x, share = ctx.saved_tensors
+        return _native.mix_previous_bwd(
+            x, share, grad_output,
+            need_x=ctx.needs_input_grad[0],
+            need_share=ctx.needs_input_grad[1],
+        )
+
+
 def mix_previous(x, share, previous):
+    if (previous is None and _use_native_f32(x, share)
+            and x.ndim == 3 and share.ndim == 1 and share.size(0) == x.size(-1)):
+        if not torch.is_grad_enabled() or not (x.requires_grad or share.requires_grad):
+            return _native.mix_previous_fwd(x, share)
+        return _MixPreviousFn.apply(x, share)
     if previous is None:
         previous = F.pad(x[:, :-1], (0, 0, 1, 0))
     return torch.lerp(x, previous, share)
 
 
+class _LocalMixFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weights):
+        out = _native.local_mix_fwd(x, weights)
+        ctx.save_for_backward(x, weights)
+        return out
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_output):
+        x, weights = ctx.saved_tensors
+        return _native.local_mix_bwd(
+            x, weights, grad_output,
+            need_x=ctx.needs_input_grad[0],
+            need_weights=ctx.needs_input_grad[1],
+        )
+
+
 def local_mix(x, weights):
     """Each channel of x (B, T, C) mixed with its values at the two positions before (zero before the row's start),
     by its weights (3, C): weights[lag] for the position `lag` back."""
+    if (_use_native_f32(x, weights) and x.ndim == 3 and weights.ndim == 2
+            and weights.shape == (3, x.size(-1))):
+        if not torch.is_grad_enabled() or not (x.requires_grad or weights.requires_grad):
+            return _native.local_mix_fwd(x, weights)
+        return _LocalMixFn.apply(x, weights)
     mixed = x * weights[0]
     for lag in (1, 2):
         mixed = mixed + F.pad(x, (0, 0, lag, 0))[:, :x.size(1)] * weights[lag]
     return mixed
+
+
+class _DynamicTanhFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, alpha, weight, bias):
+        out = _native.dynamic_tanh_fwd(x, alpha, weight, bias)
+        ctx.save_for_backward(x, alpha, weight)
+        return out
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_output):
+        x, alpha, weight = ctx.saved_tensors
+        return _native.dynamic_tanh_bwd(
+            x, alpha, weight, grad_output,
+            need_x=ctx.needs_input_grad[0],
+            need_alpha=ctx.needs_input_grad[1],
+            need_weight=ctx.needs_input_grad[2],
+            need_bias=ctx.needs_input_grad[3],
+        )
 
 
 class DynamicTanh(nn.Module):
@@ -383,6 +460,14 @@ class DynamicTanh(nn.Module):
         self.bias.zero_()
 
     def forward(self, x):
+        if (_use_native_f32(x, self.alpha, self.weight, self.bias)
+                and x.ndim >= 1 and x.size(-1) == self.weight.numel()
+                and self.alpha.numel() == 1 and self.bias.numel() == self.weight.numel()):
+            if (not torch.is_grad_enabled()
+                    or not (x.requires_grad or self.alpha.requires_grad
+                            or self.weight.requires_grad or self.bias.requires_grad)):
+                return _native.dynamic_tanh_fwd(x, self.alpha, self.weight, self.bias)
+            return _DynamicTanhFn.apply(x, self.alpha, self.weight, self.bias)
         return torch.tanh(self.alpha * x) * self.weight + self.bias
 
 
@@ -461,7 +546,13 @@ class GatedState(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, values, decay):
-        states = affine_prefix(decay, (1 - decay) * values)
+        use_native = (_use_native_f32(values, decay)
+                      and values.ndim >= 2 and values.shape == decay.shape)
+        ctx.use_native = use_native
+        if use_native:
+            states = _native.gated_state_fwd(values, decay)
+        else:
+            states = affine_prefix(decay, (1 - decay) * values)
         ctx.save_for_backward(values, decay, states)
         return states
 
@@ -469,6 +560,12 @@ class GatedState(torch.autograd.Function):
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad_output):
         values, decay, states = ctx.saved_tensors
+        if ctx.use_native and _use_native_f32(grad_output):
+            return _native.gated_state_bwd(
+                values, decay, states, grad_output,
+                need_values=ctx.needs_input_grad[0],
+                need_decay=ctx.needs_input_grad[1],
+            )
         next_decay = F.pad(decay[..., 1:, :], (0, 0, 0, 1))
         adjoint = affine_prefix(next_decay.flip(-2), grad_output.flip(-2)).flip(-2)
         previous = F.pad(states[..., :-1, :], (0, 0, 1, 0))
@@ -608,6 +705,32 @@ class Block(nn.Module):
         return x + self.mlp(read, idx, previous)
 
 
+class _ScalarPReLUFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, slope):
+        out = _native.scalar_prelu_fwd(x, slope)
+        ctx.save_for_backward(x, slope)
+        return out
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_output):
+        x, slope = ctx.saved_tensors
+        return _native.scalar_prelu_bwd(
+            x, slope, grad_output,
+            need_x=ctx.needs_input_grad[0],
+            need_slope=ctx.needs_input_grad[1],
+        )
+
+
+def _scalar_prelu(x, slope):
+    if _use_native_f32(x, slope) and slope.numel() == 1:
+        if not torch.is_grad_enabled() or not (x.requires_grad or slope.requires_grad):
+            return _native.scalar_prelu_fwd(x, slope)
+        return _ScalarPReLUFn.apply(x, slope)
+    return F.prelu(x, slope)
+
+
 class HierarchicalHead(nn.Module):
     """A normalized two-level vocabulary distribution: a router over groups of tokens, then a softmax within the
     group; training computes each target's group only."""
@@ -630,7 +753,7 @@ class HierarchicalHead(nn.Module):
 
     def tail_logits(self, tail, flat):
         logits = tail(flat)
-        return logits if self.log_slope is None else F.prelu(logits, self.log_slope.exp())
+        return logits if self.log_slope is None else _scalar_prelu(logits, self.log_slope.exp())
 
     def active_weight_count(self):
         return self.router.weight.numel() + self.tails[0].weight.numel()
@@ -647,23 +770,45 @@ class HierarchicalHead(nn.Module):
                 logp = logp.index_select(-1, self.places)
             return logp.reshape(*hidden.shape[:-1], self.vocab_size)
         target = targets.reshape(-1)
-        if torch.any((target < -1) | (target >= self.vocab_size)):
+        if target.numel() and (int(target.min()) < -1 or int(target.max()) >= self.vocab_size):
             raise ValueError("target outside the vocabulary")
         if self.places is not None:
             target = self.places[target.clamp_min(0)].masked_fill(target == -1, -1)
         groups = torch.div(target, self.group_size, rounding_mode="floor")
-        losses = F.cross_entropy(router, groups, ignore_index=-1, reduction="none")
-        for group, tail in enumerate(self.tails):
-            rows = (groups == group).nonzero(as_tuple=True)[0]
-            if rows.numel():
-                local = F.cross_entropy(self.tail_logits(tail, flat.index_select(0, rows)),
-                                        target.index_select(0, rows) % self.group_size, reduction="none")
-                losses = losses.index_add(0, rows, local)
+        valid_mask = target != -1
+        valid_count = valid_mask.sum()
+        n_valid = int(valid_count.item())
         if reduction == "none":
-            return losses
-        if reduction == "sum":
-            return losses.sum()
-        return losses.sum() / (target != -1).sum()
+            losses = F.cross_entropy(router, groups, ignore_index=-1, reduction="none")
+            if n_valid == 0:
+                return losses
+        else:
+            router_loss = F.cross_entropy(router, groups, ignore_index=-1, reduction="sum")
+            if n_valid == 0:
+                return router_loss if reduction == "sum" else router_loss / valid_count
+        if n_valid == target.numel():
+            valid_groups = groups
+            perm = torch.argsort(valid_groups, stable=True)
+        else:
+            valid_idx = valid_mask.nonzero(as_tuple=True)[0]
+            valid_groups = groups.index_select(0, valid_idx)
+            perm = valid_idx.index_select(0, torch.argsort(valid_groups, stable=True))
+        grouped_local = target.index_select(0, perm) % self.group_size
+        counts = torch.bincount(valid_groups, minlength=len(self.tails)).tolist()
+        active = [(group, count) for group, count in enumerate(counts) if count]
+        nonempty = [count for _, count in active]
+        grouped_flat = flat.index_select(0, perm)
+        tail_logits = torch.cat(
+            [self.tails[group](rows) for (group, _), rows in zip(active, grouped_flat.split(nonempty))],
+            dim=0,
+        )
+        if self.log_slope is not None:
+            tail_logits = _scalar_prelu(tail_logits, self.log_slope.exp())
+        if reduction == "none":
+            local = F.cross_entropy(tail_logits, grouped_local, reduction="none")
+            return losses.index_add(0, perm, local)
+        total = router_loss + F.cross_entropy(tail_logits, grouped_local, reduction="sum")
+        return total if reduction == "sum" else total / valid_count
 
 
 class GPT(nn.Module):
