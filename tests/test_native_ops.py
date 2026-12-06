@@ -580,40 +580,324 @@ def test_full_hybrid_pairs_model_training_step_and_cached_step_parity(monkeypatc
         assert torch.allclose(state, hidden[0, t], atol=1e-4), t
 
 
-def test_native_ops_are_thread_safe_under_concurrent_workers():
+def test_native_ops_are_thread_safe_under_concurrent_openmp_teams():
     torch.manual_seed(13)
-    cfg = GPTConfig(
-        sequence_len=32, vocab_size=64, n_layer=2, n_embd=32, attention_dim=24,
-        mixers="MA", mlp="swiglu", mlp_hidden=16, head_group=16,
-        attention_local=True, mlp_shift=True, branch_tanh=True, head_slope=True,
+    prev_threads = torch.get_num_threads()
+    try:
+        # > 65,536 elements per call so ops.c genuinely spawns OpenMP teams (PAR_MIN_FLOATS=65536)
+        B, T, C = 4, 256, 96  # 98,304 elements
+        dt = DynamicTanh(C)
+        dt.reset_parameters()
+        with torch.no_grad():
+            dt.alpha.fill_(1.1)
+            dt.weight.normal_(1.0, 0.2)
+            dt.bias.normal_(0.0, 0.2)
+        w_lm = torch.randn(3, C)
+        s_mp = torch.randn(C) * 0.3
+        slope = torch.tensor([0.65])
+        inputs = [
+            (
+                torch.randn(B, T, C),
+                0.99 * torch.sigmoid(torch.randn(B, T, C)),
+                torch.randn(B, T, C) * 0.05,
+            )
+            for _ in range(4)
+        ]
+
+        def run_all_ops(triple, nt):
+            torch.set_num_threads(nt)
+            x0, d0, go = triple
+            x = x0.clone().requires_grad_(True)
+            d = d0.clone().requires_grad_(True)
+            w = w_lm.clone().requires_grad_(True)
+            s = s_mp.clone().requires_grad_(True)
+            sl = slope.clone().requires_grad_(True)
+            y = GatedState.apply(x, d)
+            y = dt(y)
+            y = local_mix(y, w)
+            y = mix_previous(y, s, None)
+            y = _scalar_prelu(y, sl)
+            grads = torch.autograd.grad((y * go).sum(), (x, d, w, s, sl, dt.alpha, dt.weight, dt.bias))
+            return y.detach(), grads
+
+        refs = [run_all_ops(item, 1) for item in inputs]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            got = list(pool.map(lambda item: run_all_ops(item, 2), inputs))
+
+        for (y_ref, gs_ref), (y_got, gs_got) in zip(refs, got):
+            assert torch.allclose(y_got, y_ref, atol=1e-5)
+            for gr, gg in zip(gs_ref, gs_got):
+                assert torch.allclose(gg, gr, atol=1e-5, rtol=1e-5)
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
+def test_gpt_import_survives_native_attribute_error(tmp_path):
+    import subprocess
+    import sys
+
+    stub = tmp_path / "native.py"
+    stub.write_text('raise AttributeError("stale libcpulm.so missing symbol")\n')
+    code = (
+        f"import sys; sys.path.insert(0, {str(tmp_path)!r}); "
+        "import gpt; assert gpt._native is None; "
+        "import torch; x = torch.randn(2, 5, 8); "
+        "dt = gpt.DynamicTanh(8); dt.reset_parameters(); "
+        "assert torch.allclose(dt(x), torch.tanh(x))"
     )
-    model = GPT(cfg)
-    model.init_weights()
-    weights = [p for p in model.parameters() if p.requires_grad]
-    batches = [(torch.randint(0, 64, (2, 16)), torch.randint(0, 64, (2, 16))) for _ in range(4)]
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr
 
-    torch.set_num_threads(1)
-    ref_losses, ref_grads = [], [torch.zeros_like(w) for w in weights]
-    for bx, by in batches:
-        loss = model(bx, by) / len(batches)
-        ref_losses.append(loss.item())
-        for acc, g in zip(ref_grads, torch.autograd.grad(loss, weights, allow_unused=True)):
-            if g is not None:
-                acc.add_(g)
 
-    def run_worker(pair):
-        torch.set_num_threads(1)
-        loss = model(*pair) / len(batches)
-        return loss.item(), torch.autograd.grad(loss, weights, allow_unused=True)
+def test_mix_previous_avoids_cancellation_at_share_one():
+    # Covers both AVX2 lanes (0..7) and scalar tail (8)
+    C = 9
+    x = torch.zeros(1, 3, C)
+    x[0, 0] = 1.0
+    x[0, 1] = 1e8
+    x[0, 2] = -1e8
+    share = torch.ones(C)
+    go = torch.zeros(1, 3, C)
+    go[0, 0] = 1e8
+    go[0, 1] = 1.0
+    go[0, 2] = 2.0
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(run_worker, batches))
+    x_ref, s_ref = x.clone().requires_grad_(True), share.clone().requires_grad_(True)
+    o_ref = _ref_mix_previous(x_ref, s_ref, None)
+    o_ref.backward(go)
 
-    par_grads = [torch.zeros_like(w) for w in weights]
-    for (lv, gs), rl in zip(results, ref_losses):
-        assert abs(lv - rl) < 1e-6
-        for acc, g in zip(par_grads, gs):
-            if g is not None:
-                acc.add_(g)
-    for a, b in zip(ref_grads, par_grads):
-        assert torch.allclose(a, b, atol=1e-5)
+    x_got, s_got = x.clone().requires_grad_(True), share.clone().requires_grad_(True)
+    o_got = mix_previous(x_got, s_got, None)
+    o_got.backward(go)
+
+    assert torch.equal(o_got[0, 1], torch.ones(C))
+    assert torch.equal(o_got, o_ref)
+    assert torch.equal(x_got.grad[0, 0], torch.ones(C))
+    assert torch.equal(x_got.grad[0, 1], torch.full((C,), 2.0))
+    assert torch.allclose(x_got.grad, x_ref.grad, atol=1e-5)
+    assert torch.allclose(s_got.grad, s_ref.grad, atol=1e-5)
+
+
+def test_hierarchical_head_bf16_reduction_parity():
+    torch.manual_seed(14)
+    head_ref = HierarchicalHead(width=24, vocab_size=64, group_size=8, slope=True, places=True)
+    with torch.no_grad():
+        head_ref.router.weight.normal_(0, 0.3)
+        for tail in head_ref.tails:
+            tail.weight.normal_(0, 0.3)
+        head_ref.log_slope.fill_(-0.2)
+        head_ref.places.copy_(torch.randperm(64))
+    head_got = copy.deepcopy(head_ref)
+
+    hidden = torch.randn(3, 17, 24)
+    targets = torch.randint(0, 64, (3, 17))
+    targets[0, :4] = -1
+
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        h_none = hidden.clone().requires_grad_(True)
+        losses_none = head_got(h_none, targets, reduction="none")
+        for reduction in ("sum", "mean"):
+            h_ref = hidden.clone().requires_grad_(True)
+            h_got = hidden.clone().requires_grad_(True)
+            head_ref.zero_grad(set_to_none=True)
+            head_got.zero_grad(set_to_none=True)
+            out_ref = _ref_hierarchical_head(head_ref, h_ref, targets, reduction=reduction)
+            out_got = head_got(h_got, targets, reduction=reduction)
+            expected_from_none = losses_none.sum() if reduction == "sum" else losses_none.sum() / (targets != -1).sum()
+            assert torch.allclose(out_got.float(), out_ref.float(), atol=1e-2, rtol=1e-2)
+            assert torch.allclose(out_got.float(), expected_from_none.float(), atol=1e-2, rtol=1e-2)
+            out_ref.backward()
+            out_got.backward()
+            assert torch.allclose(h_got.grad.float(), h_ref.grad.float(), atol=1e-2, rtol=1e-2)
+
+
+def test_dynamic_tanh_saturation_boundary_avx2_matches_scalar_and_torch():
+    # Identical value across AVX2 lanes (0..7) and scalar tail (8) at exact boundaries including 9.0
+    C = 9
+    mod = DynamicTanh(C)
+    mod.reset_parameters()
+    vals = torch.tensor([7.5, 8.0, 8.5, 8.99, 9.0, 9.01, 9.02, 9.1, 10.0, -9.0], dtype=torch.float32)
+    x = vals[:, None].expand(-1, C).contiguous()
+    go = torch.ones_like(x)
+
+    x_ref = x.clone().requires_grad_(True)
+    a_ref = mod.alpha.detach().clone().requires_grad_(True)
+    w_ref = mod.weight.detach().clone().requires_grad_(True)
+    b_ref = mod.bias.detach().clone().requires_grad_(True)
+    o_ref = _ref_dynamic_tanh(x_ref, a_ref, w_ref, b_ref)
+    o_ref.backward(go)
+
+    x_got = x.clone().requires_grad_(True)
+    mod.zero_grad(set_to_none=True)
+    o_got = mod(x_got)
+    o_got.backward(go)
+
+    # AVX2 lane 0 and scalar tail lane 8 must match bit-for-bit on both forward and backward
+    assert torch.equal(o_got[:, 0], o_got[:, 8])
+    assert torch.equal(x_got.grad[:, 0], x_got.grad[:, 8])
+    # At |z| == 9.0, derivative 1 - tanh(9.0)^2 == 1.192e-7 must match torch.tanh
+    assert torch.equal(o_got[4], o_ref[4])
+    assert torch.allclose(x_got.grad[4], x_ref.grad[4], atol=1e-10, rtol=1e-6)
+    assert torch.allclose(o_got, o_ref, atol=1e-6)
+    assert torch.allclose(x_got.grad, x_ref.grad, atol=1e-6)
+
+
+def test_dynamic_tanh_bias_grad_avoids_fp32_cancellation():
+    C = 9  # 8 AVX2 lanes + 1 scalar tail
+    mod = DynamicTanh(C)
+    mod.reset_parameters()
+    x = torch.zeros(8, C, requires_grad=True)
+    go = torch.tensor([1e8, 1.0, 1.0, 1.0, -1e8, 1.0, 1.0, 1.0], dtype=torch.float32)[:, None].expand(8, C).contiguous()
+    mod.zero_grad(set_to_none=True)
+    mod(x).backward(go)
+    assert torch.equal(mod.bias.grad, torch.full((C,), 6.0))
+
+
+def test_lazy_negative_views_match_pytorch_on_all_native_ops():
+    torch.manual_seed(15)
+
+    def neg_view(t):
+        # Produces a contiguous float32 tensor with is_neg() == True
+        v = torch._neg_view(t)
+        assert v.is_neg() and v.is_contiguous()
+        return v
+
+    # GatedState
+    v = neg_view(torch.randn(2, 9, 11)).requires_grad_(True)
+    d = (0.9 * torch.rand(2, 9, 11)).requires_grad_(True)
+    go = neg_view(torch.randn(2, 9, 11))
+    o_got = GatedState.apply(v, d)
+    gv_got, gd_got = torch.autograd.grad(o_got, (v, d), go)
+    v_ref, d_ref = v.detach().resolve_neg().clone().requires_grad_(True), d.detach().clone().requires_grad_(True)
+    o_ref = _ref_gated_state(v_ref, d_ref)
+    gv_ref, gd_ref = torch.autograd.grad(o_ref, (v_ref, d_ref), go.resolve_neg())
+    assert torch.allclose(o_got, o_ref, atol=1e-5)
+    assert torch.allclose(gv_got, gv_ref, atol=1e-5)
+    assert torch.allclose(gd_got, gd_ref, atol=1e-5)
+
+    # DynamicTanh
+    dt = DynamicTanh(11)
+    dt.reset_parameters()
+    x = neg_view(torch.randn(2, 9, 11)).requires_grad_(True)
+    o_got = dt(x)
+    gx_got = torch.autograd.grad(o_got, x, go)[0]
+    x_ref = x.detach().resolve_neg().clone().requires_grad_(True)
+    o_ref = _ref_dynamic_tanh(x_ref, dt.alpha, dt.weight, dt.bias)
+    gx_ref = torch.autograd.grad(o_ref, x_ref, go.resolve_neg())[0]
+    assert torch.allclose(o_got, o_ref, atol=1e-5)
+    assert torch.allclose(gx_got, gx_ref, atol=1e-5)
+
+    # local_mix (both x and non-contiguous split weights as negative views)
+    qkv = neg_view(torch.randn(3, 33)).requires_grad_(True)
+    w_split = qkv.split((11, 11, 11), dim=-1)[1]
+    assert w_split.is_neg()
+    o_got = local_mix(x, w_split)
+    gx_got, gq_got = torch.autograd.grad(o_got, (x, qkv), go)
+    qkv_ref = qkv.detach().resolve_neg().clone().requires_grad_(True)
+    o_ref = _ref_local_mix(x_ref, qkv_ref.split((11, 11, 11), dim=-1)[1])
+    gx_ref, gq_ref = torch.autograd.grad(o_ref, (x_ref, qkv_ref), go.resolve_neg())
+    assert torch.allclose(o_got, o_ref, atol=1e-5)
+    assert torch.allclose(gx_got, gx_ref, atol=1e-5)
+    assert torch.allclose(gq_got, gq_ref, atol=1e-5)
+
+    # mix_previous
+    s = neg_view(torch.randn(11)).requires_grad_(True)
+    o_got = mix_previous(x, s, None)
+    gx_got, gs_got = torch.autograd.grad(o_got, (x, s), go)
+    s_ref = s.detach().resolve_neg().clone().requires_grad_(True)
+    o_ref = _ref_mix_previous(x_ref, s_ref, None)
+    gx_ref, gs_ref = torch.autograd.grad(o_ref, (x_ref, s_ref), go.resolve_neg())
+    assert torch.allclose(o_got, o_ref, atol=1e-5)
+    assert torch.allclose(gx_got, gx_ref, atol=1e-5)
+    assert torch.allclose(gs_got, gs_ref, atol=1e-5)
+
+    # _scalar_prelu
+    sl = torch.tensor([0.4], requires_grad=True)
+    o_got = _scalar_prelu(x, sl)
+    gx_got, gsl_got = torch.autograd.grad(o_got, (x, sl), go)
+    sl_ref = sl.detach().clone().requires_grad_(True)
+    o_ref = F.prelu(x_ref, sl_ref)
+    gx_ref, gsl_ref = torch.autograd.grad(o_ref, (x_ref, sl_ref), go.resolve_neg())
+    assert torch.allclose(o_got, o_ref, atol=1e-6)
+    assert torch.allclose(gx_got, gx_ref, atol=1e-6)
+    assert torch.allclose(gsl_got, gsl_ref, atol=1e-5)
+
+
+def test_forward_mode_ad_dual_tensors_and_second_order_autograd():
+    torch.manual_seed(16)
+    fwAD = torch.autograd.forward_ad
+
+    # 1. Forward-mode AD tangents match PyTorch reference on all formerly pure-PyTorch ops
+    x = torch.randn(2, 7, 9)
+    tx = torch.randn_like(x)
+    dt = DynamicTanh(9)
+    dt.reset_parameters()
+    w = torch.randn(3, 9)
+    s = torch.randn(9)
+    sl = torch.tensor([0.55])
+
+    with fwAD.dual_level():
+        dx = fwAD.make_dual(x, tx)
+        pairs = [
+            (dt(dx), _ref_dynamic_tanh(dx, dt.alpha, dt.weight, dt.bias)),
+            (local_mix(dx, w), _ref_local_mix(dx, w)),
+            (mix_previous(dx, s, None), _ref_mix_previous(dx, s, None)),
+            (_scalar_prelu(dx, sl), F.prelu(dx, sl)),
+        ]
+        for got, ref in pairs:
+            gp, gt = fwAD.unpack_dual(got)
+            rp, rt = fwAD.unpack_dual(ref)
+            assert gt is not None and rt is not None
+            assert torch.allclose(gp, rp, atol=1e-5)
+            assert torch.allclose(gt, rt, atol=1e-5)
+
+    # 2. Second-order autograd (create_graph=True) matches PyTorch reference
+    def check_second_order(fn_got, fn_ref, tensors):
+        ts1 = [t.clone().requires_grad_(True) for t in tensors]
+        g1 = torch.autograd.grad(fn_got(*ts1).pow(2).sum(), ts1, create_graph=True)
+        h1 = torch.autograd.grad(sum((g * g).sum() for g in g1), ts1)
+
+        ts2 = [t.clone().requires_grad_(True) for t in tensors]
+        g2 = torch.autograd.grad(fn_ref(*ts2).pow(2).sum(), ts2, create_graph=True)
+        h2 = torch.autograd.grad(sum((g * g).sum() for g in g2), ts2)
+
+        for a, b in zip(h1, h2):
+            assert torch.allclose(a, b, atol=1e-4, rtol=1e-4)
+
+    # DynamicTanh (3D and 1D)
+    a0, w0, b0 = torch.tensor([1.2]), torch.randn(9), torch.randn(9)
+    for x0 in (torch.randn(2, 5, 9), torch.randn(9)):
+        check_second_order(
+            lambda inp, a, wt, bi: gpt._DynamicTanhFn.apply(inp, a, wt, bi),
+            _ref_dynamic_tanh,
+            (x0, a0, w0, b0),
+        )
+    # local_mix (T=5 and T=1)
+    for T in (5, 1):
+        check_second_order(local_mix, _ref_local_mix, (torch.randn(2, T, 9), torch.randn(3, 9)))
+    # mix_previous (T=5 and T=1)
+    for T in (5, 1):
+        check_second_order(
+            lambda inp, sh: mix_previous(inp, sh, None),
+            lambda inp, sh: _ref_mix_previous(inp, sh, None),
+            (torch.randn(2, T, 9), torch.randn(9)),
+        )
+    # _scalar_prelu (keep inputs away from 0 kink for clean 2nd derivative)
+    x_nz = torch.randn(4, 9)
+    x_nz = torch.where(x_nz.abs() < 0.2, x_nz.sign() * 0.5 + 0.5, x_nz)
+    check_second_order(_scalar_prelu, F.prelu, (x_nz, torch.tensor([0.4])))
+
+
+def test_local_mix_backward_ignores_global_meta_default_device():
+    x = torch.randn(2, 5, 9, requires_grad=True)
+    w = torch.randn(3, 9, requires_grad=True)
+    go = torch.randn(2, 5, 9)
+    prev_device = torch.get_default_device()
+    try:
+        torch.set_default_device("meta")
+        out = local_mix(x, w)
+        out.backward(go)
+    finally:
+        torch.set_default_device(prev_device)
+    assert x.grad is not None and x.grad.device.type == "cpu"
+    assert w.grad is not None and w.grad.device.type == "cpu"

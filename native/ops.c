@@ -83,11 +83,21 @@ static inline void flush_f32_to_f64(double *acc, const float *tile, int64_t C) {
     }
 }
 
+static inline void add_f32_to_f64_avx2(double *acc, __m256 vf) {
+    __m128 lo = _mm256_castps256_ps128(vf);
+    __m128 hi = _mm256_extractf128_ps(vf, 1);
+    _mm256_storeu_pd(acc,     _mm256_add_pd(_mm256_loadu_pd(acc),     _mm256_cvtps_pd(lo)));
+    _mm256_storeu_pd(acc + 4, _mm256_add_pd(_mm256_loadu_pd(acc + 4), _mm256_cvtps_pd(hi)));
+}
+
 static inline __m256 fast_tanh_avx2(__m256 x) {
-    const __m256 neg9 = _mm256_set1_ps(-9.0f);
-    const __m256 pos9 = _mm256_set1_ps(9.0f);
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    const __m256 ax = _mm256_andnot_ps(sign_mask, x);
+    const __m256 sat_lo = _mm256_set1_ps(7.5f);
+    const __m256 sat_hi = _mm256_set1_ps(9.1f);
     // Keep x as second operand so NaN propagates cleanly through vmaxps/vminps.
-    __m256 xc = _mm256_min_ps(pos9, _mm256_max_ps(neg9, x));
+    const __m256 neg_hi = _mm256_set1_ps(-9.1f);
+    __m256 xc = _mm256_min_ps(sat_hi, _mm256_max_ps(neg_hi, x));
     __m256 u = _mm256_mul_ps(xc, xc);
 
     // Exact [13/12] Pade approximant from Lambert's continued fraction for tanh(x).
@@ -110,7 +120,41 @@ static inline __m256 fast_tanh_avx2(__m256 x) {
     __m256 res = _mm256_div_ps(_mm256_mul_ps(xc, p), q);
     const __m256 neg1 = _mm256_set1_ps(-1.0f);
     const __m256 pos1 = _mm256_set1_ps(1.0f);
-    return _mm256_min_ps(pos1, _mm256_max_ps(neg1, res));
+    res = _mm256_min_ps(pos1, _mm256_max_ps(neg1, res));
+
+    // Near FP32 saturation (7.5 < |x| < 9.1), evaluate exact tanhf so AVX2 lanes match
+    // scalar tanhf and torch.tanh identically at boundaries such as |x| == 9.0.
+    int near_sat = _mm256_movemask_ps(
+        _mm256_and_ps(_mm256_cmp_ps(ax, sat_lo, _CMP_GT_OQ), _mm256_cmp_ps(ax, sat_hi, _CMP_LT_OQ))
+    );
+    if (__builtin_expect(near_sat != 0, 0)) {
+        float vx[8], vr[8];
+        _mm256_storeu_ps(vx, x);
+        _mm256_storeu_ps(vr, res);
+        for (int k = 0; k < 8; k++) {
+            if (near_sat & (1 << k)) {
+                vr[k] = tanhf(vx[k]);
+            }
+        }
+        res = _mm256_loadu_ps(vr);
+    }
+    return res;
+}
+
+static inline __m256 lerp_avx2(__m256 a, __m256 b, __m256 w) {
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    const __m256 half = _mm256_set1_ps(0.5f);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    __m256 diff = _mm256_sub_ps(b, a);
+    __m256 mask = _mm256_cmp_ps(_mm256_andnot_ps(sign_mask, w), half, _CMP_LT_OQ);
+    __m256 lo = _mm256_fmadd_ps(w, diff, a);
+    __m256 hi = _mm256_fnmadd_ps(_mm256_sub_ps(one, w), diff, b);
+    return _mm256_blendv_ps(hi, lo, mask);
+}
+
+static inline float lerp_scalar(float a, float b, float w) {
+    float diff = b - a;
+    return (fabsf(w) < 0.5f) ? (a + w * diff) : (b - (1.0f - w) * diff);
 }
 
 // ============================================================================
@@ -501,8 +545,7 @@ static void dynamic_tanh_bwd_worker(int tid, int nw, int64_t n0, int64_t n1, voi
     double da_acc = 0.0;
     double *dw_acc = want_w ? (a->dw_partials + (int64_t)tid * C) : NULL;
     double *db_acc = want_b ? (a->db_partials + (int64_t)tid * C) : NULL;
-    float *dw_tile = (want_w || want_b) ? (a->tile_buf + (int64_t)tid * 2 * C) : NULL;
-    float *db_tile = (want_w || want_b) ? (dw_tile + C) : NULL;
+    float *dw_tile = want_w ? (a->tile_buf + (int64_t)tid * C) : NULL;
 
     for (int64_t base = n0; base < n1; base += TILE_ROWS) {
         int64_t end = base + TILE_ROWS;
@@ -511,9 +554,6 @@ static void dynamic_tanh_bwd_worker(int tid, int nw, int64_t n0, int64_t n1, voi
         }
         if (want_w) {
             memset(dw_tile, 0, (size_t)C * sizeof(float));
-        }
-        if (want_b) {
-            memset(db_tile, 0, (size_t)C * sizeof(float));
         }
         for (int64_t n = base; n < end; n++) {
             const float *xr = a->x + n * C;
@@ -532,8 +572,8 @@ static void dynamic_tanh_bwd_worker(int tid, int nw, int64_t n0, int64_t n1, voi
                     __m256 g1 = _mm256_loadu_ps(gor + c + 8);
                     __m256 t0 = fast_tanh_avx2(_mm256_mul_ps(valpha, x0));
                     __m256 t1 = fast_tanh_avx2(_mm256_mul_ps(valpha, x1));
-                    _mm256_storeu_ps(db_tile + c,     _mm256_add_ps(_mm256_loadu_ps(db_tile + c),     g0));
-                    _mm256_storeu_ps(db_tile + c + 8, _mm256_add_ps(_mm256_loadu_ps(db_tile + c + 8), g1));
+                    add_f32_to_f64_avx2(db_acc + c,     g0);
+                    add_f32_to_f64_avx2(db_acc + c + 8, g1);
                     _mm256_storeu_ps(dw_tile + c,     _mm256_fmadd_ps(g0, t0, _mm256_loadu_ps(dw_tile + c)));
                     _mm256_storeu_ps(dw_tile + c + 8, _mm256_fmadd_ps(g1, t1, _mm256_loadu_ps(dw_tile + c + 8)));
                     __m256 dz0 = _mm256_mul_ps(_mm256_mul_ps(g0, _mm256_loadu_ps(w + c)),     _mm256_fnmadd_ps(t0, t0, one));
@@ -547,7 +587,7 @@ static void dynamic_tanh_bwd_worker(int tid, int nw, int64_t n0, int64_t n1, voi
                     __m256 vx = _mm256_loadu_ps(xr + c);
                     __m256 vgo = _mm256_loadu_ps(gor + c);
                     __m256 vt = fast_tanh_avx2(_mm256_mul_ps(valpha, vx));
-                    _mm256_storeu_ps(db_tile + c, _mm256_add_ps(_mm256_loadu_ps(db_tile + c), vgo));
+                    add_f32_to_f64_avx2(db_acc + c, vgo);
                     _mm256_storeu_ps(dw_tile + c, _mm256_fmadd_ps(vgo, vt, _mm256_loadu_ps(dw_tile + c)));
                     __m256 vdt = _mm256_mul_ps(vgo, _mm256_loadu_ps(w + c));
                     __m256 vdz = _mm256_mul_ps(vdt, _mm256_fnmadd_ps(vt, vt, one));
@@ -559,7 +599,7 @@ static void dynamic_tanh_bwd_worker(int tid, int nw, int64_t n0, int64_t n1, voi
                     __m256 vx = _mm256_loadu_ps(xr + c);
                     __m256 vgo = _mm256_loadu_ps(gor + c);
                     if (want_b) {
-                        _mm256_storeu_ps(db_tile + c, _mm256_add_ps(_mm256_loadu_ps(db_tile + c), vgo));
+                        add_f32_to_f64_avx2(db_acc + c, vgo);
                     }
                     if (want_w || want_x || want_a) {
                         __m256 vt = fast_tanh_avx2(_mm256_mul_ps(valpha, vx));
@@ -584,7 +624,7 @@ static void dynamic_tanh_bwd_worker(int tid, int nw, int64_t n0, int64_t n1, voi
                 float fx = xr[c];
                 float fgo = gor[c];
                 if (want_b) {
-                    db_tile[c] += fgo;
+                    db_acc[c] += (double)fgo;
                 }
                 if (want_w || want_x || want_a) {
                     float ft = tanhf(alpha * fx);
@@ -608,9 +648,6 @@ static void dynamic_tanh_bwd_worker(int tid, int nw, int64_t n0, int64_t n1, voi
         }
         if (want_w) {
             flush_f32_to_f64(dw_acc, dw_tile, C);
-        }
-        if (want_b) {
-            flush_f32_to_f64(db_acc, db_tile, C);
         }
     }
     if (want_a) {
@@ -690,11 +727,11 @@ int dynamic_tanh_bwd_f32(
             }
         }
     }
-    if (grad_weight || grad_bias) {
-        if (2 * nwC <= 8192) {
+    if (grad_weight) {
+        if (nwC <= 8192) {
             tile_buf = tile_stack;
         } else {
-            tile_buf = (float *)malloc((size_t)(2 * nwC) * sizeof(float));
+            tile_buf = (float *)malloc((size_t)nwC * sizeof(float));
             if (!tile_buf) {
                 if (dw_partials && dw_partials != dw_stack) {
                     free(dw_partials);
@@ -1107,7 +1144,7 @@ static void mix_previous_fwd_worker(int tid, int nw, int64_t b0, int64_t b1, voi
                 ob[c] = (1.0f - s[c]) * xb[c];
             }
         }
-        // t >= 1: out[t] = x[t] + s * (x[t - 1] - x[t])
+        // t >= 1: match torch.lerp weight-branch formula to avoid cancellation when |s| >= 0.5
         for (int64_t t = 1; t < T; t++) {
             const float *xt = xb + t * C;
             const float *xp = xb + (t - 1) * C;
@@ -1120,17 +1157,17 @@ static void mix_previous_fwd_worker(int tid, int nw, int64_t b0, int64_t b1, voi
                 __m256 p1 = _mm256_loadu_ps(xp + c + 8);
                 __m256 s0 = _mm256_loadu_ps(s + c);
                 __m256 s1 = _mm256_loadu_ps(s + c + 8);
-                _mm256_storeu_ps(ot + c,     _mm256_fmadd_ps(s0, _mm256_sub_ps(p0, x0), x0));
-                _mm256_storeu_ps(ot + c + 8, _mm256_fmadd_ps(s1, _mm256_sub_ps(p1, x1), x1));
+                _mm256_storeu_ps(ot + c,     lerp_avx2(x0, p0, s0));
+                _mm256_storeu_ps(ot + c + 8, lerp_avx2(x1, p1, s1));
             }
             for (; c + 8 <= C; c += 8) {
                 __m256 vx = _mm256_loadu_ps(xt + c);
                 __m256 vp = _mm256_loadu_ps(xp + c);
                 __m256 vs = _mm256_loadu_ps(s + c);
-                _mm256_storeu_ps(ot + c, _mm256_fmadd_ps(vs, _mm256_sub_ps(vp, vx), vx));
+                _mm256_storeu_ps(ot + c, lerp_avx2(vx, vp, vs));
             }
             for (; c < C; c++) {
-                ot[c] = xt[c] + s[c] * (xp[c] - xt[c]);
+                ot[c] = lerp_scalar(xt[c], xp[c], s[c]);
             }
         }
     }
@@ -1208,8 +1245,8 @@ static void mix_previous_bwd_worker(int tid, int nw, int64_t b0, int64_t b1, voi
                         __m256 n1 = _mm256_loadu_ps(gon + c + 8);
                         __m256 s0 = _mm256_loadu_ps(s + c);
                         __m256 s1 = _mm256_loadu_ps(s + c + 8);
-                        _mm256_storeu_ps(gxt + c,     _mm256_fmadd_ps(s0, _mm256_sub_ps(n0, g0), g0));
-                        _mm256_storeu_ps(gxt + c + 8, _mm256_fmadd_ps(s1, _mm256_sub_ps(n1, g1), g1));
+                        _mm256_storeu_ps(gxt + c,     _mm256_fmadd_ps(s0, n0, _mm256_mul_ps(_mm256_sub_ps(one, s0), g0)));
+                        _mm256_storeu_ps(gxt + c + 8, _mm256_fmadd_ps(s1, n1, _mm256_mul_ps(_mm256_sub_ps(one, s1), g1)));
 
                         __m256 dx0 = _mm256_sub_ps(_mm256_loadu_ps(xp + c),     _mm256_loadu_ps(xt + c));
                         __m256 dx1 = _mm256_sub_ps(_mm256_loadu_ps(xp + c + 8), _mm256_loadu_ps(xt + c + 8));
@@ -1220,7 +1257,7 @@ static void mix_previous_bwd_worker(int tid, int nw, int64_t b0, int64_t b1, voi
                         __m256 vg = _mm256_loadu_ps(got + c);
                         __m256 vn = _mm256_loadu_ps(gon + c);
                         __m256 vs = _mm256_loadu_ps(s + c);
-                        _mm256_storeu_ps(gxt + c, _mm256_fmadd_ps(vs, _mm256_sub_ps(vn, vg), vg));
+                        _mm256_storeu_ps(gxt + c, _mm256_fmadd_ps(vs, vn, _mm256_mul_ps(_mm256_sub_ps(one, vs), vg)));
                         __m256 vdx = _mm256_sub_ps(_mm256_loadu_ps(xp + c), _mm256_loadu_ps(xt + c));
                         _mm256_storeu_ps(ds_tile + c, _mm256_fmadd_ps(vdx, vg, _mm256_loadu_ps(ds_tile + c)));
                     }
@@ -1231,7 +1268,7 @@ static void mix_previous_bwd_worker(int tid, int nw, int64_t b0, int64_t b1, voi
                             __m256 vs = _mm256_loadu_ps(s + c);
                             if (gon) {
                                 __m256 vn = _mm256_loadu_ps(gon + c);
-                                _mm256_storeu_ps(gxt + c, _mm256_fmadd_ps(vs, _mm256_sub_ps(vn, vg), vg));
+                                _mm256_storeu_ps(gxt + c, _mm256_fmadd_ps(vs, vn, _mm256_mul_ps(_mm256_sub_ps(one, vs), vg)));
                             } else {
                                 _mm256_storeu_ps(gxt + c, _mm256_mul_ps(_mm256_sub_ps(one, vs), vg));
                             }
@@ -1247,7 +1284,7 @@ static void mix_previous_bwd_worker(int tid, int nw, int64_t b0, int64_t b1, voi
                 for (; c < C; c++) {
                     float fg = got[c];
                     if (want_x) {
-                        gxt[c] = gon ? (fg + s[c] * (gon[c] - fg)) : ((1.0f - s[c]) * fg);
+                        gxt[c] = gon ? ((1.0f - s[c]) * fg + s[c] * gon[c]) : ((1.0f - s[c]) * fg);
                     }
                     if (want_s) {
                         float prev = xp ? xp[c] : 0.0f;

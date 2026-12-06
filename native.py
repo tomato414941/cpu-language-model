@@ -383,7 +383,12 @@ def _check_ops_status(status):
         raise MemoryError(f"native ops kernel failed with status {status}")
 
 
+def _f32_contig(tensor):
+    return tensor.resolve_neg().contiguous()
+
+
 def _local_mix_weight_ptrs(weights):
+    weights = weights.resolve_neg()
     if weights.stride(1) != 1:
         weights = weights.contiguous()
     base = weights.data_ptr()
@@ -393,8 +398,8 @@ def _local_mix_weight_ptrs(weights):
 
 def gated_state_fwd(values, decay, num_threads=None):
     """Forward recurrence s[t] = decay[t] * s[t - 1] + (1 - decay[t]) * values[t] for CPU float32 (..., T, C)."""
-    values = values.contiguous()
-    decay = decay.contiguous()
+    values = _f32_contig(values)
+    decay = _f32_contig(decay)
     T, C = values.shape[-2], values.shape[-1]
     B = values.numel() // (T * C) if (T and C) else 0
     states = torch.empty_like(values)
@@ -408,10 +413,10 @@ def gated_state_bwd(values, decay, states, grad_out, need_values=True, need_deca
     """Backward recurrence for GatedState on CPU float32 tensors."""
     if not (need_values or need_decay):
         return None, None
-    values = values.contiguous()
-    decay = decay.contiguous()
-    states = states.contiguous()
-    grad_out = grad_out.contiguous()
+    values = _f32_contig(values)
+    decay = _f32_contig(decay)
+    states = _f32_contig(states)
+    grad_out = _f32_contig(grad_out)
     T, C = values.shape[-2], values.shape[-1]
     B = values.numel() // (T * C) if (T and C) else 0
     grad_values = torch.empty_like(values) if need_values else None
@@ -430,9 +435,9 @@ def gated_state_bwd(values, decay, states, grad_out, need_values=True, need_deca
 
 def dynamic_tanh_fwd(x, alpha, weight, bias, num_threads=None):
     """Fused tanh(alpha * x) * weight + bias for CPU float32 x (..., C)."""
-    x = x.contiguous()
-    weight = weight.contiguous()
-    bias = bias.contiguous()
+    x = _f32_contig(x)
+    weight = _f32_contig(weight)
+    bias = _f32_contig(bias)
     C = weight.numel()
     N = x.numel() // C if C else 0
     out = torch.empty_like(x)
@@ -450,9 +455,9 @@ def dynamic_tanh_bwd(x, alpha, weight, grad_out,
     """Fused backward pass for DynamicTanh on CPU float32 tensors."""
     if not (need_x or need_alpha or need_weight or need_bias):
         return None, None, None, None
-    x = x.contiguous()
-    weight = weight.contiguous()
-    grad_out = grad_out.contiguous()
+    x = _f32_contig(x)
+    weight = _f32_contig(weight)
+    grad_out = _f32_contig(grad_out)
     C = weight.numel()
     N = x.numel() // C if C else 0
     grad_x = torch.empty_like(x) if need_x else None
@@ -475,7 +480,7 @@ def dynamic_tanh_bwd(x, alpha, weight, grad_out,
 
 def local_mix_fwd(x, weights, num_threads=None):
     """Fused 3-tap causal channel mix for CPU float32 x (B, T, C) and weights (3, C)."""
-    x = x.contiguous()
+    x = _f32_contig(x)
     B, T, C = x.shape
     out = torch.empty_like(x)
     if B and T and C:
@@ -490,11 +495,11 @@ def local_mix_bwd(x, weights, grad_out, need_x=True, need_weights=True, num_thre
     """Fused backward pass for local_mix on CPU float32 tensors."""
     if not (need_x or need_weights):
         return None, None
-    x = x.contiguous()
-    grad_out = grad_out.contiguous()
+    x = _f32_contig(x)
+    grad_out = _f32_contig(grad_out)
     B, T, C = x.shape
     grad_x = torch.empty_like(x) if need_x else None
-    grad_weights = torch.empty((3, C), dtype=x.dtype) if need_weights else None
+    grad_weights = weights.new_empty((3, C)) if need_weights else None
     if C:
         weights_ref, w0, w1, w2 = _local_mix_weight_ptrs(weights)
         nt = torch.get_num_threads() if num_threads is None else num_threads
@@ -511,8 +516,8 @@ def local_mix_bwd(x, weights, grad_out, need_x=True, need_weights=True, num_thre
 
 def mix_previous_fwd(x, share, num_threads=None):
     """Fused lerp(x, pad(x[:, :-1], (0, 0, 1, 0)), share) for CPU float32 x (B, T, C) and share (C,)."""
-    x = x.contiguous()
-    share = share.contiguous()
+    x = _f32_contig(x)
+    share = _f32_contig(share)
     B, T, C = x.shape
     out = torch.empty_like(x)
     if B and T and C:
@@ -525,9 +530,9 @@ def mix_previous_bwd(x, share, grad_out, need_x=True, need_share=True, num_threa
     """Fused backward pass for mix_previous on CPU float32 tensors."""
     if not (need_x or need_share):
         return None, None
-    x = x.contiguous()
-    share = share.contiguous()
-    grad_out = grad_out.contiguous()
+    x = _f32_contig(x)
+    share = _f32_contig(share)
+    grad_out = _f32_contig(grad_out)
     B, T, C = x.shape
     grad_x = torch.empty_like(x) if need_x else None
     grad_share = torch.empty_like(share) if need_share else None
@@ -545,7 +550,7 @@ def mix_previous_bwd(x, share, grad_out, need_x=True, need_share=True, num_threa
 
 def scalar_prelu_fwd(x, slope, num_threads=None):
     """Fused scalar-slope PReLU for CPU float32 tensors."""
-    x = x.contiguous()
+    x = _f32_contig(x)
     N = x.numel()
     out = torch.empty_like(x)
     if N:
@@ -558,8 +563,8 @@ def scalar_prelu_bwd(x, slope, grad_out, need_x=True, need_slope=True, num_threa
     """Fused backward pass for scalar-slope PReLU on CPU float32 tensors."""
     if not (need_x or need_slope):
         return None, None
-    x = x.contiguous()
-    grad_out = grad_out.contiguous()
+    x = _f32_contig(x)
+    grad_out = _f32_contig(grad_out)
     N = x.numel()
     grad_x = torch.empty_like(x) if need_x else None
     grad_slope = torch.empty_like(slope) if need_slope else None
