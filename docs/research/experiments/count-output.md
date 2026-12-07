@@ -38,6 +38,19 @@ The measure is bits per UTF-8 byte (lower is better).
 | Eval wall time (s) | 649.8 | 706.3 | 678.8 | +4.5% | — |
 | Write peak RSS (MB) | 1,447 | — | 1,447 | 0 MB | — |
 
+### Canonical `knowledge-en-part-2` (`mixing.py`, OLMES 5 categories + Paloma 21 domains)
+
+Scored via `mixing.py record` + `mixing.py models --plain` on the full `selection-05cd62cea5a690b1` + `paloma-val-sample-0ee493497ff12446` (`evaluation.improvement` weights the five OLMES categories at 1 each and byte-weighted Paloma `text` at 5):
+
+| Model (4h) | `stem_qa` | `nonstem_qa` | `gen_qa` | `math` | `code` | Paloma `text` | KE2 vs Pre-COUNT `base` | KE2 vs `count_native` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Pre-COUNT `base` (alone) | 2.2108 | 2.0074 | 1.6819 | 1.2777 | 1.6309 | 1.5030 | +0.00% | — |
+| `count_native` (alone) | 2.1582 | 1.9101 | 1.6164 | 1.2237 | **1.4929** | 1.4517 | +4.08% | +0.00% |
+| **Decoupled `--count-output` (alone)** | **2.1037** | **1.8865** | **1.6123** | **1.2231** | 1.4985 | **1.4478** | **+4.57%** | **+0.50%** |
+| Pre-COUNT `base` (+ continuous caches) | 2.1847 | 1.9812 | 1.6206 | 1.2670 | 1.5935 | 1.4819 | +0.00% | — |
+| `count_native` (+ continuous caches) | 2.1319 | 1.8884 | 1.5788 | **1.2143** | 1.4680 | 1.4352 | +3.75% | +0.00% |
+| **Decoupled `--count-output` (+ continuous caches)** | **2.0808** | **1.8654** | **1.5707** | 1.2144 | **1.4672** | **1.4306** | **+4.31%** | **+0.58%** |
+
 ## Findings
 
 - **End-to-end mixture loss rejected**: optimizing the neural backbone directly through `-(log((1 - λ) p_neural + λ p_count))` scales the backbone gradient by `(1 - λ) p_neural / p_mix`. Wherever corpus n-grams predict frequent lexical tokens, `p_count` absorbs loss and starves the neural backbone (`count_gates` collapsed from `[0.947, 0.447, 0.155]` to `[0.863, -0.026, 0.002]`), improving `qa_bpb` (-0.95%) at the cost of `math_bpb` (+1.67%) and `val_bpb` (+0.58%).
