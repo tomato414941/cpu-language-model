@@ -2,4 +2,4 @@
 - [doing] 新ベースライン（ネイティブ AVX2＋200M COUNT＋勾配分離 `--count-output`）の 16 時間長期スケーリング検証（`--decay-over 16 --until 16 --eval-at 4 8 16`）を実行中。完了後、対照の 16 時間 COUNT なしベースラインと比較して優位が長期でも保つか確かめる。
 - [doing] 16 vCPU / 32 GiB 機の入荷自動購入を監視中。取得でき次第セットアップし、既存 4 台の集約・整理を相談する。
 - [todo] 16 時間検証の結果を踏まえ、1B+ トークン COUNT テーブル（`--count-table-mmap`）など次段階のスケーリング候補を検証する。
-- [todo] 生成の反復崩壊を場当たり閾値ではなく評価側で正しく測る設計を詰める。
+- [done] 閉ループ生成健全性チェック（`generation_check.py`: `T=1.0` での厳密バイト長一致 raw DEFLATE 比 `zlib_ratio`＋閉ループ `self_bpb` ドリフト＋分布正規化チェック）を実装・クロスベンダーレビュー・全 446 テスト通過・4 時間実モデル 7 アームでキャリブレーション完了（[generation-check.md](docs/research/experiments/generation-check.md)）。

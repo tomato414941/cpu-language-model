@@ -103,15 +103,9 @@ class Reader:
 
 
 @torch.no_grad()
-def write(predictor, prompt, tokens, context=EVAL_LENGTH, temperature=1.0, top_k=0, generator=None, cached=True):
-    """The tokens that `predictor` draws one after another after `prompt` (token ids), each from its log-probabilities
-    of the next token given at most `context` tokens before it: at `temperature` (0: always the likeliest one), and
-    only among the `top_k` likeliest if that is given. Adaptive post-hoc mixtures (parts.OnlineMixture and post-hoc
-    InContextCachePredictor) learn from and remember the prompt's tokens alone: taught by the tokens they drew
-    themselves, their caches and mixer would count each of their choices as right, and repeat them. Built-in
-    GPT(in_context_cache=True) reads the full generated context like attention and convolutions. With `cached`, a
-    predictor that can (Reader.of) reads each token once while the row is no longer than `context`; the rest read the
-    row again for each token."""
+def write_steps(predictor, prompt, tokens, context=EVAL_LENGTH, temperature=1.0, top_k=0, generator=None, cached=True):
+    """Yield `(token, log_probs)` for each drawn token after `prompt`, where `log_probs` is the predictor's `(vocab,)`
+    float32 next-token log-probability vector before `temperature` or `top_k` sampling."""
     read, given = list(prompt), len(prompt)
     reader = Reader.of(predictor) if cached and given <= context else None
     unread = list(read)  # the tokens that the reader has yet to read
@@ -135,15 +129,35 @@ def write(predictor, prompt, tokens, context=EVAL_LENGTH, temperature=1.0, top_k
                 log_probs = predictor(x, following=following)[0, -1].float()
             else:
                 log_probs = predictor(x)[0, -1].float()
+        if torch.isnan(log_probs).any() or torch.isposinf(log_probs).any() or not torch.isfinite(log_probs).any():
+            raise ValueError("predictor returned non-finite log-probabilities")
         if temperature <= 0:
             token = int(log_probs.argmax())
         else:
             logits = log_probs / temperature
             if top_k:
-                logits = logits.masked_fill(logits < logits.topk(top_k).values[-1], float("-inf"))
+                k = min(top_k, logits.shape[-1])
+                top_vals, top_idx = logits.topk(k)
+                masked = torch.full_like(logits, float("-inf"))
+                masked.scatter_(-1, top_idx, top_vals)
+                logits = masked
             token = int(torch.multinomial(torch.softmax(logits, -1), 1, generator=generator))
         read.append(token)
         unread.append(token)
+        yield token, log_probs
+
+
+@torch.no_grad()
+def write(predictor, prompt, tokens, context=EVAL_LENGTH, temperature=1.0, top_k=0, generator=None, cached=True):
+    """The tokens that `predictor` draws one after another after `prompt` (token ids), each from its log-probabilities
+    of the next token given at most `context` tokens before it: at `temperature` (0: always the likeliest one), and
+    only among the `top_k` likeliest if that is given. Adaptive post-hoc mixtures (parts.OnlineMixture and post-hoc
+    InContextCachePredictor) learn from and remember the prompt's tokens alone: taught by the tokens they drew
+    themselves, their caches and mixer would count each of their choices as right, and repeat them. Built-in
+    GPT(in_context_cache=True) reads the full generated context like attention and convolutions. With `cached`, a
+    predictor that can (Reader.of) reads each token once while the row is no longer than `context`; the rest read the
+    row again for each token."""
+    for token, _ in write_steps(predictor, prompt, tokens, context, temperature, top_k, generator, cached):
         yield token
 
 
