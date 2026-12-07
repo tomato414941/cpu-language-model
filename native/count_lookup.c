@@ -105,6 +105,7 @@ static void count_lookup_impl(
     const uint8_t *scores0,
     const float *levels,
     int scale_by_orders,
+    int last_only,
     int64_t *out_tokens,
     float *out_weights
 ) {
@@ -114,7 +115,7 @@ static void count_lookup_impl(
     int total_orders = num_orders + 1;
     float denom = (float)total_orders;
     int64_t stride = (int64_t)total_orders * k;
-    int64_t n_pos = (int64_t)B * T;
+    int64_t n_pos = last_only ? (int64_t)B : ((int64_t)B * T);
 
     // Populate position 0 with order-0 candidates and zeros for orders 1..num_orders, then stamp all positions.
     if (scale_by_orders) {
@@ -152,14 +153,18 @@ static void count_lookup_impl(
         const uint16_t *tok_tab = tokens[o];
         const uint8_t *score_tab = scores[o];
         int count = 0;
-        for (int b = 0; b < B; b++) {
-            const int64_t *row = idx + (int64_t)b * T;
-            int start = 0;
-            for (int t = 0; t < T; t++) {
-                if (row[t] == bos) {
-                    start = t;
+        if (last_only) {
+            int t = T - 1;
+            for (int b = 0; b < B; b++) {
+                const int64_t *row = idx + (int64_t)b * T;
+                int ok = 1;
+                for (int back = 0; back < L - 1; back++) {
+                    if (row[t - back] == bos) {
+                        ok = 0;
+                        break;
+                    }
                 }
-                if (t - start + 1 < L) {
+                if (!ok) {
                     continue;
                 }
                 uint64_t h = 0;
@@ -167,12 +172,37 @@ static void count_lookup_impl(
                     h = h * COUNT_PRIME + ((uint64_t)row[t - back] + UINT64_C(1));
                 }
                 qkey[count] = count_mix(h);
-                qpos[count] = ((int64_t)b * T + t) * stride + (int64_t)L * k;
+                qpos[count] = (int64_t)b * stride + (int64_t)L * k;
                 count++;
                 if (count == COUNT_BATCH) {
                     flush_batch(table, n, tok_tab, score_tab, levels, denom, scale_by_orders, k, count,
                                 qkey, qpos, out_tokens, out_weights);
                     count = 0;
+                }
+            }
+        } else {
+            for (int b = 0; b < B; b++) {
+                const int64_t *row = idx + (int64_t)b * T;
+                int start = 0;
+                for (int t = 0; t < T; t++) {
+                    if (row[t] == bos) {
+                        start = t;
+                    }
+                    if (t - start + 1 < L) {
+                        continue;
+                    }
+                    uint64_t h = 0;
+                    for (int back = 0; back < L; back++) {
+                        h = h * COUNT_PRIME + ((uint64_t)row[t - back] + UINT64_C(1));
+                    }
+                    qkey[count] = count_mix(h);
+                    qpos[count] = ((int64_t)b * T + t) * stride + (int64_t)L * k;
+                    count++;
+                    if (count == COUNT_BATCH) {
+                        flush_batch(table, n, tok_tab, score_tab, levels, denom, scale_by_orders, k, count,
+                                    qkey, qpos, out_tokens, out_weights);
+                        count = 0;
+                    }
                 }
             }
         }
@@ -203,7 +233,7 @@ void count_lookup(
     float *out_weights
 ) {
     count_lookup_impl(idx, B, T, bos, k, num_orders, keys, lengths, tokens, scores,
-                      tokens0, scores0, levels, 1, out_tokens, out_weights);
+                      tokens0, scores0, levels, 1, 0, out_tokens, out_weights);
 }
 
 // Same lookup returning exact unscaled quantized conditional probabilities per order (no division by num_orders + 1).
@@ -225,5 +255,49 @@ void count_lookup_raw(
     float *out_probs
 ) {
     count_lookup_impl(idx, B, T, bos, k, num_orders, keys, lengths, tokens, scores,
-                      tokens0, scores0, levels, 0, out_tokens, out_probs);
+                      tokens0, scores0, levels, 0, 0, out_tokens, out_probs);
+}
+
+// Last-position-only lookup (output holds B * 1 * (num_orders + 1) * k entries, scaled by 1/(num_orders + 1)).
+void count_lookup_last(
+    const int64_t *idx,
+    int B,
+    int T,
+    int64_t bos,
+    int k,
+    int num_orders,
+    const int64_t *const *keys,
+    const int64_t *lengths,
+    const uint16_t *const *tokens,
+    const uint8_t *const *scores,
+    const uint16_t *tokens0,
+    const uint8_t *scores0,
+    const float *levels,
+    int64_t *out_tokens,
+    float *out_weights
+) {
+    count_lookup_impl(idx, B, T, bos, k, num_orders, keys, lengths, tokens, scores,
+                      tokens0, scores0, levels, 1, 1, out_tokens, out_weights);
+}
+
+// Last-position-only lookup returning unscaled per-order probabilities (output holds B * 1 * (num_orders + 1) * k).
+void count_lookup_raw_last(
+    const int64_t *idx,
+    int B,
+    int T,
+    int64_t bos,
+    int k,
+    int num_orders,
+    const int64_t *const *keys,
+    const int64_t *lengths,
+    const uint16_t *const *tokens,
+    const uint8_t *const *scores,
+    const uint16_t *tokens0,
+    const uint8_t *scores0,
+    const float *levels,
+    int64_t *out_tokens,
+    float *out_probs
+) {
+    count_lookup_impl(idx, B, T, bos, k, num_orders, keys, lengths, tokens, scores,
+                      tokens0, scores0, levels, 0, 1, out_tokens, out_probs);
 }

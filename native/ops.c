@@ -1,9 +1,4 @@
-// Native AVX2+FMA CPU kernels for hot non-GEMM ops in gpt.py:
-//   - GatedState forward & backward (sequential channel-vectorized recurrence)
-//   - DynamicTanh forward & backward (fused AVX2 [13/12] Pade tanh + affine + FP64 reductions)
-//   - local_mix forward & backward (fused 3-tap causal channel mix + FP64 weight grads)
-//   - mix_previous forward & backward (fused 1-lag lerp + FP64 share grads)
-//   - scalar_prelu forward & backward (fused scalar-slope PReLU for HierarchicalHead)
+// Native AVX2+FMA CPU kernels for hot non-GEMM ops in gpt.py.
 //
 // Thread-safety: zero mutable global state. Multi-threading uses OpenMP (sharing PyTorch's
 // already-loaded libgomp.so.1 pool with zero thread-creation or oversubscription overhead)
@@ -65,6 +60,90 @@ static inline double hsum256_to_double(__m256 v) {
     __m128d s1 = _mm256_extractf128_pd(dsum, 1);
     __m128d s = _mm_add_pd(s0, s1);
     return _mm_cvtsd_f64(s) + _mm_cvtsd_f64(_mm_unpackhi_pd(s, s));
+}
+
+static inline double hsum256d(__m256d v) {
+    __m128d s0 = _mm256_castpd256_pd128(v);
+    __m128d s1 = _mm256_extractf128_pd(v, 1);
+    __m128d s = _mm_add_pd(s0, s1);
+    return _mm_cvtsd_f64(s) + _mm_cvtsd_f64(_mm_unpackhi_pd(s, s));
+}
+
+static inline void fmadd_f32_to_f64_pair(__m256 a, __m256 b, __m256d *acc_lo, __m256d *acc_hi) {
+    __m256d alo = _mm256_cvtps_pd(_mm256_castps256_ps128(a));
+    __m256d ahi = _mm256_cvtps_pd(_mm256_extractf128_ps(a, 1));
+    __m256d blo = _mm256_cvtps_pd(_mm256_castps256_ps128(b));
+    __m256d bhi = _mm256_cvtps_pd(_mm256_extractf128_ps(b, 1));
+    *acc_lo = _mm256_fmadd_pd(alo, blo, *acc_lo);
+    *acc_hi = _mm256_fmadd_pd(ahi, bhi, *acc_hi);
+}
+
+static inline __m256 fast_exp_avx2(__m256 x) {
+    const __m256 lo = _mm256_set1_ps(-87.336544f);
+    const __m256 sub_lo = _mm256_set1_ps(-104.0f);
+    const __m256 hi = _mm256_set1_ps(88.3762626647949f);
+    const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 ln2_hi = _mm256_set1_ps(0.693359375f);
+    const __m256 ln2_lo = _mm256_set1_ps(-2.12194440e-4f);
+    // Keep x as second operand so NaN propagates cleanly through vmaxps/vminps.
+    __m256 xc = _mm256_min_ps(hi, _mm256_max_ps(lo, x));
+    __m256 kf = _mm256_round_ps(_mm256_mul_ps(xc, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fnmadd_ps(kf, ln2_hi, xc);
+    r = _mm256_fnmadd_ps(kf, ln2_lo, r);
+
+    __m256 p = _mm256_set1_ps(1.9875691500e-4f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.3981999507e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3334519073e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1665795894e-2f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666665459e-1f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000001201e-1f));
+    p = _mm256_fmadd_ps(p, _mm256_mul_ps(r, r), _mm256_add_ps(r, _mm256_set1_ps(1.0f)));
+
+    __m256i ki = _mm256_cvtps_epi32(kf);
+    __m256i exp_bits = _mm256_slli_epi32(_mm256_add_epi32(ki, _mm256_set1_epi32(127)), 23);
+    __m256 res = _mm256_mul_ps(p, _mm256_castsi256_ps(exp_bits));
+
+    __m256 underflow = _mm256_cmp_ps(x, lo, _CMP_LT_OQ);
+    __m256 overflow = _mm256_cmp_ps(x, hi, _CMP_GT_OQ);
+    res = _mm256_andnot_ps(underflow, res);
+    res = _mm256_blendv_ps(res, _mm256_set1_ps(INFINITY), overflow);
+
+    int subnormal = _mm256_movemask_ps(
+        _mm256_and_ps(underflow, _mm256_cmp_ps(x, sub_lo, _CMP_GT_OQ))
+    );
+    if (__builtin_expect(subnormal != 0, 0)) {
+        float vx[8], vr[8];
+        _mm256_storeu_ps(vx, x);
+        _mm256_storeu_ps(vr, res);
+        for (int k = 0; k < 8; k++) {
+            if (subnormal & (1 << k)) {
+                vr[k] = expf(vx[k]);
+            }
+        }
+        res = _mm256_loadu_ps(vr);
+    }
+    return res;
+}
+
+static inline __m256 fast_sigmoid_avx2(__m256 x) {
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 zero = _mm256_setzero_ps();
+    __m256 neg_abs = _mm256_or_ps(x, sign_mask);
+    __m256 e = fast_exp_avx2(neg_abs);
+    __m256 inv = _mm256_div_ps(one, _mm256_add_ps(one, e));
+    __m256 neg_branch = _mm256_mul_ps(e, inv);
+    __m256 is_neg = _mm256_cmp_ps(x, zero, _CMP_LT_OQ);
+    return _mm256_blendv_ps(inv, neg_branch, is_neg);
+}
+
+static inline float sigmoid_scalar(float x) {
+    if (x >= 0.0f) {
+        float e = expf(-x);
+        return 1.0f / (1.0f + e);
+    }
+    float e = expf(x);
+    return e / (1.0f + e);
 }
 
 static inline void flush_f32_to_f64(double *acc, const float *tile, int64_t C) {
@@ -1531,4 +1610,1138 @@ void scalar_prelu_bwd_f32(
         }
         *grad_slope = (float)total;
     }
+}
+
+typedef struct {
+    float *scores;
+    int64_t bq;
+    int64_t L;
+    int64_t q0;
+    int64_t k_min;
+    int64_t window;
+    float scale;
+} AttnSoftmaxFwdArgs;
+
+static void attn_softmax_fwd_worker(int tid, int nw, int64_t r0, int64_t r1, void *arg) {
+    (void)tid;
+    (void)nw;
+    const AttnSoftmaxFwdArgs *a = (const AttnSoftmaxFwdArgs *)arg;
+    const int64_t bq = a->bq;
+    const int64_t L = a->L;
+    const int64_t q0 = a->q0;
+    const int64_t k_min = a->k_min;
+    const int64_t window = a->window;
+    const float scale = a->scale;
+    const __m256 vscale = _mm256_set1_ps(scale);
+
+    for (int64_t idx = r0; idx < r1; idx++) {
+        int64_t r = idx % bq;
+        int64_t qi = q0 + r;
+        int64_t c_lo = qi - window - k_min;
+        if (c_lo < 0) {
+            c_lo = 0;
+        }
+        int64_t c_hi = qi - k_min + 1;
+        if (c_hi > L) {
+            c_hi = L;
+        }
+        float *row = a->scores + idx * L;
+        if (c_lo >= c_hi) {
+            memset(row, 0, (size_t)L * sizeof(float));
+            continue;
+        }
+        if (c_lo > 0) {
+            memset(row, 0, (size_t)c_lo * sizeof(float));
+        }
+        if (c_hi < L) {
+            memset(row + c_hi, 0, (size_t)(L - c_hi) * sizeof(float));
+        }
+
+        int64_t c = c_lo;
+        __m256 vmax = _mm256_set1_ps(-INFINITY);
+        for (; c + 8 <= c_hi; c += 8) {
+            vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(row + c));
+        }
+        float tmp[8];
+        _mm256_storeu_ps(tmp, vmax);
+        float max_raw = -INFINITY;
+        for (int k = 0; k < 8; k++) {
+            if (isnan(tmp[k]) || tmp[k] > max_raw) {
+                max_raw = tmp[k];
+            }
+        }
+        for (; c < c_hi; c++) {
+            float v = row[c];
+            if (isnan(v) || v > max_raw) {
+                max_raw = v;
+            }
+        }
+        if (isinf(max_raw) && max_raw < 0.0f) {
+            memset(row + c_lo, 0, (size_t)(c_hi - c_lo) * sizeof(float));
+            continue;
+        }
+        __m256 vmax_raw = _mm256_set1_ps(max_raw);
+
+        __m256d s_lo = _mm256_setzero_pd();
+        __m256d s_hi = _mm256_setzero_pd();
+        double s_tail = 0.0;
+        c = c_lo;
+        for (; c + 8 <= c_hi; c += 8) {
+            __m256 e = fast_exp_avx2(_mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(row + c), vmax_raw), vscale));
+            _mm256_storeu_ps(row + c, e);
+            s_lo = _mm256_add_pd(s_lo, _mm256_cvtps_pd(_mm256_castps256_ps128(e)));
+            s_hi = _mm256_add_pd(s_hi, _mm256_cvtps_pd(_mm256_extractf128_ps(e, 1)));
+        }
+        for (; c < c_hi; c++) {
+            float e = expf((row[c] - max_raw) * scale);
+            row[c] = e;
+            s_tail += (double)e;
+        }
+        double total = hsum256d(s_lo) + hsum256d(s_hi) + s_tail;
+        float inv_sum = (float)(1.0 / total);
+        __m256 vinv = _mm256_set1_ps(inv_sum);
+
+        c = c_lo;
+        for (; c + 8 <= c_hi; c += 8) {
+            _mm256_storeu_ps(row + c, _mm256_mul_ps(_mm256_loadu_ps(row + c), vinv));
+        }
+        for (; c < c_hi; c++) {
+            row[c] *= inv_sum;
+        }
+    }
+}
+
+void attn_masked_softmax_inplace_f32(
+    float *scores,
+    int64_t BH,
+    int64_t bq,
+    int64_t L,
+    int64_t q0,
+    int64_t k_min,
+    int64_t window,
+    float scale,
+    int num_threads
+) {
+    int64_t N = BH * bq;
+    if (N <= 0 || L <= 0) {
+        return;
+    }
+    AttnSoftmaxFwdArgs args = {scores, bq, L, q0, k_min, window, scale};
+    int nw = choose_workers(N, N * L, num_threads);
+    run_parallel(nw, N, attn_softmax_fwd_worker, &args);
+}
+
+typedef struct {
+    const float *probs;
+    float *d_buf;
+    int64_t bq;
+    int64_t L;
+    int64_t q0;
+    int64_t k_min;
+    int64_t window;
+    float scale;
+} AttnSoftmaxBwdArgs;
+
+static void attn_softmax_bwd_worker(int tid, int nw, int64_t r0, int64_t r1, void *arg) {
+    (void)tid;
+    (void)nw;
+    const AttnSoftmaxBwdArgs *a = (const AttnSoftmaxBwdArgs *)arg;
+    const int64_t bq = a->bq;
+    const int64_t L = a->L;
+    const int64_t q0 = a->q0;
+    const int64_t k_min = a->k_min;
+    const int64_t window = a->window;
+    const float scale = a->scale;
+    const __m256 vscale = _mm256_set1_ps(scale);
+
+    for (int64_t idx = r0; idx < r1; idx++) {
+        int64_t r = idx % bq;
+        int64_t qi = q0 + r;
+        int64_t c_lo = qi - window - k_min;
+        if (c_lo < 0) {
+            c_lo = 0;
+        }
+        int64_t c_hi = qi - k_min + 1;
+        if (c_hi > L) {
+            c_hi = L;
+        }
+        const float *p_row = a->probs + idx * L;
+        float *d_row = a->d_buf + idx * L;
+        if (c_lo >= c_hi) {
+            memset(d_row, 0, (size_t)L * sizeof(float));
+            continue;
+        }
+        if (c_lo > 0) {
+            memset(d_row, 0, (size_t)c_lo * sizeof(float));
+        }
+        if (c_hi < L) {
+            memset(d_row + c_hi, 0, (size_t)(L - c_hi) * sizeof(float));
+        }
+
+        __m256d dot_lo = _mm256_setzero_pd();
+        __m256d dot_hi = _mm256_setzero_pd();
+        double dot_tail = 0.0;
+        int64_t c = c_lo;
+        for (; c + 8 <= c_hi; c += 8) {
+            fmadd_f32_to_f64_pair(_mm256_loadu_ps(p_row + c), _mm256_loadu_ps(d_row + c), &dot_lo, &dot_hi);
+        }
+        for (; c < c_hi; c++) {
+            dot_tail += (double)p_row[c] * (double)d_row[c];
+        }
+        float dot = (float)(hsum256d(dot_lo) + hsum256d(dot_hi) + dot_tail);
+        __m256 vdot = _mm256_set1_ps(dot);
+
+        c = c_lo;
+        for (; c + 8 <= c_hi; c += 8) {
+            __m256 vp = _mm256_loadu_ps(p_row + c);
+            __m256 vd = _mm256_loadu_ps(d_row + c);
+            _mm256_storeu_ps(d_row + c, _mm256_mul_ps(_mm256_mul_ps(vp, _mm256_sub_ps(vd, vdot)), vscale));
+        }
+        for (; c < c_hi; c++) {
+            d_row[c] = p_row[c] * (d_row[c] - dot) * scale;
+        }
+    }
+}
+
+void attn_softmax_bwd_inplace_f32(
+    const float *probs,
+    float *d_buf,
+    int64_t BH,
+    int64_t bq,
+    int64_t L,
+    int64_t q0,
+    int64_t k_min,
+    int64_t window,
+    float scale,
+    int num_threads
+) {
+    int64_t N = BH * bq;
+    if (N <= 0 || L <= 0) {
+        return;
+    }
+    AttnSoftmaxBwdArgs args = {probs, d_buf, bq, L, q0, k_min, window, scale};
+    int nw = choose_workers(N, N * L, num_threads);
+    run_parallel(nw, N, attn_softmax_bwd_worker, &args);
+}
+
+typedef struct {
+    const float *x;
+    const float *x0;
+    float a;
+    float b;
+    float *out;
+} ResidualMixFwdArgs;
+
+static void residual_mix_fwd_worker(int tid, int nw, int64_t i0, int64_t i1, void *arg) {
+    (void)tid;
+    (void)nw;
+    const ResidualMixFwdArgs *p = (const ResidualMixFwdArgs *)arg;
+    const float *x = p->x;
+    const float *x0 = p->x0;
+    float *out = p->out;
+    const float fa = p->a;
+    const float fb = p->b;
+    const __m256 va = _mm256_set1_ps(fa);
+    const __m256 vb = _mm256_set1_ps(fb);
+    int64_t i = i0;
+    for (; i + 16 <= i1; i += 16) {
+        __m256 r0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(x + i),     _mm256_mul_ps(vb, _mm256_loadu_ps(x0 + i)));
+        __m256 r1 = _mm256_fmadd_ps(va, _mm256_loadu_ps(x + i + 8), _mm256_mul_ps(vb, _mm256_loadu_ps(x0 + i + 8)));
+        _mm256_storeu_ps(out + i,     r0);
+        _mm256_storeu_ps(out + i + 8, r1);
+    }
+    for (; i + 8 <= i1; i += 8) {
+        _mm256_storeu_ps(out + i, _mm256_fmadd_ps(va, _mm256_loadu_ps(x + i), _mm256_mul_ps(vb, _mm256_loadu_ps(x0 + i))));
+    }
+    for (; i < i1; i++) {
+        out[i] = fa * x[i] + fb * x0[i];
+    }
+}
+
+void residual_mix_fwd_f32(
+    const float *x,
+    const float *x0,
+    float a,
+    float b,
+    float *out,
+    int64_t N,
+    int num_threads
+) {
+    if (N <= 0) {
+        return;
+    }
+    ResidualMixFwdArgs args = {x, x0, a, b, out};
+    int nw = choose_workers(N / 1024 + 1, N, num_threads);
+    run_parallel(nw, N, residual_mix_fwd_worker, &args);
+}
+
+typedef struct {
+    const float *x;
+    const float *x0;
+    const float *go;
+    float a;
+    float b;
+    float *gx;
+    float *gx0;
+    double *da_partials;
+    double *db_partials;
+} ResidualMixBwdArgs;
+
+static void residual_mix_bwd_worker(int tid, int nw, int64_t i0, int64_t i1, void *arg) {
+    (void)nw;
+    const ResidualMixBwdArgs *p = (const ResidualMixBwdArgs *)arg;
+    const float *x = p->x;
+    const float *x0 = p->x0;
+    const float *go = p->go;
+    float *gx = p->gx;
+    float *gx0 = p->gx0;
+    const float fa = p->a;
+    const float fb = p->b;
+    const __m256 va = _mm256_set1_ps(fa);
+    const __m256 vb = _mm256_set1_ps(fb);
+    const int want_x = gx != NULL;
+    const int want_x0 = gx0 != NULL;
+    const int want_a = p->da_partials != NULL;
+    const int want_b = p->db_partials != NULL;
+
+    __m256d da_lo = _mm256_setzero_pd(), da_hi = _mm256_setzero_pd();
+    __m256d db_lo = _mm256_setzero_pd(), db_hi = _mm256_setzero_pd();
+    double da_tail = 0.0, db_tail = 0.0;
+    int64_t i = i0;
+
+    if (want_x && want_x0 && want_a && want_b) {
+        for (; i + 16 <= i1; i += 16) {
+            __m256 g0 = _mm256_loadu_ps(go + i);
+            __m256 g1 = _mm256_loadu_ps(go + i + 8);
+            _mm256_storeu_ps(gx + i,      _mm256_mul_ps(va, g0));
+            _mm256_storeu_ps(gx + i + 8,  _mm256_mul_ps(va, g1));
+            _mm256_storeu_ps(gx0 + i,     _mm256_mul_ps(vb, g0));
+            _mm256_storeu_ps(gx0 + i + 8, _mm256_mul_ps(vb, g1));
+            fmadd_f32_to_f64_pair(g0, _mm256_loadu_ps(x + i),      &da_lo, &da_hi);
+            fmadd_f32_to_f64_pair(g1, _mm256_loadu_ps(x + i + 8),  &da_lo, &da_hi);
+            fmadd_f32_to_f64_pair(g0, _mm256_loadu_ps(x0 + i),     &db_lo, &db_hi);
+            fmadd_f32_to_f64_pair(g1, _mm256_loadu_ps(x0 + i + 8), &db_lo, &db_hi);
+        }
+    }
+    for (; i + 8 <= i1; i += 8) {
+        __m256 vg = _mm256_loadu_ps(go + i);
+        if (want_x) {
+            _mm256_storeu_ps(gx + i, _mm256_mul_ps(va, vg));
+        }
+        if (want_x0) {
+            _mm256_storeu_ps(gx0 + i, _mm256_mul_ps(vb, vg));
+        }
+        if (want_a) {
+            fmadd_f32_to_f64_pair(vg, _mm256_loadu_ps(x + i), &da_lo, &da_hi);
+        }
+        if (want_b) {
+            fmadd_f32_to_f64_pair(vg, _mm256_loadu_ps(x0 + i), &db_lo, &db_hi);
+        }
+    }
+    for (; i < i1; i++) {
+        float fg = go[i];
+        if (want_x) {
+            gx[i] = fa * fg;
+        }
+        if (want_x0) {
+            gx0[i] = fb * fg;
+        }
+        if (want_a) {
+            da_tail += (double)fg * (double)x[i];
+        }
+        if (want_b) {
+            db_tail += (double)fg * (double)x0[i];
+        }
+    }
+    if (want_a) {
+        p->da_partials[tid] = hsum256d(da_lo) + hsum256d(da_hi) + da_tail;
+    }
+    if (want_b) {
+        p->db_partials[tid] = hsum256d(db_lo) + hsum256d(db_hi) + db_tail;
+    }
+}
+
+void residual_mix_bwd_f32(
+    const float *x,
+    const float *x0,
+    const float *go,
+    float a,
+    float b,
+    float *gx,
+    float *gx0,
+    float *ga,
+    float *gb,
+    int64_t N,
+    int num_threads
+) {
+    if (N <= 0) {
+        if (ga) {
+            *ga = 0.0f;
+        }
+        if (gb) {
+            *gb = 0.0f;
+        }
+        return;
+    }
+    if (!gx && !gx0 && !ga && !gb) {
+        return;
+    }
+    int nw = choose_workers(N / 1024 + 1, N, num_threads);
+    double da_stack[MAX_WORKERS] = {0};
+    double db_stack[MAX_WORKERS] = {0};
+    ResidualMixBwdArgs args = {
+        x, x0, go, a, b, gx, gx0,
+        ga ? da_stack : NULL,
+        gb ? db_stack : NULL,
+    };
+    run_parallel(nw, N, residual_mix_bwd_worker, &args);
+    if (ga) {
+        double total = 0.0;
+        for (int t = 0; t < nw; t++) {
+            total += da_stack[t];
+        }
+        *ga = (float)total;
+    }
+    if (gb) {
+        double total = 0.0;
+        for (int t = 0; t < nw; t++) {
+            total += db_stack[t];
+        }
+        *gb = (float)total;
+    }
+}
+
+typedef struct {
+    const float *x;
+    float *out;
+    float *inv_rms;
+    int64_t C;
+    float eps;
+} RmsNormFwdArgs;
+
+static void rms_norm_fwd_worker(int tid, int nw, int64_t n0, int64_t n1, void *arg) {
+    (void)tid;
+    (void)nw;
+    const RmsNormFwdArgs *a = (const RmsNormFwdArgs *)arg;
+    const int64_t C = a->C;
+    const double inv_c = 1.0 / (double)C;
+    const double eps = (double)a->eps;
+    float *inv_out = a->inv_rms;
+
+    for (int64_t n = n0; n < n1; n++) {
+        const float *xr = a->x + n * C;
+        float *orow = a->out + n * C;
+        __m256d s_lo = _mm256_setzero_pd(), s_hi = _mm256_setzero_pd();
+        double s_tail = 0.0;
+        int64_t c = 0;
+        for (; c + 8 <= C; c += 8) {
+            __m256 vx = _mm256_loadu_ps(xr + c);
+            fmadd_f32_to_f64_pair(vx, vx, &s_lo, &s_hi);
+        }
+        for (; c < C; c++) {
+            double v = (double)xr[c];
+            s_tail += v * v;
+        }
+        double sum_sq = hsum256d(s_lo) + hsum256d(s_hi) + s_tail;
+        float inv = (float)(1.0 / sqrt(sum_sq * inv_c + eps));
+        if (inv_out) {
+            inv_out[n] = inv;
+        }
+        __m256 vinv = _mm256_set1_ps(inv);
+        c = 0;
+        for (; c + 16 <= C; c += 16) {
+            _mm256_storeu_ps(orow + c,     _mm256_mul_ps(_mm256_loadu_ps(xr + c),     vinv));
+            _mm256_storeu_ps(orow + c + 8, _mm256_mul_ps(_mm256_loadu_ps(xr + c + 8), vinv));
+        }
+        for (; c + 8 <= C; c += 8) {
+            _mm256_storeu_ps(orow + c, _mm256_mul_ps(_mm256_loadu_ps(xr + c), vinv));
+        }
+        for (; c < C; c++) {
+            orow[c] = xr[c] * inv;
+        }
+    }
+}
+
+void rms_norm_fwd_f32(
+    const float *x,
+    float *out,
+    float *inv_rms,
+    int64_t N,
+    int64_t C,
+    float eps,
+    int num_threads
+) {
+    if (N <= 0 || C <= 0) {
+        return;
+    }
+    RmsNormFwdArgs args = {x, out, inv_rms, C, eps};
+    int nw = choose_workers(N, N * C, num_threads);
+    run_parallel(nw, N, rms_norm_fwd_worker, &args);
+}
+
+typedef struct {
+    const float *x;
+    const float *inv_rms;
+    const float *go;
+    float *gx;
+    int64_t C;
+} RmsNormBwdArgs;
+
+static void rms_norm_bwd_worker(int tid, int nw, int64_t n0, int64_t n1, void *arg) {
+    (void)tid;
+    (void)nw;
+    const RmsNormBwdArgs *a = (const RmsNormBwdArgs *)arg;
+    const int64_t C = a->C;
+    const double inv_c = 1.0 / (double)C;
+
+    for (int64_t n = n0; n < n1; n++) {
+        const float *xr = a->x + n * C;
+        const float *gor = a->go + n * C;
+        float *gxr = a->gx + n * C;
+        __m256d d_lo = _mm256_setzero_pd(), d_hi = _mm256_setzero_pd();
+        double d_tail = 0.0;
+        int64_t c = 0;
+        for (; c + 8 <= C; c += 8) {
+            fmadd_f32_to_f64_pair(_mm256_loadu_ps(gor + c), _mm256_loadu_ps(xr + c), &d_lo, &d_hi);
+        }
+        for (; c < C; c++) {
+            d_tail += (double)gor[c] * (double)xr[c];
+        }
+        double dot = hsum256d(d_lo) + hsum256d(d_hi) + d_tail;
+        double inv = (double)a->inv_rms[n];
+        float invf = (float)inv;
+        float coeff = (float)(-(inv * inv * inv) * dot * inv_c);
+        __m256 vinv = _mm256_set1_ps(invf);
+        __m256 vcoeff = _mm256_set1_ps(coeff);
+        c = 0;
+        for (; c + 16 <= C; c += 16) {
+            __m256 g0 = _mm256_fmadd_ps(vcoeff, _mm256_loadu_ps(xr + c),     _mm256_mul_ps(vinv, _mm256_loadu_ps(gor + c)));
+            __m256 g1 = _mm256_fmadd_ps(vcoeff, _mm256_loadu_ps(xr + c + 8), _mm256_mul_ps(vinv, _mm256_loadu_ps(gor + c + 8)));
+            _mm256_storeu_ps(gxr + c,     g0);
+            _mm256_storeu_ps(gxr + c + 8, g1);
+        }
+        for (; c + 8 <= C; c += 8) {
+            _mm256_storeu_ps(gxr + c, _mm256_fmadd_ps(vcoeff, _mm256_loadu_ps(xr + c), _mm256_mul_ps(vinv, _mm256_loadu_ps(gor + c))));
+        }
+        for (; c < C; c++) {
+            gxr[c] = invf * gor[c] + coeff * xr[c];
+        }
+    }
+}
+
+void rms_norm_bwd_f32(
+    const float *x,
+    const float *inv_rms,
+    const float *go,
+    float *gx,
+    int64_t N,
+    int64_t C,
+    int num_threads
+) {
+    if (N <= 0 || C <= 0) {
+        return;
+    }
+    RmsNormBwdArgs args = {x, inv_rms, go, gx, C};
+    int nw = choose_workers(N, N * C, num_threads);
+    run_parallel(nw, N, rms_norm_bwd_worker, &args);
+}
+
+typedef struct {
+    const float *x;
+    const float *cos_tab;
+    const float *sin_tab;
+    float *out;
+    float *inv_rms;
+    float *scratch;
+    int64_t T;
+    int64_t H;
+    int64_t d;
+    float eps;
+} RopeRmsFwdArgs;
+
+static void rope_rms_fwd_worker(int tid, int nw, int64_t n0, int64_t n1, void *arg) {
+    (void)nw;
+    const RopeRmsFwdArgs *a = (const RopeRmsFwdArgs *)arg;
+    const int64_t T = a->T;
+    const int64_t H = a->H;
+    const int64_t d = a->d;
+    const int64_t D = 2 * d;
+    const double inv_D = 1.0 / (double)D;
+    const double eps = (double)a->eps;
+    float *r1_buf = a->scratch + (int64_t)tid * D;
+    float *r2_buf = r1_buf + d;
+    float *inv_out = a->inv_rms;
+
+    for (int64_t n = n0; n < n1; n++) {
+        int64_t t = (n / H) % T;
+        const float *cr = a->cos_tab + t * d;
+        const float *sr = a->sin_tab + t * d;
+        const float *x1 = a->x + n * D;
+        const float *x2 = x1 + d;
+        float *o1 = a->out + n * D;
+        float *o2 = o1 + d;
+
+        __m256d s_lo = _mm256_setzero_pd(), s_hi = _mm256_setzero_pd();
+        double s_tail = 0.0;
+        int64_t k = 0;
+        for (; k + 8 <= d; k += 8) {
+            __m256 vx1 = _mm256_loadu_ps(x1 + k);
+            __m256 vx2 = _mm256_loadu_ps(x2 + k);
+            __m256 vc = _mm256_loadu_ps(cr + k);
+            __m256 vs = _mm256_loadu_ps(sr + k);
+            __m256 vr1 = _mm256_fmadd_ps(vx1, vc, _mm256_mul_ps(vx2, vs));
+            __m256 vr2 = _mm256_fnmadd_ps(vx1, vs, _mm256_mul_ps(vx2, vc));
+            _mm256_storeu_ps(r1_buf + k, vr1);
+            _mm256_storeu_ps(r2_buf + k, vr2);
+            fmadd_f32_to_f64_pair(vr1, vr1, &s_lo, &s_hi);
+            fmadd_f32_to_f64_pair(vr2, vr2, &s_lo, &s_hi);
+        }
+        for (; k < d; k++) {
+            float fr1 = x1[k] * cr[k] + x2[k] * sr[k];
+            float fr2 = -x1[k] * sr[k] + x2[k] * cr[k];
+            r1_buf[k] = fr1;
+            r2_buf[k] = fr2;
+            s_tail += (double)fr1 * (double)fr1 + (double)fr2 * (double)fr2;
+        }
+        double sum_sq = hsum256d(s_lo) + hsum256d(s_hi) + s_tail;
+        float inv = (float)(1.0 / sqrt(sum_sq * inv_D + eps));
+        if (inv_out) {
+            inv_out[n] = inv;
+        }
+        __m256 vinv = _mm256_set1_ps(inv);
+        k = 0;
+        for (; k + 8 <= d; k += 8) {
+            _mm256_storeu_ps(o1 + k, _mm256_mul_ps(_mm256_loadu_ps(r1_buf + k), vinv));
+            _mm256_storeu_ps(o2 + k, _mm256_mul_ps(_mm256_loadu_ps(r2_buf + k), vinv));
+        }
+        for (; k < d; k++) {
+            o1[k] = r1_buf[k] * inv;
+            o2[k] = r2_buf[k] * inv;
+        }
+    }
+}
+
+int rope_rms_norm_fwd_f32(
+    const float *x,
+    const float *cos_tab,
+    const float *sin_tab,
+    float *out,
+    float *inv_rms,
+    int64_t B,
+    int64_t T,
+    int64_t H,
+    int64_t d,
+    float eps,
+    int num_threads
+) {
+    int64_t N = B * T * H;
+    if (N <= 0 || d <= 0) {
+        return OPS_OK;
+    }
+    int64_t D = 2 * d;
+    int nw = choose_workers(N, N * D, num_threads);
+    float stack_buf[4096];
+    float *scratch = stack_buf;
+    if ((int64_t)nw * D > 4096) {
+        scratch = (float *)malloc((size_t)((int64_t)nw * D) * sizeof(float));
+        if (!scratch) {
+            return OPS_ERR_NOMEM;
+        }
+    }
+    RopeRmsFwdArgs args = {x, cos_tab, sin_tab, out, inv_rms, scratch, T, H, d, eps};
+    run_parallel(nw, N, rope_rms_fwd_worker, &args);
+    if (scratch != stack_buf) {
+        free(scratch);
+    }
+    return OPS_OK;
+}
+
+typedef struct {
+    const float *x;
+    const float *cos_tab;
+    const float *sin_tab;
+    const float *inv_rms;
+    const float *go;
+    float *gx;
+    float *scratch;
+    int64_t T;
+    int64_t H;
+    int64_t d;
+} RopeRmsBwdArgs;
+
+static void rope_rms_bwd_worker(int tid, int nw, int64_t n0, int64_t n1, void *arg) {
+    (void)nw;
+    const RopeRmsBwdArgs *a = (const RopeRmsBwdArgs *)arg;
+    const int64_t T = a->T;
+    const int64_t H = a->H;
+    const int64_t d = a->d;
+    const int64_t D = 2 * d;
+    const double inv_D = 1.0 / (double)D;
+    float *r1_buf = a->scratch + (int64_t)tid * D;
+    float *r2_buf = r1_buf + d;
+
+    for (int64_t n = n0; n < n1; n++) {
+        int64_t t = (n / H) % T;
+        const float *cr = a->cos_tab + t * d;
+        const float *sr = a->sin_tab + t * d;
+        const float *x1 = a->x + n * D;
+        const float *x2 = x1 + d;
+        const float *go1 = a->go + n * D;
+        const float *go2 = go1 + d;
+        float *gx1 = a->gx + n * D;
+        float *gx2 = gx1 + d;
+
+        __m256d d_lo = _mm256_setzero_pd(), d_hi = _mm256_setzero_pd();
+        double d_tail = 0.0;
+        int64_t k = 0;
+        for (; k + 8 <= d; k += 8) {
+            __m256 vx1 = _mm256_loadu_ps(x1 + k);
+            __m256 vx2 = _mm256_loadu_ps(x2 + k);
+            __m256 vc = _mm256_loadu_ps(cr + k);
+            __m256 vs = _mm256_loadu_ps(sr + k);
+            __m256 vr1 = _mm256_fmadd_ps(vx1, vc, _mm256_mul_ps(vx2, vs));
+            __m256 vr2 = _mm256_fnmadd_ps(vx1, vs, _mm256_mul_ps(vx2, vc));
+            _mm256_storeu_ps(r1_buf + k, vr1);
+            _mm256_storeu_ps(r2_buf + k, vr2);
+            fmadd_f32_to_f64_pair(_mm256_loadu_ps(go1 + k), vr1, &d_lo, &d_hi);
+            fmadd_f32_to_f64_pair(_mm256_loadu_ps(go2 + k), vr2, &d_lo, &d_hi);
+        }
+        for (; k < d; k++) {
+            float fr1 = x1[k] * cr[k] + x2[k] * sr[k];
+            float fr2 = -x1[k] * sr[k] + x2[k] * cr[k];
+            r1_buf[k] = fr1;
+            r2_buf[k] = fr2;
+            d_tail += (double)go1[k] * (double)fr1 + (double)go2[k] * (double)fr2;
+        }
+        double dot = hsum256d(d_lo) + hsum256d(d_hi) + d_tail;
+        double inv = (double)a->inv_rms[n];
+        float invf = (float)inv;
+        float coeff = (float)(-(inv * inv * inv) * dot * inv_D);
+        __m256 vinv = _mm256_set1_ps(invf);
+        __m256 vcoeff = _mm256_set1_ps(coeff);
+
+        k = 0;
+        for (; k + 8 <= d; k += 8) {
+            __m256 dr1 = _mm256_fmadd_ps(vcoeff, _mm256_loadu_ps(r1_buf + k), _mm256_mul_ps(vinv, _mm256_loadu_ps(go1 + k)));
+            __m256 dr2 = _mm256_fmadd_ps(vcoeff, _mm256_loadu_ps(r2_buf + k), _mm256_mul_ps(vinv, _mm256_loadu_ps(go2 + k)));
+            __m256 vc = _mm256_loadu_ps(cr + k);
+            __m256 vs = _mm256_loadu_ps(sr + k);
+            _mm256_storeu_ps(gx1 + k, _mm256_fnmadd_ps(dr2, vs, _mm256_mul_ps(dr1, vc)));
+            _mm256_storeu_ps(gx2 + k, _mm256_fmadd_ps(dr1, vs, _mm256_mul_ps(dr2, vc)));
+        }
+        for (; k < d; k++) {
+            float fdr1 = invf * go1[k] + coeff * r1_buf[k];
+            float fdr2 = invf * go2[k] + coeff * r2_buf[k];
+            gx1[k] = fdr1 * cr[k] - fdr2 * sr[k];
+            gx2[k] = fdr1 * sr[k] + fdr2 * cr[k];
+        }
+    }
+}
+
+int rope_rms_norm_bwd_f32(
+    const float *x,
+    const float *cos_tab,
+    const float *sin_tab,
+    const float *inv_rms,
+    const float *go,
+    float *gx,
+    int64_t B,
+    int64_t T,
+    int64_t H,
+    int64_t d,
+    int num_threads
+) {
+    int64_t N = B * T * H;
+    if (N <= 0 || d <= 0) {
+        return OPS_OK;
+    }
+    int64_t D = 2 * d;
+    int nw = choose_workers(N, N * D, num_threads);
+    float stack_buf[4096];
+    float *scratch = stack_buf;
+    if ((int64_t)nw * D > 4096) {
+        scratch = (float *)malloc((size_t)((int64_t)nw * D) * sizeof(float));
+        if (!scratch) {
+            return OPS_ERR_NOMEM;
+        }
+    }
+    RopeRmsBwdArgs args = {x, cos_tab, sin_tab, inv_rms, go, gx, scratch, T, H, d};
+    run_parallel(nw, N, rope_rms_bwd_worker, &args);
+    if (scratch != stack_buf) {
+        free(scratch);
+    }
+    return OPS_OK;
+}
+
+typedef struct {
+    const float *fc;
+    float *out;
+    float *inv_rms;
+    float *scratch;
+    int64_t H;
+    float eps;
+} SwigluRmsFwdArgs;
+
+static void swiglu_rms_fwd_worker(int tid, int nw, int64_t n0, int64_t n1, void *arg) {
+    (void)nw;
+    const SwigluRmsFwdArgs *a = (const SwigluRmsFwdArgs *)arg;
+    const int64_t H = a->H;
+    const int64_t H2 = 2 * H;
+    const double inv_H = 1.0 / (double)H;
+    const double eps = (double)a->eps;
+    float *hbuf = a->scratch + (int64_t)tid * H;
+    float *inv_out = a->inv_rms;
+
+    for (int64_t n = n0; n < n1; n++) {
+        const float *gate = a->fc + n * H2;
+        const float *val = gate + H;
+        float *orow = a->out + n * H;
+
+        __m256d s_lo = _mm256_setzero_pd(), s_hi = _mm256_setzero_pd();
+        double s_tail = 0.0;
+        int64_t c = 0;
+        for (; c + 8 <= H; c += 8) {
+            __m256 vg = _mm256_loadu_ps(gate + c);
+            __m256 vv = _mm256_loadu_ps(val + c);
+            __m256 vsig = fast_sigmoid_avx2(vg);
+            __m256 vh = _mm256_mul_ps(_mm256_mul_ps(vg, vsig), vv);
+            _mm256_storeu_ps(hbuf + c, vh);
+            fmadd_f32_to_f64_pair(vh, vh, &s_lo, &s_hi);
+        }
+        for (; c < H; c++) {
+            float fh = (gate[c] * sigmoid_scalar(gate[c])) * val[c];
+            hbuf[c] = fh;
+            s_tail += (double)fh * (double)fh;
+        }
+        double sum_sq = hsum256d(s_lo) + hsum256d(s_hi) + s_tail;
+        float inv = (float)(1.0 / sqrt(sum_sq * inv_H + eps));
+        if (inv_out) {
+            inv_out[n] = inv;
+        }
+        __m256 vinv = _mm256_set1_ps(inv);
+        c = 0;
+        for (; c + 8 <= H; c += 8) {
+            _mm256_storeu_ps(orow + c, _mm256_mul_ps(_mm256_loadu_ps(hbuf + c), vinv));
+        }
+        for (; c < H; c++) {
+            orow[c] = hbuf[c] * inv;
+        }
+    }
+}
+
+int swiglu_rms_norm_fwd_f32(
+    const float *fc,
+    float *out,
+    float *inv_rms,
+    int64_t N,
+    int64_t H,
+    float eps,
+    int num_threads
+) {
+    if (N <= 0 || H <= 0) {
+        return OPS_OK;
+    }
+    int nw = choose_workers(N, N * 2 * H, num_threads);
+    float stack_buf[4096];
+    float *scratch = stack_buf;
+    if ((int64_t)nw * H > 4096) {
+        scratch = (float *)malloc((size_t)((int64_t)nw * H) * sizeof(float));
+        if (!scratch) {
+            return OPS_ERR_NOMEM;
+        }
+    }
+    SwigluRmsFwdArgs args = {fc, out, inv_rms, scratch, H, eps};
+    run_parallel(nw, N, swiglu_rms_fwd_worker, &args);
+    if (scratch != stack_buf) {
+        free(scratch);
+    }
+    return OPS_OK;
+}
+
+typedef struct {
+    const float *fc;
+    const float *inv_rms;
+    const float *go;
+    float *grad_fc;
+    float *scratch;
+    int64_t H;
+} SwigluRmsBwdArgs;
+
+static void swiglu_rms_bwd_worker(int tid, int nw, int64_t n0, int64_t n1, void *arg) {
+    (void)nw;
+    const SwigluRmsBwdArgs *a = (const SwigluRmsBwdArgs *)arg;
+    const int64_t H = a->H;
+    const int64_t H2 = 2 * H;
+    const double inv_H = 1.0 / (double)H;
+    const __m256 one = _mm256_set1_ps(1.0f);
+    float *sig_buf = a->scratch + (int64_t)tid * H2;
+    float *h_buf = sig_buf + H;
+
+    for (int64_t n = n0; n < n1; n++) {
+        const float *gate = a->fc + n * H2;
+        const float *val = gate + H;
+        const float *gor = a->go + n * H;
+        float *dgate = a->grad_fc + n * H2;
+        float *dval = dgate + H;
+
+        __m256d d_lo = _mm256_setzero_pd(), d_hi = _mm256_setzero_pd();
+        double d_tail = 0.0;
+        int64_t c = 0;
+        for (; c + 8 <= H; c += 8) {
+            __m256 vg = _mm256_loadu_ps(gate + c);
+            __m256 vv = _mm256_loadu_ps(val + c);
+            __m256 vsig = fast_sigmoid_avx2(vg);
+            __m256 vh = _mm256_mul_ps(_mm256_mul_ps(vg, vsig), vv);
+            _mm256_storeu_ps(sig_buf + c, vsig);
+            _mm256_storeu_ps(h_buf + c, vh);
+            fmadd_f32_to_f64_pair(_mm256_loadu_ps(gor + c), vh, &d_lo, &d_hi);
+        }
+        for (; c < H; c++) {
+            float fsig = sigmoid_scalar(gate[c]);
+            float fh = (gate[c] * fsig) * val[c];
+            sig_buf[c] = fsig;
+            h_buf[c] = fh;
+            d_tail += (double)gor[c] * (double)fh;
+        }
+        double dot = hsum256d(d_lo) + hsum256d(d_hi) + d_tail;
+        double inv = (double)a->inv_rms[n];
+        float invf = (float)inv;
+        float coeff = (float)(-(inv * inv * inv) * dot * inv_H);
+        __m256 vinv = _mm256_set1_ps(invf);
+        __m256 vcoeff = _mm256_set1_ps(coeff);
+
+        c = 0;
+        for (; c + 8 <= H; c += 8) {
+            __m256 vg = _mm256_loadu_ps(gate + c);
+            __m256 vv = _mm256_loadu_ps(val + c);
+            __m256 vsig = _mm256_loadu_ps(sig_buf + c);
+            __m256 vsilu = _mm256_mul_ps(vg, vsig);
+            __m256 vdh = _mm256_fmadd_ps(vcoeff, _mm256_loadu_ps(h_buf + c), _mm256_mul_ps(vinv, _mm256_loadu_ps(gor + c)));
+            __m256 vdsilu = _mm256_fmadd_ps(vsilu, _mm256_sub_ps(one, vsig), vsig);
+            _mm256_storeu_ps(dgate + c, _mm256_mul_ps(_mm256_mul_ps(vdh, vv), vdsilu));
+            _mm256_storeu_ps(dval + c, _mm256_mul_ps(vdh, vsilu));
+        }
+        for (; c < H; c++) {
+            float fg = gate[c];
+            float fsig = sig_buf[c];
+            float fsilu = fg * fsig;
+            float fdh = invf * gor[c] + coeff * h_buf[c];
+            dgate[c] = fdh * val[c] * (fsig + fsilu * (1.0f - fsig));
+            dval[c] = fdh * fsilu;
+        }
+    }
+}
+
+int swiglu_rms_norm_bwd_f32(
+    const float *fc,
+    const float *inv_rms,
+    const float *go,
+    float *grad_fc,
+    int64_t N,
+    int64_t H,
+    int num_threads
+) {
+    if (N <= 0 || H <= 0) {
+        return OPS_OK;
+    }
+    int nw = choose_workers(N, N * 2 * H, num_threads);
+    float stack_buf[4096];
+    float *scratch = stack_buf;
+    if ((int64_t)nw * 2 * H > 4096) {
+        scratch = (float *)malloc((size_t)((int64_t)nw * 2 * H) * sizeof(float));
+        if (!scratch) {
+            return OPS_ERR_NOMEM;
+        }
+    }
+    SwigluRmsBwdArgs args = {fc, inv_rms, go, grad_fc, scratch, H};
+    run_parallel(nw, N, swiglu_rms_bwd_worker, &args);
+    if (scratch != stack_buf) {
+        free(scratch);
+    }
+    return OPS_OK;
+}
+
+static inline void matvec_4rows_avx2(const float *W, const float *x, float *out, int64_t M, int64_t C) {
+    int64_t m = 0;
+    for (; m + 4 <= M; m += 4) {
+        const float *w0 = W + (m + 0) * C;
+        const float *w1 = W + (m + 1) * C;
+        const float *w2 = W + (m + 2) * C;
+        const float *w3 = W + (m + 3) * C;
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps();
+        __m256 a3 = _mm256_setzero_ps();
+        int64_t c = 0;
+        for (; c + 8 <= C; c += 8) {
+            __m256 vx = _mm256_loadu_ps(x + c);
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + c), vx, a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(w1 + c), vx, a1);
+            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(w2 + c), vx, a2);
+            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(w3 + c), vx, a3);
+        }
+        double s0 = hsum256_to_double(a0);
+        double s1 = hsum256_to_double(a1);
+        double s2 = hsum256_to_double(a2);
+        double s3 = hsum256_to_double(a3);
+        for (; c < C; c++) {
+            double vx = (double)x[c];
+            s0 += (double)w0[c] * vx;
+            s1 += (double)w1[c] * vx;
+            s2 += (double)w2[c] * vx;
+            s3 += (double)w3[c] * vx;
+        }
+        out[m + 0] = (float)s0;
+        out[m + 1] = (float)s1;
+        out[m + 2] = (float)s2;
+        out[m + 3] = (float)s3;
+    }
+    for (; m < M; m++) {
+        const float *wm = W + m * C;
+        __m256 acc = _mm256_setzero_ps();
+        int64_t c = 0;
+        for (; c + 8 <= C; c += 8) {
+            acc = _mm256_fmadd_ps(_mm256_loadu_ps(wm + c), _mm256_loadu_ps(x + c), acc);
+        }
+        double s = hsum256_to_double(acc);
+        for (; c < C; c++) {
+            s += (double)wm[c] * (double)x[c];
+        }
+        out[m] = (float)s;
+    }
+}
+
+typedef struct {
+    const float *x;
+    const float *root_logp;
+    const float *const *tail_weights;
+    float *out;
+    int64_t M;
+    int64_t C;
+    float slope;
+    int has_slope;
+} HierFullArgs;
+
+static void hier_full_worker(int tid, int nw, int64_t g0, int64_t g1, void *arg) {
+    (void)tid;
+    (void)nw;
+    const HierFullArgs *a = (const HierFullArgs *)arg;
+    const float *x = a->x;
+    const int64_t M = a->M;
+    const int64_t C = a->C;
+    const float slope = a->slope;
+    const int has_slope = a->has_slope;
+    const __m256 vslope = _mm256_set1_ps(slope);
+    const __m256 zero = _mm256_setzero_ps();
+
+    for (int64_t g = g0; g < g1; g++) {
+        float *dst = a->out + g * M;
+        matvec_4rows_avx2(a->tail_weights[g], x, dst, M, C);
+
+        __m256 vmax = _mm256_set1_ps(-INFINITY);
+        int64_t m = 0;
+        if (has_slope) {
+            for (; m + 8 <= M; m += 8) {
+                __m256 v = _mm256_loadu_ps(dst + m);
+                __m256 mask = _mm256_cmp_ps(v, zero, _CMP_GT_OQ);
+                v = _mm256_blendv_ps(_mm256_mul_ps(v, vslope), v, mask);
+                _mm256_storeu_ps(dst + m, v);
+                vmax = _mm256_max_ps(vmax, v);
+            }
+        } else {
+            for (; m + 8 <= M; m += 8) {
+                vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(dst + m));
+            }
+        }
+        float tmp[8];
+        _mm256_storeu_ps(tmp, vmax);
+        float max_v = -INFINITY;
+        for (int k = 0; k < 8; k++) {
+            if (isnan(tmp[k]) || tmp[k] > max_v) {
+                max_v = tmp[k];
+            }
+        }
+        for (; m < M; m++) {
+            float v = dst[m];
+            if (has_slope && !(v > 0.0f)) {
+                v *= slope;
+                dst[m] = v;
+            }
+            if (isnan(v) || v > max_v) {
+                max_v = v;
+            }
+        }
+
+        __m256 vm = _mm256_set1_ps(max_v);
+        __m256d s_lo = _mm256_setzero_pd(), s_hi = _mm256_setzero_pd();
+        double s_tail = 0.0;
+        m = 0;
+        for (; m + 8 <= M; m += 8) {
+            __m256 e = fast_exp_avx2(_mm256_sub_ps(_mm256_loadu_ps(dst + m), vm));
+            s_lo = _mm256_add_pd(s_lo, _mm256_cvtps_pd(_mm256_castps256_ps128(e)));
+            s_hi = _mm256_add_pd(s_hi, _mm256_cvtps_pd(_mm256_extractf128_ps(e, 1)));
+        }
+        for (; m < M; m++) {
+            s_tail += (double)expf(dst[m] - max_v);
+        }
+        double log_sum = log(hsum256d(s_lo) + hsum256d(s_hi) + s_tail);
+        float shift = (float)((double)a->root_logp[g] - log_sum);
+        __m256 vshift = _mm256_set1_ps(shift);
+        m = 0;
+        for (; m + 8 <= M; m += 8) {
+            _mm256_storeu_ps(dst + m, _mm256_add_ps(_mm256_sub_ps(_mm256_loadu_ps(dst + m), vm), vshift));
+        }
+        for (; m < M; m++) {
+            dst[m] = (dst[m] - max_v) + shift;
+        }
+    }
+}
+
+int hierarchical_full_logprobs_f32(
+    const float *x,
+    const float *router_logits,
+    const float *const *tail_weights,
+    int64_t G,
+    int64_t M,
+    int64_t C,
+    float slope,
+    int has_slope,
+    float *out,
+    int num_threads
+) {
+    if (G <= 0 || M <= 0 || C <= 0) {
+        return OPS_OK;
+    }
+    float root_stack[256];
+    float *root_logp = root_stack;
+    if (G > 256) {
+        root_logp = (float *)malloc((size_t)G * sizeof(float));
+        if (!root_logp) {
+            return OPS_ERR_NOMEM;
+        }
+    }
+    float max_r = -INFINITY;
+    for (int64_t g = 0; g < G; g++) {
+        float v = router_logits[g];
+        if (isnan(v) || v > max_r) {
+            max_r = v;
+        }
+    }
+    double sum_r = 0.0;
+    for (int64_t g = 0; g < G; g++) {
+        sum_r += exp((double)router_logits[g] - (double)max_r);
+    }
+    double log_sum_r = log(sum_r);
+    for (int64_t g = 0; g < G; g++) {
+        root_logp[g] = (float)(((double)router_logits[g] - (double)max_r) - log_sum_r);
+    }
+
+    HierFullArgs args = {x, root_logp, tail_weights, out, M, C, slope, has_slope};
+    int nw = choose_workers(G, G * M * C, num_threads);
+    run_parallel(nw, G, hier_full_worker, &args);
+
+    if (root_logp != root_stack) {
+        free(root_logp);
+    }
+    return OPS_OK;
 }

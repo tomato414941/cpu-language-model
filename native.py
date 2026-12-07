@@ -32,7 +32,10 @@ _native.ngram_distributions.argtypes = [_pointer, _int64, _int, _pointer, _int, 
 
 
 def _tokens(x):
-    return x.detach().contiguous().to(torch.int64)
+    x = x.detach()
+    if x.is_neg():
+        x = x.resolve_neg()
+    return x.contiguous().to(torch.int64)
 
 
 def ngram_update(tables, buckets, orders, unigram, x, y, bos):
@@ -167,16 +170,33 @@ def _count_lookup_raw_kernel():
     return fn
 
 
+@cache
+def _count_lookup_last_kernels():
+    try:
+        scaled = _native.count_lookup_last
+        raw = _native.count_lookup_raw_last
+    except (AttributeError, OSError):
+        return None
+    scaled.argtypes = _COUNT_LOOKUP_ARGTYPES
+    scaled.restype = None
+    raw.argtypes = _COUNT_LOOKUP_ARGTYPES
+    raw.restype = None
+    return scaled, raw
+
+
 def _data_ptr(array):
     return array.data_ptr() if isinstance(array, torch.Tensor) else array.ctypes.data
 
 
-def _run_count_lookup(kernel, idx, bos, k, keys, tokens, scores, tokens0, scores0, levels, out_shape):
+def _run_count_lookup(kernel, idx, bos, k, keys, tokens, scores, tokens0, scores0, levels, out_shape, out_t=None):
     idx = _tokens(idx)
     B, T = idx.shape
+    if B > _INT32_MAX or T > _INT32_MAX:
+        raise OverflowError("COUNT lookup dimensions exceed 32-bit C int bounds")
+    t_out = T if out_t is None else out_t
     num_orders = len(keys)
-    out_tokens = torch.empty((B, T, *out_shape), dtype=torch.int64)
-    out_weights = torch.empty((B, T, *out_shape), dtype=torch.float32)
+    out_tokens = idx.new_empty((B, t_out, *out_shape), dtype=torch.int64)
+    out_weights = idx.new_empty((B, t_out, *out_shape), dtype=torch.float32)
     key_ptrs = (ctypes.c_void_p * num_orders)(*(_data_ptr(arr) for arr in keys))
     lengths = (ctypes.c_int64 * num_orders)(*(len(arr) for arr in keys))
     tok_ptrs = (ctypes.c_void_p * num_orders)(*(_data_ptr(arr) for arr in tokens))
@@ -190,22 +210,39 @@ def _run_count_lookup(kernel, idx, bos, k, keys, tokens, scores, tokens0, scores
     return out_tokens, out_weights
 
 
-def count_lookup(idx, bos, k, keys, tokens, scores, tokens0, scores0, levels):
+def count_lookup(idx, bos, k, keys, tokens, scores, tokens0, scores0, levels, last=False):
     """Look up COUNT n-gram candidates for every position of idx (B, T) across order 0 and orders 1..len(keys)
-    (native/count_lookup.c). Returns (tokens: int64[B, T, (len(keys)+1)*k], weights: float32[B, T, (len(keys)+1)*k])."""
-    return _run_count_lookup(
+    (native/count_lookup.c). Returns (tokens: int64[B, T, (len(keys)+1)*k], weights: float32[B, T, (len(keys)+1)*k]),
+    or time length 1 when `last=True`."""
+    if last and idx.shape[1] > 0:
+        kernels = _count_lookup_last_kernels()
+        if kernels is not None:
+            return _run_count_lookup(
+                kernels[0], idx, bos, k, keys, tokens, scores, tokens0, scores0, levels,
+                ((len(keys) + 1) * k,), out_t=1,
+            )
+    toks, wts = _run_count_lookup(
         _native.count_lookup, idx, bos, k, keys, tokens, scores, tokens0, scores0, levels,
         ((len(keys) + 1) * k,),
     )
+    return (toks[:, -1:], wts[:, -1:]) if last else (toks, wts)
 
 
-def count_lookup_raw(idx, bos, k, keys, tokens, scores, tokens0, scores0, levels):
+def count_lookup_raw(idx, bos, k, keys, tokens, scores, tokens0, scores0, levels, last=False):
     """Look up COUNT n-gram candidates returning unscaled per-order conditional probabilities
-    (tokens: int64[B, T, len(keys)+1, k], probs: float32[B, T, len(keys)+1, k])."""
-    return _run_count_lookup(
+    (tokens: int64[B, T, len(keys)+1, k], probs: float32[B, T, len(keys)+1, k]), or time length 1 when `last=True`."""
+    if last and idx.shape[1] > 0:
+        kernels = _count_lookup_last_kernels()
+        if kernels is not None:
+            return _run_count_lookup(
+                kernels[1], idx, bos, k, keys, tokens, scores, tokens0, scores0, levels,
+                (len(keys) + 1, k), out_t=1,
+            )
+    toks, probs = _run_count_lookup(
         _count_lookup_raw_kernel(), idx, bos, k, keys, tokens, scores, tokens0, scores0, levels,
         (len(keys) + 1, k),
     )
+    return (toks[:, -1:], probs[:, -1:]) if last else (toks, probs)
 
 
 _CTX_MAX_ORDER = 64
@@ -413,11 +450,14 @@ def _check_ops_status(status):
 
 
 def _f32_contig(tensor):
-    return tensor.resolve_neg().contiguous()
+    if tensor.is_neg():
+        tensor = tensor.resolve_neg()
+    return tensor if tensor.is_contiguous() else tensor.contiguous()
 
 
 def _local_mix_weight_ptrs(weights):
-    weights = weights.resolve_neg()
+    if weights.is_neg():
+        weights = weights.resolve_neg()
     if weights.stride(1) != 1:
         weights = weights.contiguous()
     base = weights.data_ptr()
@@ -605,3 +645,245 @@ def scalar_prelu_bwd(x, slope, grad_out, need_x=True, need_slope=True, num_threa
         N, nt,
     )
     return grad_x, grad_slope
+
+
+@cache
+def _ops_v2_kernels():
+    try:
+        sm_fwd = _native.attn_masked_softmax_inplace_f32
+        sm_bwd = _native.attn_softmax_bwd_inplace_f32
+        rm_fwd = _native.residual_mix_fwd_f32
+        rm_bwd = _native.residual_mix_bwd_f32
+        rn_fwd = _native.rms_norm_fwd_f32
+        rn_bwd = _native.rms_norm_bwd_f32
+        rr_fwd = _native.rope_rms_norm_fwd_f32
+        rr_bwd = _native.rope_rms_norm_bwd_f32
+        sw_fwd = _native.swiglu_rms_norm_fwd_f32
+        sw_bwd = _native.swiglu_rms_norm_bwd_f32
+        hf_fwd = _native.hierarchical_full_logprobs_f32
+    except (AttributeError, OSError):
+        return None
+    sm_fwd.argtypes = [_pointer, _int64, _int64, _int64, _int64, _int64, _int64, _float, _int]
+    sm_fwd.restype = None
+    sm_bwd.argtypes = [_pointer, _pointer, _int64, _int64, _int64, _int64, _int64, _int64, _float, _int]
+    sm_bwd.restype = None
+    rm_fwd.argtypes = [_pointer, _pointer, _float, _float, _pointer, _int64, _int]
+    rm_fwd.restype = None
+    rm_bwd.argtypes = [_pointer, _pointer, _pointer, _float, _float, _pointer, _pointer, _pointer, _pointer, _int64, _int]
+    rm_bwd.restype = None
+    rn_fwd.argtypes = [_pointer, _pointer, _pointer, _int64, _int64, _float, _int]
+    rn_fwd.restype = None
+    rn_bwd.argtypes = [_pointer, _pointer, _pointer, _pointer, _int64, _int64, _int]
+    rn_bwd.restype = None
+    rr_fwd.argtypes = [_pointer, _pointer, _pointer, _pointer, _pointer, _int64, _int64, _int64, _int64, _float, _int]
+    rr_fwd.restype = _int
+    rr_bwd.argtypes = [_pointer, _pointer, _pointer, _pointer, _pointer, _pointer, _int64, _int64, _int64, _int64, _int]
+    rr_bwd.restype = _int
+    sw_fwd.argtypes = [_pointer, _pointer, _pointer, _int64, _int64, _float, _int]
+    sw_fwd.restype = _int
+    sw_bwd.argtypes = [_pointer, _pointer, _pointer, _pointer, _int64, _int64, _int]
+    sw_bwd.restype = _int
+    hf_fwd.argtypes = [_pointer, _pointer, _pointer, _int64, _int64, _int64, _float, _int, _pointer, _int]
+    hf_fwd.restype = _int
+    return sm_fwd, sm_bwd, rm_fwd, rm_bwd, rn_fwd, rn_bwd, rr_fwd, rr_bwd, sw_fwd, sw_bwd, hf_fwd
+
+
+def has_ops_v2():
+    """Whether attention softmax, norm, residual_mix, and full-vocab head kernels are compiled into libcpulm.so."""
+    return _ops_v2_kernels() is not None
+
+
+_F32_EPS = float(torch.finfo(torch.float32).eps)
+
+
+def _check_cpu_f32_inplace(tensor, name):
+    if tensor.device.type != "cpu" or tensor.dtype != torch.float32 or not tensor.is_contiguous() or tensor.is_neg():
+        raise ValueError(f"{name} must be a contiguous positive-stride CPU float32 tensor")
+
+
+def attn_masked_softmax_inplace(scores, q0, k_min, window, scale, num_threads=None):
+    """In-place causal/banded softmax on contiguous CPU float32 `scores` of shape (BH, bq, L)."""
+    _check_cpu_f32_inplace(scores, "scores")
+    BH, bq, L = scores.shape
+    if BH and bq and L:
+        nt = torch.get_num_threads() if num_threads is None else num_threads
+        _ops_v2_kernels()[0](scores.data_ptr(), BH, bq, L, q0, k_min, window, float(scale), nt)
+    return scores
+
+
+def attn_softmax_bwd_inplace(probs, d_buf, q0, k_min, window, scale, num_threads=None):
+    """In-place softmax backward: d_buf <- probs * (d_buf - rowsum(probs * d_buf)) * scale on (BH, bq, L)."""
+    _check_cpu_f32_inplace(probs, "probs")
+    _check_cpu_f32_inplace(d_buf, "d_buf")
+    BH, bq, L = probs.shape
+    if BH and bq and L:
+        nt = torch.get_num_threads() if num_threads is None else num_threads
+        _ops_v2_kernels()[1](probs.data_ptr(), d_buf.data_ptr(), BH, bq, L, q0, k_min, window, float(scale), nt)
+    return d_buf
+
+
+def residual_mix_fwd(x, x0, a, b, num_threads=None):
+    """Fused a * x + b * x0 for CPU float32 tensors of identical shape and scalar a, b."""
+    x = _f32_contig(x)
+    x0 = _f32_contig(x0)
+    out = torch.empty_like(x)
+    N = x.numel()
+    if N:
+        nt = torch.get_num_threads() if num_threads is None else num_threads
+        _ops_v2_kernels()[2](x.data_ptr(), x0.data_ptr(), float(a.item()), float(b.item()), out.data_ptr(), N, nt)
+    return out
+
+
+def residual_mix_bwd(x, x0, grad_out, a, b, need_x=True, need_x0=True, need_a=True, need_b=True, num_threads=None):
+    """Fused backward pass for residual_mix on CPU float32 tensors."""
+    if not (need_x or need_x0 or need_a or need_b):
+        return None, None, None, None
+    x = _f32_contig(x)
+    x0 = _f32_contig(x0)
+    grad_out = _f32_contig(grad_out)
+    N = x.numel()
+    gx = torch.empty_like(x) if need_x else None
+    gx0 = torch.empty_like(x0) if need_x0 else None
+    ga = torch.empty_like(a) if need_a else None
+    gb = torch.empty_like(b) if need_b else None
+    nt = torch.get_num_threads() if num_threads is None else num_threads
+    _ops_v2_kernels()[3](
+        x.data_ptr(), x0.data_ptr(), grad_out.data_ptr(),
+        float(a.item()), float(b.item()),
+        None if gx is None else gx.data_ptr(),
+        None if gx0 is None else gx0.data_ptr(),
+        None if ga is None else ga.data_ptr(),
+        None if gb is None else gb.data_ptr(),
+        N, nt,
+    )
+    return gx, gx0, ga, gb
+
+
+def rms_norm_fwd(x, eps=_F32_EPS, need_inv_rms=False, num_threads=None):
+    """Fused RMSNorm along the last dimension of CPU float32 tensor x (..., C)."""
+    x = _f32_contig(x)
+    C = x.shape[-1]
+    N = x.numel() // C if C else 0
+    out = torch.empty_like(x)
+    inv_rms = x.new_empty((N,)) if need_inv_rms else None
+    if N and C:
+        nt = torch.get_num_threads() if num_threads is None else num_threads
+        _ops_v2_kernels()[4](
+            x.data_ptr(), out.data_ptr(),
+            None if inv_rms is None else inv_rms.data_ptr(),
+            N, C, float(eps), nt,
+        )
+    return (out, inv_rms) if need_inv_rms else out
+
+
+def rms_norm_bwd(x, inv_rms, grad_out, num_threads=None):
+    """Fused backward pass for RMSNorm on CPU float32 tensors."""
+    x = _f32_contig(x)
+    inv_rms = _f32_contig(inv_rms)
+    grad_out = _f32_contig(grad_out)
+    C = x.shape[-1]
+    N = x.numel() // C if C else 0
+    gx = torch.empty_like(x)
+    if N and C:
+        nt = torch.get_num_threads() if num_threads is None else num_threads
+        _ops_v2_kernels()[5](x.data_ptr(), inv_rms.data_ptr(), grad_out.data_ptr(), gx.data_ptr(), N, C, nt)
+    return gx
+
+
+def rope_rms_norm_fwd(x, cos, sin, eps=_F32_EPS, need_inv_rms=False, num_threads=None):
+    """Fused RoPE + RMSNorm for CPU float32 x (B, T, H, 2*d) and cos, sin (1, T, 1, d)."""
+    x = _f32_contig(x)
+    cos = _f32_contig(cos)
+    sin = _f32_contig(sin)
+    B, T, H, D = x.shape
+    d = D // 2
+    N = B * T * H
+    out = torch.empty_like(x)
+    inv_rms = x.new_empty((N,)) if need_inv_rms else None
+    if N and d:
+        nt = torch.get_num_threads() if num_threads is None else num_threads
+        status = _ops_v2_kernels()[6](
+            x.data_ptr(), cos.data_ptr(), sin.data_ptr(), out.data_ptr(),
+            None if inv_rms is None else inv_rms.data_ptr(),
+            B, T, H, d, float(eps), nt,
+        )
+        _check_ops_status(status)
+    return (out, inv_rms) if need_inv_rms else out
+
+
+def rope_rms_norm_bwd(x, cos, sin, inv_rms, grad_out, num_threads=None):
+    """Fused backward pass for RoPE + RMSNorm on CPU float32 tensors."""
+    x = _f32_contig(x)
+    cos = _f32_contig(cos)
+    sin = _f32_contig(sin)
+    inv_rms = _f32_contig(inv_rms)
+    grad_out = _f32_contig(grad_out)
+    B, T, H, D = x.shape
+    d = D // 2
+    gx = torch.empty_like(x)
+    if B and T and H and d:
+        nt = torch.get_num_threads() if num_threads is None else num_threads
+        status = _ops_v2_kernels()[7](
+            x.data_ptr(), cos.data_ptr(), sin.data_ptr(), inv_rms.data_ptr(),
+            grad_out.data_ptr(), gx.data_ptr(), B, T, H, d, nt,
+        )
+        _check_ops_status(status)
+    return gx
+
+
+def swiglu_rms_norm_fwd(fc_out, eps=_F32_EPS, need_inv_rms=False, num_threads=None):
+    """Fused norm(silu(gate) * value) reading CPU float32 fc_out (..., 2*H) -> (..., H)."""
+    fc_out = _f32_contig(fc_out)
+    H = fc_out.shape[-1] // 2
+    N = fc_out.numel() // (2 * H) if H else 0
+    out = fc_out.new_empty((*fc_out.shape[:-1], H))
+    inv_rms = fc_out.new_empty((N,)) if need_inv_rms else None
+    if N and H:
+        nt = torch.get_num_threads() if num_threads is None else num_threads
+        status = _ops_v2_kernels()[8](
+            fc_out.data_ptr(), out.data_ptr(),
+            None if inv_rms is None else inv_rms.data_ptr(),
+            N, H, float(eps), nt,
+        )
+        _check_ops_status(status)
+    return (out, inv_rms) if need_inv_rms else out
+
+
+def swiglu_rms_norm_bwd(fc_out, inv_rms, grad_out, num_threads=None):
+    """Fused backward pass for SwiGLU + RMSNorm on CPU float32 tensors."""
+    fc_out = _f32_contig(fc_out)
+    inv_rms = _f32_contig(inv_rms)
+    grad_out = _f32_contig(grad_out)
+    H = fc_out.shape[-1] // 2
+    N = fc_out.numel() // (2 * H) if H else 0
+    grad_fc = torch.empty_like(fc_out)
+    if N and H:
+        nt = torch.get_num_threads() if num_threads is None else num_threads
+        status = _ops_v2_kernels()[9](
+            fc_out.data_ptr(), inv_rms.data_ptr(), grad_out.data_ptr(), grad_fc.data_ptr(),
+            N, H, nt,
+        )
+        _check_ops_status(status)
+    return grad_fc
+
+
+def hierarchical_full_logprobs(x, router_logits, tail_weights, slope=None, num_threads=None):
+    """Single-token full-vocab log-probabilities (1, G*M) for HierarchicalHead on CPU float32."""
+    x = _f32_contig(x)
+    router_logits = _f32_contig(router_logits)
+    tails = [_f32_contig(w) for w in tail_weights]
+    if x.device.type != "cpu" or x.dtype != torch.float32 or router_logits.device.type != "cpu" or router_logits.dtype != torch.float32:
+        raise ValueError("hierarchical_full_logprobs requires CPU float32 tensors")
+    G = len(tails)
+    M, C = tails[0].shape
+    out = x.new_empty((1, G * M))
+    ptrs = (ctypes.c_void_p * G)(*(w.data_ptr() for w in tails))
+    nt = torch.get_num_threads() if num_threads is None else num_threads
+    has_slope = 1 if slope is not None else 0
+    slope_val = float(slope.item()) if slope is not None else 1.0
+    status = _ops_v2_kernels()[10](
+        x.data_ptr(), router_logits.data_ptr(), ptrs, G, M, C, slope_val, has_slope, out.data_ptr(), nt,
+    )
+    del tails
+    _check_ops_status(status)
+    return out

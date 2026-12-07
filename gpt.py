@@ -53,11 +53,23 @@ except (OSError, AttributeError):
     _native = None
 
 
+_is_functorch_tensor = getattr(torch._C._functorch, "is_functorch_wrapped_tensor", lambda _t: False)
+
+
+def _is_plain_cpu_f32(t):
+    return (isinstance(t, torch.Tensor) and t.device.type == "cpu" and t.dtype == torch.float32
+            and not _is_functorch_tensor(t)
+            and torch.autograd.forward_ad.unpack_dual(t).tangent is None)
+
+
 def _use_native_f32(*tensors):
-    return (_native is not None and _native.has_ops()
-            and all(isinstance(t, torch.Tensor) and t.device.type == "cpu" and t.dtype == torch.float32
-                    and torch.autograd.forward_ad.unpack_dual(t).tangent is None
-                    for t in tensors))
+    return _native is not None and _native.has_ops() and all(_is_plain_cpu_f32(t) for t in tensors)
+
+
+def _use_native_v2_f32(*tensors):
+    return (_native is not None and _native.has_ops() and _native.has_ops_v2()
+            and not torch.is_autocast_enabled("cpu")
+            and all(_is_plain_cpu_f32(t) for t in tensors))
 
 
 @dataclass
@@ -125,14 +137,188 @@ class GPTConfig:
     output_spelling: bool = False  # the head's groups hold the tokens in the order of their bytes (d97bc55)
 
 
+class _RMSNormFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        out, inv_rms = _native.rms_norm_fwd(x, need_inv_rms=True)
+        ctx.save_for_backward(x, inv_rms)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        x, inv_rms = ctx.saved_tensors
+        if not torch.is_grad_enabled() and _use_native_v2_f32(grad_output):
+            return _native.rms_norm_bwd(x, inv_rms, grad_output)
+        c = x.size(-1)
+        inv = (x.double().pow(2).mean(dim=-1, keepdim=True) + torch.finfo(x.dtype).eps).rsqrt().to(x.dtype)
+        dot = (grad_output * x).sum(dim=-1, keepdim=True)
+        return inv * grad_output - (inv.pow(3) / c) * dot * x
+
+
 def norm(x):
+    if _use_native_v2_f32(x) and x.ndim >= 1 and x.size(-1) > 0:
+        if not torch.is_grad_enabled() or not x.requires_grad:
+            return _native.rms_norm_fwd(x, need_inv_rms=False)
+        return _RMSNormFn.apply(x)
     return F.rms_norm(x, (x.size(-1),))
 
 
+_ATTN_BLOCK = 128
+_ATTN_MAX_SAVED_FLOATS = 16_777_216
+
+
+def _saved_attn_floats(bh, T, window, blk=_ATTN_BLOCK):
+    total = 0
+    for q0 in range(0, T, blk):
+        q1 = min(q0 + blk, T)
+        k_min = max(0, q0 - window)
+        total += (q1 - q0) * (q1 - k_min)
+    return bh * total
+
+
+def _tiled_attention_fwd(q, k, v, window, save_probs):
+    B, T, H, D = q.shape
+    H_kv = k.size(2)
+    g = H // H_kv
+    BH = B * H
+    scale = D ** -0.5
+    q_bh = q.resolve_neg().transpose(1, 2).contiguous().reshape(BH, T, D)
+    k_t = k.resolve_neg().transpose(1, 2)
+    v_t = v.resolve_neg().transpose(1, 2)
+    if g > 1:
+        k_t = k_t.repeat_interleave(g, dim=1)
+        v_t = v_t.repeat_interleave(g, dim=1)
+    k_bh = k_t.contiguous().reshape(BH, T, D)
+    v_bh = v_t.contiguous().reshape(BH, T, D)
+    out_bh = q_bh.new_empty((BH, T, D))
+    p_strips = [] if save_probs else None
+    for q0 in range(0, T, _ATTN_BLOCK):
+        q1 = min(q0 + _ATTN_BLOCK, T)
+        k_min = max(0, q0 - window)
+        scores = torch.bmm(q_bh[:, q0:q1], k_bh[:, k_min:q1].transpose(1, 2))
+        _native.attn_masked_softmax_inplace(scores, q0, k_min, window, scale)
+        torch.bmm(scores, v_bh[:, k_min:q1], out=out_bh[:, q0:q1])
+        if save_probs:
+            p_strips.append(scores)
+    return out_bh.view(B, H, T, D).transpose(1, 2), p_strips
+
+
+class _TiledAttentionFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, k, v, window):
+        out, p_strips = _tiled_attention_fwd(q, k, v, window, save_probs=True)
+        ctx.window = window
+        ctx.save_for_backward(q, k, v, *p_strips)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        saved = ctx.saved_tensors
+        q, k, v = saved[:3]
+        p_strips = saved[3:]
+        window = ctx.window
+        need_q, need_k, need_v = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
+        if not (need_q or need_k or need_v):
+            return None, None, None, None
+        B, T, H, D = q.shape
+        H_kv = k.size(2)
+        g = H // H_kv
+        BH = B * H
+        scale = D ** -0.5
+
+        if not torch.is_grad_enabled() and _use_native_v2_f32(grad_output):
+            q_bh = q.resolve_neg().transpose(1, 2).contiguous().reshape(BH, T, D)
+            k_t = k.resolve_neg().transpose(1, 2)
+            v_t = v.resolve_neg().transpose(1, 2)
+            if g > 1:
+                k_t = k_t.repeat_interleave(g, dim=1)
+                v_t = v_t.repeat_interleave(g, dim=1)
+            k_bh = k_t.contiguous().reshape(BH, T, D)
+            v_bh = v_t.contiguous().reshape(BH, T, D)
+            go_bh = grad_output.resolve_neg().transpose(1, 2).contiguous().reshape(BH, T, D)
+
+            dq_bh = q_bh.new_empty((BH, T, D)) if need_q else None
+            dk_bh = k_bh.new_zeros((BH, T, D)) if need_k else None
+            dv_bh = v_bh.new_zeros((BH, T, D)) if need_v else None
+
+            for idx_b, q0 in enumerate(range(0, T, _ATTN_BLOCK)):
+                q1 = min(q0 + _ATTN_BLOCK, T)
+                k_min = max(0, q0 - window)
+                p_blk = p_strips[idx_b]
+                go_blk = go_bh[:, q0:q1]
+                if need_v:
+                    dv_bh[:, k_min:q1].baddbmm_(p_blk.transpose(1, 2), go_blk)
+                if need_q or need_k:
+                    dp = torch.bmm(go_blk, v_bh[:, k_min:q1].transpose(1, 2))
+                    _native.attn_softmax_bwd_inplace(p_blk, dp, q0, k_min, window, scale)
+                    if need_q:
+                        torch.bmm(dp, k_bh[:, k_min:q1], out=dq_bh[:, q0:q1])
+                    if need_k:
+                        dk_bh[:, k_min:q1].baddbmm_(dp.transpose(1, 2), q_bh[:, q0:q1])
+
+            dq = dq_bh.view(B, H, T, D).transpose(1, 2) if need_q else None
+            if need_k:
+                dk = (dk_bh.view(B, H_kv, g, T, D).sum(dim=2) if g > 1 else dk_bh.view(B, H, T, D)).transpose(1, 2)
+            else:
+                dk = None
+            if need_v:
+                dv = (dv_bh.view(B, H_kv, g, T, D).sum(dim=2) if g > 1 else dv_bh.view(B, H, T, D)).transpose(1, 2)
+            else:
+                dv = None
+            return dq, dk, dv, None
+
+        q_bh = q.transpose(1, 2).reshape(BH, T, D)
+        k_bh = (k.transpose(1, 2).repeat_interleave(g, dim=1) if g > 1 else k.transpose(1, 2)).reshape(BH, T, D)
+        v_bh = (v.transpose(1, 2).repeat_interleave(g, dim=1) if g > 1 else v.transpose(1, 2)).reshape(BH, T, D)
+        go_bh = grad_output.transpose(1, 2).reshape(BH, T, D)
+        dq_parts = []
+        dk_bh = k_bh.new_zeros((BH, T, D))
+        dv_bh = v_bh.new_zeros((BH, T, D))
+        for q0 in range(0, T, _ATTN_BLOCK):
+            q1 = min(q0 + _ATTN_BLOCK, T)
+            k_min = max(0, q0 - window)
+            qi = torch.arange(q0, q1, device=q.device)
+            kj = torch.arange(k_min, q1, device=q.device)
+            mask = (kj[None, :] <= qi[:, None]) & ((qi[:, None] - kj[None, :]) <= window)
+            s = torch.bmm(q_bh[:, q0:q1], k_bh[:, k_min:q1].transpose(1, 2)) * scale
+            s = s.masked_fill(~mask[None, :, :], float("-inf"))
+            p = torch.softmax(s, dim=-1)
+            go_blk = go_bh[:, q0:q1]
+            dp = torch.bmm(go_blk, v_bh[:, k_min:q1].transpose(1, 2)).masked_fill(~mask[None, :, :], 0.0)
+            ds = p * (dp - (p * dp).sum(dim=-1, keepdim=True)) * scale
+            if need_q:
+                dq_parts.append(torch.bmm(ds, k_bh[:, k_min:q1]))
+            if need_k:
+                dk_bh = dk_bh.clone()
+                dk_bh[:, k_min:q1] = dk_bh[:, k_min:q1] + torch.bmm(ds.transpose(1, 2), q_bh[:, q0:q1])
+            if need_v:
+                dv_bh = dv_bh.clone()
+                dv_bh[:, k_min:q1] = dv_bh[:, k_min:q1] + torch.bmm(p.transpose(1, 2), go_blk)
+        dq = torch.cat(dq_parts, dim=1).view(B, H, T, D).transpose(1, 2) if need_q else None
+        dk = ((dk_bh.view(B, H_kv, g, T, D).sum(dim=2) if g > 1 else dk_bh.view(B, H, T, D)).transpose(1, 2)
+              if need_k else None)
+        dv = ((dv_bh.view(B, H_kv, g, T, D).sum(dim=2) if g > 1 else dv_bh.view(B, H, T, D)).transpose(1, 2)
+              if need_v else None)
+        return dq, dk, dv, None
+
+
+def _tiled_attention(q, k, v, window):
+    if not torch.is_grad_enabled() or not (q.requires_grad or k.requires_grad or v.requires_grad):
+        return _tiled_attention_fwd(q, k, v, window, save_probs=False)[0]
+    return _TiledAttentionFn.apply(q, k, v, window)
+
+
 def attention(q, k, v, window, chunk_above):
-    """Causal attention over (B, T, H, D) tensors, each query seeing at most `window` earlier keys. The CPU has no
-    flash attention, so this uses PyTorch's; a window shorter than the sequence needs an explicit mask, built per
-    chunk of queries for long inputs."""
+    """Causal attention over (B, T, H, D) tensors, each query seeing at most `window` earlier keys. Uses block-tiled
+    BLAS + native AVX2 softmax on CPU float32 for non-trivial sequences and falls back to PyTorch SDPA otherwise."""
+    if (_use_native_v2_f32(q, k, v) and q.ndim == 4 and k.ndim == 4 and v.ndim == 4
+            and q.shape[:2] == k.shape[:2] == v.shape[:2] and q.shape[3] == k.shape[3] == v.shape[3]
+            and q.size(3) > 0 and k.size(2) == v.size(2) and k.size(2) > 0
+            and q.size(2) >= k.size(2) and q.size(2) % k.size(2) == 0
+            and window >= 0 and q.size(1) >= _ATTN_BLOCK):
+        need_grad = torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)
+        if not need_grad or _saved_attn_floats(q.size(0) * q.size(2), q.size(1), window) <= _ATTN_MAX_SAVED_FLOATS:
+            return _tiled_attention(q, k, v, window)
     q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
     T = q.size(2)
     gqa = k.size(1) != q.size(1)
@@ -222,6 +408,116 @@ def apply_rotary_emb(x, cos, sin):
     return torch.cat([x1 * cos + x2 * sin, x1 * (-sin) + x2 * cos], 3)
 
 
+class _RopeRmsNormFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, cos, sin):
+        out, inv_rms = _native.rope_rms_norm_fwd(x, cos, sin, need_inv_rms=True)
+        ctx.save_for_backward(x, cos, sin, inv_rms)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        x, cos, sin, inv_rms = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None, None, None
+        if not torch.is_grad_enabled() and _use_native_v2_f32(grad_output):
+            return _native.rope_rms_norm_bwd(x, cos, sin, inv_rms, grad_output), None, None
+        r = apply_rotary_emb(x, cos, sin)
+        D = r.size(-1)
+        inv = (r.double().pow(2).mean(dim=-1, keepdim=True) + torch.finfo(r.dtype).eps).rsqrt().to(r.dtype)
+        dot = (grad_output * r).sum(dim=-1, keepdim=True)
+        dr = inv * grad_output - (inv.pow(3) / D) * dot * r
+        d = D // 2
+        dr1, dr2 = dr[..., :d], dr[..., d:]
+        gx = torch.cat([dr1 * cos - dr2 * sin, dr1 * sin + dr2 * cos], dim=3)
+        return gx, None, None
+
+
+def rope_rms_norm(x, cos, sin):
+    """Fused norm(apply_rotary_emb(x, cos, sin)) for (B, T, H, D) tensors."""
+    if (_use_native_v2_f32(x, cos, sin) and x.ndim == 4 and x.size(-1) > 0 and x.size(-1) % 2 == 0
+            and cos.shape == (1, x.size(1), 1, x.size(-1) // 2)
+            and sin.shape == (1, x.size(1), 1, x.size(-1) // 2)
+            and not (cos.requires_grad or sin.requires_grad)):
+        if not torch.is_grad_enabled() or not x.requires_grad:
+            return _native.rope_rms_norm_fwd(x, cos, sin)
+        return _RopeRmsNormFn.apply(x, cos, sin)
+    return norm(apply_rotary_emb(x, cos, sin))
+
+
+class _SwigluRmsNormFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, fc_out):
+        out, inv_rms = _native.swiglu_rms_norm_fwd(fc_out, need_inv_rms=True)
+        ctx.save_for_backward(fc_out, inv_rms)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        fc_out, inv_rms = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None
+        if not torch.is_grad_enabled() and _use_native_v2_f32(grad_output):
+            return _native.swiglu_rms_norm_bwd(fc_out, inv_rms, grad_output)
+        gate, value = fc_out.chunk(2, dim=-1)
+        sig = torch.sigmoid(gate)
+        silu = gate * sig
+        h = silu * value
+        H = h.size(-1)
+        inv = (h.double().pow(2).mean(dim=-1, keepdim=True) + torch.finfo(h.dtype).eps).rsqrt().to(h.dtype)
+        dot = (grad_output * h).sum(dim=-1, keepdim=True)
+        dh = inv * grad_output - (inv.pow(3) / H) * dot * h
+        dgate = dh * value * (sig + silu * (1 - sig))
+        dval = dh * silu
+        return torch.cat((dgate, dval), dim=-1)
+
+
+def swiglu_rms_norm(fc_out):
+    """Fused norm(F.silu(gate) * value) reading concatenated [gate, value] tensor (..., 2*H)."""
+    if _use_native_v2_f32(fc_out) and fc_out.ndim >= 1 and fc_out.size(-1) > 0 and fc_out.size(-1) % 2 == 0:
+        if not torch.is_grad_enabled() or not fc_out.requires_grad:
+            return _native.swiglu_rms_norm_fwd(fc_out)
+        return _SwigluRmsNormFn.apply(fc_out)
+    gate, value = fc_out.chunk(2, dim=-1)
+    return norm(F.silu(gate) * value)
+
+
+class _ResidualMixFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, x0, a, b):
+        out = _native.residual_mix_fwd(x, x0, a, b)
+        ctx.save_for_backward(x, x0, a, b)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        x, x0, a, b = ctx.saved_tensors
+        if not torch.is_grad_enabled() and _use_native_v2_f32(grad_output):
+            return _native.residual_mix_bwd(
+                x, x0, grad_output, a, b,
+                need_x=ctx.needs_input_grad[0],
+                need_x0=ctx.needs_input_grad[1],
+                need_a=ctx.needs_input_grad[2],
+                need_b=ctx.needs_input_grad[3],
+            )
+        gx = a * grad_output if ctx.needs_input_grad[0] else None
+        gx0 = b * grad_output if ctx.needs_input_grad[1] else None
+        ga = (grad_output * x).sum().reshape_as(a) if ctx.needs_input_grad[2] else None
+        gb = (grad_output * x0).sum().reshape_as(b) if ctx.needs_input_grad[3] else None
+        return gx, gx0, ga, gb
+
+
+def residual_mix(x, x0, a, b):
+    """Fused a * x + b * x0 for identical-shape tensors and 1-element scalar coefficients."""
+    if (_use_native_v2_f32(x, x0, a, b) and x.shape == x0.shape
+            and a.numel() == 1 and b.numel() == 1 and a.ndim <= x.ndim and b.ndim <= x.ndim):
+        if (not torch.is_grad_enabled()
+                or not (x.requires_grad or x0.requires_grad or a.requires_grad or b.requires_grad)):
+            return _native.residual_mix_fwd(x, x0, a, b)
+        return _ResidualMixFn.apply(x, x0, a, b)
+    return a * x + b * x0
+
+
 class CausalSelfAttention(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -250,8 +546,7 @@ class CausalSelfAttention(nn.Module):
         if ve is not None:  # value residual (ResFormer)
             v = v + ve.view(B, T, self.n_kv_head, self.head_dim)
         cos, sin = cos_sin
-        q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
-        q, k = norm(q), norm(k)
+        q, k = rope_rms_norm(q, cos, sin), rope_rms_norm(k, cos, sin)
         y = attention(q, k, v, window, self.chunk_above)
         if self.output_norm:
             y = norm(y)
@@ -263,24 +558,72 @@ class CausalSelfAttention(nn.Module):
         before the new position's, as forward's mask lets a query see."""
         q, k, v = self.c_q(x), self.c_k(x), self.c_v(x)
         if self.qkv_temporal is not None:
-            widths = (q.size(-1), k.size(-1), v.size(-1))
-            recent = torch.cat((q, k, v), dim=-1)
-            if "qkv" in cache:
-                recent = torch.cat((cache["qkv"], recent), dim=1)
-            cache["qkv"] = recent[:, -2:]
-            q, k, v = local_mix(recent, self.qkv_temporal)[:, -1:].split(widths, dim=-1)
+            wq, wk, wv = self.qkv_temporal.split((q.size(-1), k.size(-1), v.size(-1)), dim=-1)
+            p1 = cache.get("qkv1")
+            p2 = cache.get("qkv2")
+            cache["qkv2"] = p1
+            cache["qkv1"] = (q, k, v)
+            if p1 is None:
+                q, k, v = q * wq[0], k * wk[0], v * wv[0]
+            elif p2 is None:
+                q = q * wq[0] + p1[0] * wq[1]
+                k = k * wk[0] + p1[1] * wk[1]
+                v = v * wv[0] + p1[2] * wv[1]
+            else:
+                q = q * wq[0] + p1[0] * wq[1] + p2[0] * wq[2]
+                k = k * wk[0] + p1[1] * wk[1] + p2[1] * wk[2]
+                v = v * wv[0] + p1[2] * wv[1] + p2[2] * wv[2]
         q = q.view(1, 1, self.n_head, self.head_dim)
         k = k.view(1, 1, self.n_kv_head, self.head_dim)
         v = v.view(1, 1, self.n_kv_head, self.head_dim)
         if ve is not None:
             v = v + ve.view(1, 1, self.n_kv_head, self.head_dim)
         cos, sin = cos_sin
-        q, k = norm(apply_rotary_emb(q, cos, sin)), norm(apply_rotary_emb(k, cos, sin))
-        if "k" in cache:
-            k = torch.cat([cache["k"], k], 1)[:, -(window + 1):]
-            v = torch.cat([cache["v"], v], 1)[:, -(window + 1):]
-        cache["k"], cache["v"] = k, v
-        y = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+        q, k = rope_rms_norm(q, cos, sin), rope_rms_norm(k, cos, sin)
+        k_h, v_h = k.transpose(1, 2), v.transpose(1, 2)
+        cap = window + 1
+        max_buf = 2 * cap
+        k_buf = cache.get("k_buf")
+        if k_buf is None:
+            init_len = min(max_buf, 64)
+            k_buf = k_h.new_empty((1, self.n_kv_head, init_len, self.head_dim))
+            v_buf = v_h.new_empty((1, self.n_kv_head, init_len, self.head_dim))
+            k_buf[:, :, 0:1] = k_h
+            v_buf[:, :, 0:1] = v_h
+            cache["k_buf"], cache["v_buf"], cache["kv_end"] = k_buf, v_buf, 1
+            end = 1
+        else:
+            v_buf, end = cache["v_buf"], cache["kv_end"]
+            k_dtype = torch.promote_types(k_buf.dtype, k_h.dtype)
+            if k_buf.dtype != k_dtype:
+                k_buf = k_buf.to(k_dtype)
+                cache["k_buf"] = k_buf
+            v_dtype = torch.promote_types(v_buf.dtype, v_h.dtype)
+            if v_buf.dtype != v_dtype:
+                v_buf = v_buf.to(v_dtype)
+                cache["v_buf"] = v_buf
+            cur_len = k_buf.size(2)
+            if end == cur_len:
+                if cur_len < max_buf:
+                    new_len = min(max_buf, cur_len * 2)
+                    nk = k_buf.new_empty((1, self.n_kv_head, new_len, self.head_dim))
+                    nv = v_buf.new_empty((1, self.n_kv_head, new_len, self.head_dim))
+                    nk[:, :, :end] = k_buf[:, :, :end]
+                    nv[:, :, :end] = v_buf[:, :, :end]
+                    k_buf, v_buf = nk, nv
+                    cache["k_buf"], cache["v_buf"] = k_buf, v_buf
+                else:
+                    keep = cap - 1
+                    if keep > 0:
+                        k_buf[:, :, :keep] = k_buf[:, :, end - keep:end]
+                        v_buf[:, :, :keep] = v_buf[:, :, end - keep:end]
+                    end = keep
+            k_buf[:, :, end:end + 1] = k_h
+            v_buf[:, :, end:end + 1] = v_h
+            end += 1
+            cache["kv_end"] = end
+        start = max(0, end - cap)
+        y = F.scaled_dot_product_attention(q.transpose(1, 2), k_buf[:, :, start:end], v_buf[:, :, start:end],
                                            enable_gqa=self.n_kv_head != self.n_head).transpose(1, 2)
         if self.output_norm:
             y = norm(y)
@@ -302,9 +645,11 @@ class MLP(nn.Module):
         if self.time_mix is not None:
             x = mix_previous(x, self.time_mix, previous)
         if self.gated:
-            gate, value = self.c_fc(x).chunk(2, dim=-1)
-            hidden = F.silu(gate) * value
-            return self.c_proj(norm(hidden) if self.hidden_norm else hidden)
+            fc = self.c_fc(x)
+            if self.hidden_norm:
+                return self.c_proj(swiglu_rms_norm(fc))
+            gate, value = fc.chunk(2, dim=-1)
+            return self.c_proj(F.silu(gate) * value)
         return self.c_proj(F.relu(self.c_fc(x), inplace=True).square())
 
 
@@ -808,10 +1153,23 @@ class HierarchicalHead(nn.Module):
         flat = hidden.reshape(-1, hidden.size(-1))
         router = self.router(flat)
         if targets is None:  # log-probabilities over the whole vocabulary
-            acc = torch.promote_types(router.dtype, torch.float32)
-            root = F.log_softmax(router.to(acc), dim=-1)
-            logp = torch.cat([root[:, group:group + 1] + F.log_softmax(self.tail_logits(tail, flat).to(acc), dim=-1)
-                              for group, tail in enumerate(self.tails)], dim=-1)
+            if (flat.size(0) == 1 and not torch.is_grad_enabled()
+                    and _use_native_v2_f32(flat, router, *(t.weight for t in self.tails))
+                    and (self.log_slope is None or _use_native_v2_f32(self.log_slope))
+                    and not any(t._forward_hooks or t._forward_pre_hooks for t in self.tails)):
+                slope = None if self.log_slope is None else self.log_slope.exp()
+                logp = _native.hierarchical_full_logprobs(
+                    flat, router, [t.weight for t in self.tails], slope=slope,
+                )
+            else:
+                acc = torch.promote_types(router.dtype, torch.float32)
+                root = F.log_softmax(router.to(acc), dim=-1)
+                tails = torch.stack([tail(flat) for tail in self.tails], dim=1)
+                if self.log_slope is not None:
+                    tails = _scalar_prelu(tails, self.log_slope.exp())
+                logp = (root.unsqueeze(-1) + F.log_softmax(tails.to(acc), dim=-1)).reshape(
+                    flat.size(0), self.vocab_size
+                )
             if self.places is not None:
                 logp = logp.index_select(-1, self.places)
             return logp.reshape(*hidden.shape[:-1], self.vocab_size)
@@ -1229,6 +1587,44 @@ class GPT(nn.Module):
             self.spelling_rows = torch.empty_like(state_dict[prefix + "spelling_rows"])
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
+    def _spelling_embed(self, idx):
+        if idx.device.type == "meta" or self.spelling.weight.device.type == "meta" or self.spelling_rows.numel() == 0:
+            return F.embedding(idx, self.spelling(self.spelling_rows, self.spelling_offsets))
+        if idx.numel() == 0:
+            if torch.is_grad_enabled() and self.spelling.weight.requires_grad:
+                return F.embedding(
+                    idx, self.spelling(self.spelling_rows[:0], self.spelling_offsets.new_zeros((self.config.vocab_size + 1,)))
+                )
+            return self.spelling.weight.new_zeros((*idx.shape, self.spelling.weight.size(1)))
+        if idx.numel() == 1:
+            tok = int(idx.item())
+            start = int(self.spelling_offsets[tok].item())
+            end = int(self.spelling_offsets[tok + 1].item())
+            if end <= start:
+                if torch.is_grad_enabled() and self.spelling.weight.requires_grad:
+                    return self.spelling(
+                        self.spelling_rows[:0], self.spelling_offsets.new_zeros((2,))
+                    ).view(*idx.shape, -1)
+                return self.spelling.weight.new_zeros((*idx.shape, self.spelling.weight.size(1)))
+            return self.spelling(
+                self.spelling_rows[start:end], self.spelling_offsets.new_tensor([0, end - start])
+            ).view(*idx.shape, -1)
+        uniq, inv = idx.unique(return_inverse=True)
+        if uniq.numel() >= self.config.vocab_size // 2:
+            return F.embedding(idx, self.spelling(self.spelling_rows, self.spelling_offsets))
+        starts = self.spelling_offsets.index_select(0, uniq)
+        ends = self.spelling_offsets.index_select(0, uniq + 1)
+        lens = ends - starts
+        total = int(lens.sum().item())
+        if total == 0:
+            return F.embedding(inv, self.spelling(self.spelling_rows[:0], lens.new_zeros((uniq.numel() + 1,))))
+        offs = lens.new_zeros((uniq.numel() + 1,))
+        torch.cumsum(lens, 0, out=offs[1:])
+        base = torch.repeat_interleave(starts, lens)
+        within = torch.arange(total, device=idx.device, dtype=lens.dtype) - torch.repeat_interleave(offs[:-1], lens)
+        rows = self.spelling_rows.index_select(0, base + within)
+        return F.embedding(inv, self.spelling(rows, offs))
+
     def embed(self, idx, pairs_of, syntax_rows=None):
         """The normalized input of the blocks at idx's positions: the token's embedding, its pair's features in the
         pair tables (of `pairs_of`, whose last positions are idx's: the token before each and the token) and the mean
@@ -1240,7 +1636,7 @@ class GPT(nn.Module):
             rows = pair_rows(read, self.config.pair_buckets, self.config.vocab_size)[:, -idx.size(1):]
             x = x + self.pairs(rows).flatten(-2)
         if self.spelling is not None:
-            x = x + F.embedding(idx, self.spelling(self.spelling_rows, self.spelling_offsets))
+            x = x + self._spelling_embed(idx)
         if self.syntax_embed is not None:
             if syntax_rows is None:
                 if self.syntax_vocab is None:
@@ -1261,18 +1657,14 @@ class GPT(nn.Module):
         if self.count is None:
             raise RuntimeError("a model with count_table=True requires a CountTable attached at model.count")
         with torch.no_grad():
-            toks, wts = self.count.candidates(idx)
-        if last:
-            toks, wts = toks[:, -1:], wts[:, -1:]
+            toks, wts = self.count.candidates(idx, last=last)
         return self._count_hint_from_candidates(toks, wts)
 
     def _count_hint_and_payload(self, idx, last=False):
         if self.count is None:
             raise RuntimeError("a model with count_table=True requires a CountTable attached at model.count")
         with torch.no_grad():
-            toks, probs = self.count.candidates(idx, raw=True)
-            if last:
-                toks, probs = toks[:, -1:], probs[:, -1:]
+            toks, probs = self.count.candidates(idx, raw=True, last=last)
             p_norm, S = normalize_count_probs(probs)
             count_feats = count_output_features(p_norm, S)
             hint_toks = toks.reshape(toks.shape[0], toks.shape[1], -1)
@@ -1345,7 +1737,7 @@ class GPT(nn.Module):
         x0 = x
         mid = self.config.n_layer // 2
         for i, block in enumerate(self.transformer.h[:self.config.exit_layer or self.config.n_layer]):
-            x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
+            x = residual_mix(x, x0, self.resid_lambdas[i], self.x0_lambdas[i])
             if hint is not None and i == mid:
                 x = x + self.count_gates[1] * hint
             if ic_hint is not None and i == mid:
@@ -1402,7 +1794,7 @@ class GPT(nn.Module):
         h, mid = start, self.config.n_layer // 2
         for loop in range(self.config.deep_loops):
             for i in range(self.config.exit_layer, self.config.n_layer):
-                h = self.resid_lambdas[i] * h + self.x0_lambdas[i] * h0
+                h = residual_mix(h, h0, self.resid_lambdas[i], self.x0_lambdas[i])
                 if deep_hint is not None and i == mid and loop == 0:
                     h = h + self.count_gates[1] * deep_hint
                 if deep_ic_hint is not None and i == mid and loop == 0:
@@ -1510,11 +1902,12 @@ class GPT(nn.Module):
                     or self.state_tables is not None or self.memory is not None)
 
     @torch.no_grad()
-    def step(self, token, cache):
+    def step(self, token, cache, logits=True):
         """The log-probabilities of the token after `token` (vocab_size,) and the final normalized hidden state
         (n_embd,), with `token` read at a row's next position: as forward gives them at the last position of the row
         read whole, but from what the row's earlier positions left in `cache` (a dict, empty at the row's start, that
-        this method keeps), so that a token costs one position's computation. Only a model that steps reads so."""
+        this method keeps), so that a token costs one position's computation. Only a model that steps reads so.
+        When `logits=False`, updates all caches and returns `(None, h)` without evaluating the vocabulary head."""
         if not self.steps():
             raise NotImplementedError("a model with these tables or a memory reads a row whole")
         position = cache.get("position", 0)
@@ -1534,7 +1927,7 @@ class GPT(nn.Module):
                 raise RuntimeError("a model with count_table=True requires a CountTable attached at model.count")
             history = (*cache.get("count_tokens", ()), token)[-self.count.history_length:]
             cache["count_tokens"] = history
-            if self.count_out_gate is not None:
+            if self.count_out_gate is not None and logits:
                 hint, count_payload = self._count_hint_and_payload(torch.tensor([history]), last=True)
             else:
                 hint = self.count_hint(torch.tensor([history]), last=True)
@@ -1565,7 +1958,7 @@ class GPT(nn.Module):
         mid = self.config.n_layer // 2
         shallow = self.config.exit_layer or self.config.n_layer
         for i, block in enumerate(self.transformer.h[:shallow]):
-            x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
+            x = residual_mix(x, x0, self.resid_lambdas[i], self.x0_lambdas[i])
             if hint is not None and i == mid:
                 x = x + self.count_gates[1] * hint
             if ic_hint is not None and i == mid:
@@ -1583,7 +1976,7 @@ class GPT(nn.Module):
             h = x
             for caches in loops:
                 for i in range(shallow, self.config.n_layer):
-                    h = self.resid_lambdas[i] * h + self.x0_lambdas[i] * x0
+                    h = residual_mix(h, x0, self.resid_lambdas[i], self.x0_lambdas[i])
                     if hint is not None and i == mid and caches is loops[0]:
                         h = h + self.count_gates[1] * hint
                     if ic_hint is not None and i == mid and caches is loops[0]:
@@ -1599,6 +1992,8 @@ class GPT(nn.Module):
         x = norm(x)
         cache["position"], cache["previous"] = position + 1, token
         h = x[0, 0]
+        if not logits:
+            return None, h
         if self.count_out_gate is None and self.in_context_gate is None:
             return self.lm_head(x)[0, 0], h
         with torch.autocast(x.device.type, enabled=False):

@@ -9,7 +9,8 @@ from gpt import GPT, GPTConfig
 from learn import save_scored
 from parts import Gate, Mixture, OnlineMixture
 from corpus_index import CorpusIndex
-from write import Reader, write
+from in_context_cache import GateTable, InContextCachePredictor
+from write import Reader, write, write_steps
 
 
 def small_model():
@@ -213,4 +214,49 @@ def test_a_model_whose_tokens_leave_writes_alike_keeping_each_positions_computat
         with torch.no_grad():
             assert token == int(model(torch.tensor([read]))[0, -1].argmax())
         read.append(token)
+
+
+def test_step_prefill_skip_logits_matches_full_step_and_recompute_with_in_context_cache():
+    model = hybrid_model(mixers="MAMA", attention_local=True, mlp_shift=True, mlp_norm=True,
+                         branch_tanh=True, head_slope=True)
+    prompt = corpus()[5:25]
+
+    cache_full, cache_skip = {}, {}
+    for tok in prompt[:-1]:
+        _, h_full = model.step(tok, cache_full, logits=True)
+        lp_skip, h_skip = model.step(tok, cache_skip, logits=False)
+        assert lp_skip is None
+        torch.testing.assert_close(h_skip, h_full, atol=1e-6, rtol=0)
+    lp_a, h_a = model.step(prompt[-1], cache_full, logits=True)
+    lp_b, h_b = model.step(prompt[-1], cache_skip, logits=True)
+    torch.testing.assert_close(lp_b, lp_a, atol=1e-6, rtol=0)
+    torch.testing.assert_close(h_b, h_a, atol=1e-6, rtol=0)
+
+    ic = InContextCachePredictor(model, bos=0, gate_table=GateTable(max_order=8, max_weight=0.5), max_context=64).eval()
+    for predictor in (model, ic):
+        cached = list(write_steps(predictor, prompt, 25, temperature=0.0, cached=True))
+        recomp = list(write_steps(predictor, prompt, 25, temperature=0.0, cached=False))
+        assert [t for t, _ in cached] == [t for t, _ in recomp]
+        for (_, lpc), (_, lpr) in zip(cached, recomp):
+            torch.testing.assert_close(lpc, lpr, atol=1e-4, rtol=0)
+
+    for cfg_kwargs, seq_len, check_pos in [
+        (dict(sequence_len=160, short_window=80, train_length=80), 140, (0, 63, 64, 80, 128, 139)),
+        (dict(sequence_len=32, short_window=0, train_length=16), 12, (0, 1, 2, 5, 11)),
+    ]:
+        m = hybrid_model(mixers="MAMA", attention_local=True, mlp_shift=True, mlp_norm=True, **cfg_kwargs)
+        seq = corpus()[10:10 + seq_len]
+        with torch.no_grad():
+            whole = m(torch.tensor([seq]))[0]
+        cache = {}
+        for pos, tok in enumerate(seq):
+            lp, _ = m.step(tok, cache, logits=(pos in check_pos))
+            if lp is not None:
+                torch.testing.assert_close(lp, whole[pos], atol=1e-4, rtol=0)
+
+    cache_mixed = {}
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        model.step(prompt[0], cache_mixed, logits=False)
+    lp_mixed, _ = model.step(prompt[1], cache_mixed, logits=True)
+    assert lp_mixed.dtype == torch.float32 and torch.isfinite(lp_mixed).all()
 

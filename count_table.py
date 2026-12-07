@@ -378,11 +378,12 @@ class CountTable:
             self.scores = [torch.from_numpy(arr) for arr in self._scores_np]
         self.levels = torch.from_numpy(self._levels_np)
 
-    def candidates_ref(self, idx, raw=False):
+    def candidates_ref(self, idx, raw=False, last=False):
         """Pure PyTorch searchsorted reference lookup.
 
         When raw=False (default), returns (tokens, weights) of shape (B, T, ORDERS * k) with weights divided by ORDERS.
         When raw=True, returns (tokens, probs) of shape (B, T, ORDERS, k) with unscaled per-order probabilities.
+        When last=True, returns only the final time position (time dimension 1).
         """
         import torch
 
@@ -416,18 +417,21 @@ class CountTable:
             tokens.append(torch.cat((torch.zeros(gap, dtype=torch.int64, device=idx.device), cand), dim=1))
             weights.append(torch.cat((torch.zeros(gap, dtype=torch.float32, device=idx.device), weight), dim=1))
         if raw:
-            return torch.stack(tokens, dim=2), torch.stack(weights, dim=2)
-        return torch.cat(tokens, dim=-1), torch.cat(weights, dim=-1) / ORDERS
+            out_toks, out_wts = torch.stack(tokens, dim=2), torch.stack(weights, dim=2)
+        else:
+            out_toks, out_wts = torch.cat(tokens, dim=-1), torch.cat(weights, dim=-1) / ORDERS
+        return (out_toks[:, -1:], out_wts[:, -1:]) if last else (out_toks, out_wts)
 
-    def candidates(self, idx, use_native=None, raw=False):
+    def candidates(self, idx, use_native=None, raw=False, last=False):
         """Look up candidate next tokens and probabilities/weights for idx (B, T).
 
         When raw=False (default), returns (tokens: int64[B, T, ORDERS*k], weights: float32[B, T, ORDERS*k]).
         When raw=True, returns (tokens: int64[B, T, ORDERS, k], probs: float32[B, T, ORDERS, k]) unscaled per order.
+        When last=True, returns only the final time position (time dimension 1).
         """
         native_flag = self.use_native if use_native is None else use_native
         if not native_flag:
-            return self.candidates_ref(idx, raw=raw)
+            return self.candidates_ref(idx, raw=raw, last=last)
         if idx.ndim != 2:
             raise ValueError(f"expected 2D idx (B, T), got shape {tuple(idx.shape)}")
         if raw:
@@ -436,14 +440,14 @@ class CountTable:
             return count_lookup_raw(
                 idx, self.bos, self.k,
                 self.keys[1:], self.tokens[1:], self.scores[1:],
-                self.tokens[0], self.scores[0], self.levels,
+                self.tokens[0], self.scores[0], self.levels, last=last,
             )
         from native import count_lookup
 
         return count_lookup(
             idx, self.bos, self.k,
             self.keys[1:], self.tokens[1:], self.scores[1:],
-            self.tokens[0], self.scores[0], self.levels,
+            self.tokens[0], self.scores[0], self.levels, last=last,
         )
 
 

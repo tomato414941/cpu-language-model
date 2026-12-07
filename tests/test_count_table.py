@@ -454,3 +454,41 @@ def test_count_table_mmap_parity_raw_lookup_non_contiguous_and_shape_validation(
         CountTable(bad_dir, mmap=True)
 
 
+def test_count_table_last_only_matches_full_lookup_tail_bit_for_bit(tmp_path):
+    vocab, bos = 16384, 16380
+    stream = _synthetic_stream(vocab, bos, seed=11)
+    out = tmp_path / "count_last"
+    build_from_tokens(stream, out, vocab=vocab, bos=bos, floor=4, parts=4, workers=1)
+    table = CountTable(out)
+
+    cases = [
+        torch.tensor([[bos]], dtype=torch.int64),
+        torch.tensor([[bos, 5, 17]], dtype=torch.int64),
+        torch.tensor([[bos, 5, 17, vocab // 2, vocab - 4]], dtype=torch.int64),
+        torch.tensor([[5, 17, bos, 5, 17]], dtype=torch.int64),
+        torch.tensor([[5, 17, 42, 9, bos]], dtype=torch.int64),
+        torch.tensor([
+            [bos, 5, 17, vocab // 2, vocab - 4, vocab - 1],
+            [5, bos, 5, 17, vocab // 2, vocab - 4],
+            [bos, bos, 7, 8, 9, 10],
+            [7, 8, 9, 10, 11, bos],
+        ], dtype=torch.int64),
+    ]
+    for idx in cases:
+        for raw in (False, True):
+            t_full, w_full = table.candidates(idx, raw=raw)
+            t_last, w_last = table.candidates(idx, raw=raw, last=True)
+            t_ref, w_ref = table.candidates(idx, raw=raw, last=True, use_native=False)
+            assert torch.equal(t_last, t_full[:, -1:])
+            assert torch.equal(w_last, w_full[:, -1:])
+            assert torch.equal(t_last, t_ref)
+            assert torch.equal(w_last, w_ref)
+
+    neg_idx = torch._neg_view(torch.tensor([[-5, -17]], dtype=torch.int64))
+    pos_idx = torch.tensor([[5, 17]], dtype=torch.int64)
+    for raw in (False, True):
+        tn, wn = table.candidates(neg_idx, raw=raw, last=True)
+        tp, wp = table.candidates(pos_idx, raw=raw, last=True)
+        assert torch.equal(tn, tp) and torch.equal(wn, wp)
+
+

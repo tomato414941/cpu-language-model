@@ -14,9 +14,16 @@ from gpt import (
     GPTConfig,
     HierarchicalHead,
     _scalar_prelu,
+    _tiled_attention,
     affine_prefix,
+    apply_rotary_emb,
+    attention,
     local_mix,
     mix_previous,
+    norm,
+    residual_mix,
+    rope_rms_norm,
+    swiglu_rms_norm,
 )
 
 
@@ -901,3 +908,564 @@ def test_local_mix_backward_ignores_global_meta_default_device():
         torch.set_default_device(prev_device)
     assert x.grad is not None and x.grad.device.type == "cpu"
     assert w.grad is not None and w.grad.device.type == "cpu"
+
+
+def _ref_rms_norm(x):
+    return F.rms_norm(x, (x.size(-1),))
+
+
+def _ref_rope_rms_norm(x, cos, sin):
+    return _ref_rms_norm(apply_rotary_emb(x, cos, sin))
+
+
+def _ref_swiglu_rms_norm(fc_out):
+    gate, value = fc_out.chunk(2, dim=-1)
+    return _ref_rms_norm(F.silu(gate) * value)
+
+
+def _ref_attention(q, k, v, window):
+    qt, kt, vt = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    T = qt.size(2)
+    gqa = kt.size(1) != qt.size(1)
+    if window >= T:
+        y = F.scaled_dot_product_attention(qt, kt, vt, is_causal=True, enable_gqa=gqa)
+    else:
+        i = torch.arange(T, device=q.device)
+        mask = (i[None, :] <= i[:, None]) & (i[:, None] - i[None, :] <= window)
+        y = F.scaled_dot_product_attention(qt, kt, vt, attn_mask=mask, enable_gqa=gqa)
+    return y.transpose(1, 2)
+
+
+def test_native_ops_v2_are_compiled_and_loaded():
+    assert native.has_ops_v2()
+
+
+@pytest.mark.parametrize("shape", [(1, 1), (1, 7), (3, 13, 15), (4, 64, 384), (2, 8, 1200)])
+def test_rms_norm_forward_and_backward_match_pytorch(shape):
+    torch.manual_seed(20)
+    x = torch.randn(shape)
+    if shape[0] >= 2:
+        x[0] = 0.0
+    go = torch.randn(shape) * 0.1
+    x1, x2 = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
+    o1, o2 = _ref_rms_norm(x1), norm(x2)
+    o1.backward(go)
+    o2.backward(go)
+    assert torch.allclose(o2, o1, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(x2.grad, x1.grad, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("shape", [(1, 1, 1, 2), (2, 17, 3, 26), (4, 64, 1, 288), (2, 8, 2, 1200)])
+def test_rope_rms_norm_forward_and_backward_match_pytorch(shape):
+    torch.manual_seed(21)
+    B, T, H, D = shape
+    x = torch.randn(shape)
+    theta = torch.randn(1, T, 1, D // 2)
+    cos, sin = theta.cos(), theta.sin()
+    go = torch.randn(shape) * 0.1
+    x1, x2 = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
+    o1, o2 = _ref_rope_rms_norm(x1, cos, sin), rope_rms_norm(x2, cos, sin)
+    o1.backward(go)
+    o2.backward(go)
+    assert torch.allclose(o2, o1, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(x2.grad, x1.grad, atol=1e-5, rtol=1e-5)
+
+    c_req = cos.clone().requires_grad_(True)
+    s_req = sin.clone().requires_grad_(True)
+    x3 = x.clone().requires_grad_(True)
+    rope_rms_norm(x3, c_req, s_req).backward(go)
+    assert c_req.grad is not None and s_req.grad is not None
+
+
+@pytest.mark.parametrize("shape", [(1, 2), (2, 13, 14), (4, 64, 384), (2, 8, 2400)])
+def test_swiglu_rms_norm_forward_and_backward_match_pytorch(shape):
+    torch.manual_seed(22)
+    fc = torch.randn(shape) * 2.0
+    go = torch.randn((*shape[:-1], shape[-1] // 2)) * 0.1
+    f1, f2 = fc.clone().requires_grad_(True), fc.clone().requires_grad_(True)
+    o1, o2 = _ref_swiglu_rms_norm(f1), swiglu_rms_norm(f2)
+    o1.backward(go)
+    o2.backward(go)
+    assert torch.allclose(o2, o1, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(f2.grad, f1.grad, atol=1e-5, rtol=1e-5)
+
+    gates = torch.tensor([[-1e6, -100.0, -87.5, -1.0, 0.0, 1.0, 87.5, 100.0, 1e6]])
+    vals = torch.linspace(-2.0, 2.0, 9)[None, :]
+    ext = torch.cat((gates, vals), dim=-1)
+    e1, e2 = ext.clone().requires_grad_(True), ext.clone().requires_grad_(True)
+    oe1, oe2 = _ref_swiglu_rms_norm(e1), swiglu_rms_norm(e2)
+    oe1.sum().backward()
+    oe2.sum().backward()
+    assert torch.allclose(oe2, oe1, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(e2.grad, e1.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_residual_mix_parity_grad_masks_and_cancellation_immunity():
+    torch.manual_seed(23)
+    x = torch.randn(4, 64, 384)
+    x0 = torch.randn(4, 64, 384)
+    a = torch.tensor(1.07)
+    b = torch.tensor(-0.23)
+    go = torch.randn(4, 64, 384) * 0.1
+
+    for req_x in (False, True):
+        for req_x0 in (False, True):
+            for req_a in (False, True):
+                for req_b in (False, True):
+                    tx1, tx01 = x.clone().requires_grad_(req_x), x0.clone().requires_grad_(req_x0)
+                    ta1, tb1 = a.clone().requires_grad_(req_a), b.clone().requires_grad_(req_b)
+                    o1 = ta1 * tx1 + tb1 * tx01
+
+                    tx2, tx02 = x.clone().requires_grad_(req_x), x0.clone().requires_grad_(req_x0)
+                    ta2, tb2 = a.clone().requires_grad_(req_a), b.clone().requires_grad_(req_b)
+                    o2 = residual_mix(tx2, tx02, ta2, tb2)
+                    assert torch.allclose(o2, o1, atol=1e-6)
+                    if req_x or req_x0 or req_a or req_b:
+                        o1.backward(go)
+                        o2.backward(go)
+                        for g2, g1, req in ((tx2.grad, tx1.grad, req_x), (tx02.grad, tx01.grad, req_x0),
+                                            (ta2.grad, ta1.grad, req_a), (tb2.grad, tb1.grad, req_b)):
+                            assert (g2 is not None) == req
+                            if req:
+                                assert torch.allclose(g2, g1, atol=1e-4, rtol=1e-5)
+
+    xc = torch.tensor([1e8, 1.0, 1.0, 1.0, -1e8, 1.0, 1.0, 1.0, 2.0])
+    x0c = torch.ones_like(xc)
+    ac, bc = torch.tensor(1.0, requires_grad=True), torch.tensor(0.5, requires_grad=True)
+    residual_mix(xc, x0c, ac, bc).backward(torch.ones_like(xc))
+    assert ac.grad.item() == pytest.approx(8.0, abs=1e-5)
+    assert bc.grad.item() == pytest.approx(9.0, abs=1e-5)
+
+
+@pytest.mark.parametrize(
+    "B,T,H,H_kv,D,window",
+    [
+        (1, 1, 1, 1, 16, 0),
+        (2, 7, 2, 2, 19, 3),
+        (2, 127, 1, 1, 32, 127),
+        (2, 128, 1, 1, 48, 64),
+        (2, 129, 2, 1, 32, 0),
+        (2, 129, 4, 2, 32, 40),
+        (2, 257, 1, 1, 64, 128),
+        (2, 257, 1, 1, 64, 512),
+    ],
+)
+def test_tiled_attention_forward_and_backward_match_pytorch(B, T, H, H_kv, D, window):
+    torch.manual_seed(24)
+    q = torch.randn(B, T, H, D) * 0.5
+    k = torch.randn(B, T, H_kv, D) * 0.5
+    v = torch.randn(B, T, H_kv, D) * 0.5
+    go = torch.randn(B, T, H, D) * 0.1
+
+    q1, k1, v1 = q.clone().requires_grad_(True), k.clone().requires_grad_(True), v.clone().requires_grad_(True)
+    o1 = _ref_attention(q1, k1, v1, window)
+    o1.backward(go)
+
+    q2, k2, v2 = q.clone().requires_grad_(True), k.clone().requires_grad_(True), v.clone().requires_grad_(True)
+    o2 = _tiled_attention(q2, k2, v2, window)
+    o2.backward(go)
+
+    assert torch.allclose(o2, o1, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(q2.grad, q1.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(k2.grad, k1.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(v2.grad, v1.grad, atol=1e-5, rtol=1e-5)
+
+    with torch.no_grad():
+        o_eval = _tiled_attention(q, k, v, window)
+    assert torch.allclose(o_eval, o1.detach(), atol=1e-5, rtol=1e-5)
+
+    if T >= 128:
+        q3, k3, v3 = q.clone().requires_grad_(True), k.clone().requires_grad_(True), v.clone().requires_grad_(True)
+        o3 = attention(q3, k3, v3, window, chunk_above=128)
+        o3.backward(go)
+        assert torch.allclose(o3, o1, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(q3.grad, q1.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_tiled_attention_edge_cases_partial_grads_nan_saved_cap_and_dtypes(monkeypatch):
+    torch.manual_seed(25)
+    q = torch.randn(2, 130, 2, 24) * 0.5
+    k = torch.randn(2, 130, 1, 24) * 0.5
+    v = torch.randn(2, 130, 1, 24) * 0.5
+    go = torch.randn_like(q) * 0.1
+
+    for req_q, req_k, req_v in [(True, False, False), (False, True, False), (False, False, True),
+                                (True, True, False), (False, False, False)]:
+        qt = q.clone().requires_grad_(req_q)
+        kt = k.clone().requires_grad_(req_k)
+        vt = v.clone().requires_grad_(req_v)
+        out = _tiled_attention(qt, kt, vt, window=64)
+        ref = _ref_attention(q.clone().requires_grad_(req_q), k.clone().requires_grad_(req_k),
+                             v.clone().requires_grad_(req_v), window=64)
+        assert torch.allclose(out, ref, atol=1e-5)
+        if req_q or req_k or req_v:
+            out.backward(go)
+            assert (qt.grad is not None) == req_q
+            assert (kt.grad is not None) == req_k
+            assert (vt.grad is not None) == req_v
+
+    q_nan = q.clone()
+    k_nan = k.clone()
+    k_nan[0, 3, 0, 0] = float("nan")
+    with torch.no_grad():
+        o_nan = _tiled_attention(q_nan, k_nan, v, window=64)
+    assert torch.isnan(o_nan[0, 5]).all()
+    assert torch.isnan(o_nan[0, 15]).all()
+    assert torch.isfinite(o_nan[1]).all()
+
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        qb = q.clone().requires_grad_(True)
+        kb = k.clone().requires_grad_(True)
+        vb = v.clone().requires_grad_(True)
+        ob = attention(qb, kb, vb, window=64, chunk_above=128)
+        ob.sum().backward()
+    assert torch.isfinite(ob).all() and qb.grad is not None
+
+    q_fp, k_fp, v_fp = q.clone().requires_grad_(True), k.clone().requires_grad_(True), v.clone().requires_grad_(True)
+    o_fp = attention(q_fp, k_fp, v_fp, window=64, chunk_above=128)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        o_fp.backward(go)
+    assert torch.isfinite(q_fp.grad).all()
+
+    q_big = torch.zeros(1, 129, 1, 8)
+    k_big = torch.zeros(1, 129, 1, 8)
+    q_big[..., 0] = 1e11
+    k_big[..., 0] = 1.0
+    v_one = torch.ones(1, 129, 1, 8)
+    with torch.no_grad():
+        assert torch.allclose(attention(q_big, k_big, v_one, 129, 256), v_one, atol=1e-5)
+        q_ninf = torch.full((1, 129, 1, 8), -1e19)
+        k_ninf = torch.full((1, 129, 1, 8), 1e19)
+        assert torch.equal(attention(q_ninf, k_ninf, v_one, 129, 256), torch.zeros_like(v_one))
+
+    q_zero_d = torch.empty(1, 129, 1, 0)
+    assert attention(q_zero_d, q_zero_d, q_zero_d, 64, 128).shape == (1, 129, 1, 0)
+
+    q_inf = torch.ones(1, 128, 1, 1, requires_grad=True)
+    k_inf = torch.ones(1, 128, 1, 1, requires_grad=True)
+    v_inf = torch.zeros(1, 128, 1, 1, requires_grad=True)
+    with torch.no_grad():
+        v_inf[0, 1, 0, 0] = 1e30
+    go_inf = torch.zeros(1, 128, 1, 1)
+    go_inf[0, 0, 0, 0] = 1e20
+    gq_2nd = torch.autograd.grad(_tiled_attention(q_inf, k_inf, v_inf, 0), q_inf, go_inf, create_graph=True)[0]
+    assert gq_2nd[0, 0, 0, 0].item() == 0.0
+
+    with monkeypatch.context() as mp:
+        mp.setattr(gpt, "_ATTN_MAX_SAVED_FLOATS", 1)
+        q_cap, k_cap, v_cap = q.clone().requires_grad_(True), k.clone().requires_grad_(True), v.clone().requires_grad_(True)
+        o_cap = attention(q_cap, k_cap, v_cap, window=64, chunk_above=128)
+        o_cap.backward(go)
+        assert torch.allclose(o_cap, _ref_attention(q, k, v, 64), atol=1e-5)
+
+    q64 = torch.randn(1, 5, 1, 8, dtype=torch.float64, requires_grad=True)
+    k64 = torch.randn(1, 5, 1, 8, dtype=torch.float64, requires_grad=True)
+    v64 = torch.randn(1, 5, 1, 8, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(lambda a, b, c: attention(a, b, c, 3, 128), (q64, k64, v64))
+
+    sub_fc = torch.cat((torch.full((1, 9), -88.0), torch.full((1, 9), 1e35)), dim=-1)
+    assert torch.allclose(swiglu_rms_norm(sub_fc), _ref_swiglu_rms_norm(sub_fc), atol=1e-4, rtol=1e-4)
+
+    vm_a = torch.randn(2, 1, 129, 2, 4)
+    vm_fc = torch.randn(2, 4, 16)
+    assert torch.vmap(lambda z: attention(z, z, z, 64, 128))(vm_a).shape == vm_a.shape
+    assert torch.vmap(swiglu_rms_norm)(vm_fc).shape == (2, 4, 8)
+
+    rx = torch.randn(4)
+    assert residual_mix(rx, rx, torch.ones(1, 1), torch.ones(1, 1)).shape == (1, 4)
+
+
+def test_round2_ops_lazy_neg_forward_ad_second_order_and_meta_device():
+    torch.manual_seed(26)
+    fwAD = torch.autograd.forward_ad
+
+    def neg_view(t):
+        v = torch._neg_view(t)
+        assert v.is_neg() and v.is_contiguous()
+        return v
+
+    x_neg = neg_view(torch.randn(2, 5, 1, 12)).requires_grad_(True)
+    theta = torch.randn(1, 5, 1, 6)
+    cos, sin = theta.cos(), theta.sin()
+    go = neg_view(torch.randn(2, 5, 1, 12))
+    o_got = rope_rms_norm(x_neg, cos, sin)
+    gx_got = torch.autograd.grad(o_got, x_neg, go)[0]
+    x_ref = x_neg.detach().resolve_neg().clone().requires_grad_(True)
+    o_ref = _ref_rope_rms_norm(x_ref, cos, sin)
+    gx_ref = torch.autograd.grad(o_ref, x_ref, go.resolve_neg())[0]
+    assert torch.allclose(o_got, o_ref, atol=1e-5)
+    assert torch.allclose(gx_got, gx_ref, atol=1e-5)
+
+    fc_neg = neg_view(torch.randn(2, 5, 16)).requires_grad_(True)
+    go_sw = neg_view(torch.randn(2, 5, 8))
+    sw_got = swiglu_rms_norm(fc_neg)
+    gsw_got = torch.autograd.grad(sw_got, fc_neg, go_sw)[0]
+    fc_ref = fc_neg.detach().resolve_neg().clone().requires_grad_(True)
+    sw_ref = _ref_swiglu_rms_norm(fc_ref)
+    gsw_ref = torch.autograd.grad(sw_ref, fc_ref, go_sw.resolve_neg())[0]
+    assert torch.allclose(sw_got, sw_ref, atol=1e-5)
+    assert torch.allclose(gsw_got, gsw_ref, atol=1e-5)
+
+    q_neg = neg_view(torch.randn(1, 9, 1, 12)).requires_grad_(True)
+    k_neg = neg_view(torch.randn(1, 9, 1, 12)).requires_grad_(True)
+    v_neg = neg_view(torch.randn(1, 9, 1, 12)).requires_grad_(True)
+    go_a = neg_view(torch.randn(1, 9, 1, 12))
+    oa_got = _tiled_attention(q_neg, k_neg, v_neg, 5)
+    gqa, gka, gva = torch.autograd.grad(oa_got, (q_neg, k_neg, v_neg), go_a)
+    qr, kr, vr = (t.detach().resolve_neg().clone().requires_grad_(True) for t in (q_neg, k_neg, v_neg))
+    oa_ref = _ref_attention(qr, kr, vr, 5)
+    gqr, gkr, gvr = torch.autograd.grad(oa_ref, (qr, kr, vr), go_a.resolve_neg())
+    assert torch.allclose(oa_got, oa_ref, atol=1e-5)
+    assert torch.allclose(gqa, gqr, atol=1e-5)
+    assert torch.allclose(gka, gkr, atol=1e-5)
+    assert torch.allclose(gva, gvr, atol=1e-5)
+
+    x = torch.randn(2, 5, 1, 12)
+    tx = torch.randn_like(x)
+    x0 = torch.randn_like(x)
+    tx0 = torch.randn_like(x0)
+    a, b = torch.tensor(0.9), torch.tensor(0.2)
+    fc = torch.randn(2, 5, 16)
+    tfc = torch.randn_like(fc)
+    with fwAD.dual_level():
+        dx = fwAD.make_dual(x, tx)
+        dx0 = fwAD.make_dual(x0, tx0)
+        dfc = fwAD.make_dual(fc, tfc)
+        with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+            pairs = [
+                (norm(dx), _ref_rms_norm(dx)),
+                (rope_rms_norm(dx, cos, sin), _ref_rope_rms_norm(dx, cos, sin)),
+                (swiglu_rms_norm(dfc), _ref_swiglu_rms_norm(dfc)),
+                (residual_mix(dx, dx0, a, b), a * dx + b * dx0),
+                (attention(dx, dx, dx, 3, 128), _ref_attention(dx, dx, dx, 3)),
+            ]
+        for got, ref in pairs:
+            gp, gt = fwAD.unpack_dual(got)
+            rp, rt = fwAD.unpack_dual(ref)
+            assert gt is not None and rt is not None
+            assert torch.allclose(gp, rp, atol=1e-5)
+            assert torch.allclose(gt, rt, atol=1e-5)
+
+    def check_second_order(fn_got, fn_ref, tensors):
+        ts1 = [t.clone().requires_grad_(True) for t in tensors]
+        g1 = torch.autograd.grad(fn_got(*ts1).pow(2).sum(), ts1, create_graph=True)
+        h1 = torch.autograd.grad(sum((g * g).sum() for g in g1), ts1)
+        ts2 = [t.clone().requires_grad_(True) for t in tensors]
+        g2 = torch.autograd.grad(fn_ref(*ts2).pow(2).sum(), ts2, create_graph=True)
+        h2 = torch.autograd.grad(sum((g * g).sum() for g in g2), ts2)
+        for u, v_t in zip(h1, h2):
+            assert torch.allclose(u, v_t, atol=1e-4, rtol=1e-4)
+
+    check_second_order(norm, _ref_rms_norm, (torch.randn(2, 5, 12),))
+    check_second_order(lambda z: rope_rms_norm(z, cos, sin), lambda z: _ref_rope_rms_norm(z, cos, sin), (x,))
+    check_second_order(swiglu_rms_norm, _ref_swiglu_rms_norm, (fc,))
+    check_second_order(residual_mix, lambda u, v_t, c, d: c * u + d * v_t, (x, x0, a, b))
+    q_s, k_s, v_s = torch.randn(1, 6, 2, 8) * 0.5, torch.randn(1, 6, 1, 8) * 0.5, torch.randn(1, 6, 1, 8) * 0.5
+    with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+        check_second_order(lambda u, w, z: _tiled_attention(u, w, z, 3),
+                           lambda u, w, z: _ref_attention(u, w, z, 3), (q_s, k_s, v_s))
+
+    prev_device = torch.get_default_device()
+    try:
+        torch.set_default_device("meta")
+        xm = torch.randn(2, 5, 1, 12, device="cpu", requires_grad=True)
+        fcm = torch.randn(2, 5, 16, device="cpu", requires_grad=True)
+        x0m = torch.randn(2, 5, 1, 12, device="cpu", requires_grad=True)
+        am, bm = torch.tensor(1.0, device="cpu", requires_grad=True), torch.tensor(0.2, device="cpu", requires_grad=True)
+        qm = torch.randn(1, 6, 1, 12, device="cpu", requires_grad=True)
+        km = torch.randn(1, 6, 1, 12, device="cpu", requires_grad=True)
+        vm = torch.randn(1, 6, 1, 12, device="cpu", requires_grad=True)
+        cm, sm = cos.to("cpu"), sin.to("cpu")
+        (norm(xm).sum() + rope_rms_norm(xm, cm, sm).sum() + swiglu_rms_norm(fcm).sum()
+         + residual_mix(xm, x0m, am, bm).sum() + _tiled_attention(qm, km, vm, 4).sum()).backward()
+    finally:
+        torch.set_default_device(prev_device)
+    assert all(t.grad is not None and t.grad.device.type == "cpu" for t in (xm, fcm, x0m, am, bm, qm, km, vm))
+
+
+@pytest.mark.parametrize("slope", [False, True])
+@pytest.mark.parametrize("places", [False, True])
+def test_hierarchical_head_full_vocab_native_and_vectorized_parity(slope, places):
+    torch.manual_seed(27)
+    head = HierarchicalHead(width=19, vocab_size=65, group_size=13, slope=slope, places=places)
+    with torch.no_grad():
+        head.router.weight.normal_(0, 0.3)
+        for tail in head.tails:
+            tail.weight.normal_(0, 0.3)
+        if head.log_slope is not None:
+            head.log_slope.fill_(-0.4)
+        if head.places is not None:
+            head.places.copy_(torch.randperm(65))
+
+    x1 = torch.randn(1, 1, 19)
+    with torch.no_grad():
+        got1 = head(x1, targets=None)
+        ref1 = _ref_hierarchical_head(head, x1, targets=None)
+    assert torch.allclose(got1, ref1, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(got1.exp().sum(-1), torch.ones(1, 1), atol=1e-5)
+
+    with torch.no_grad():
+        head.tails[2].weight.mul_(-1.5)
+        got_mut = head(x1, targets=None)
+        ref_mut = _ref_hierarchical_head(head, x1, targets=None)
+    assert torch.allclose(got_mut, ref_mut, atol=1e-5, rtol=1e-5)
+
+    x5 = torch.randn(2, 5, 19)
+    h1, h2 = x5.clone().requires_grad_(True), x5.clone().requires_grad_(True)
+    go = torch.randn(2, 5, 65) * 0.05
+    head_ref = copy.deepcopy(head)
+    head.zero_grad(set_to_none=True)
+    head_ref.zero_grad(set_to_none=True)
+    lp1 = _ref_hierarchical_head(head_ref, h1, targets=None)
+    lp2 = head(h2, targets=None)
+    lp1.backward(go)
+    lp2.backward(go)
+    assert torch.allclose(lp2, lp1, atol=1e-5)
+    assert torch.allclose(h2.grad, h1.grad, atol=1e-5)
+    for (n, p1), (_, p2) in zip(head_ref.named_parameters(), head.named_parameters()):
+        assert torch.allclose(p2.grad, p1.grad, atol=1e-5), n
+
+    if not slope and not places:
+        big = HierarchicalHead(width=11, vocab_size=600, group_size=2, slope=True, places=False)
+        with torch.no_grad():
+            big.router.weight.normal_(0, 0.2)
+            for tail in big.tails:
+                tail.weight.normal_(0, 0.2)
+            big.log_slope.fill_(-0.2)
+            xb = torch.randn(1, 1, 11)
+            assert torch.allclose(big(xb), _ref_hierarchical_head(big, xb), atol=1e-5)
+
+        huge = HierarchicalHead(width=1, vocab_size=16, group_size=8)
+        with torch.no_grad():
+            huge.router.weight.fill_(1e8)
+            for tail in huge.tails:
+                tail.weight.fill_(1e8)
+            assert huge(torch.ones(1, 1)).exp().sum().item() == pytest.approx(1.0, abs=1e-5)
+            huge.router.weight.zero_()
+            for tail in huge.tails:
+                tail.weight.zero_()
+            handle = huge.router.register_forward_hook(lambda _m, _i, out: out + torch.tensor([[2.0, 0.0]]))
+            try:
+                got_hook = huge(torch.ones(1, 1))
+                ref_hook = _ref_hierarchical_head(huge, torch.ones(1, 1))
+                assert torch.allclose(got_hook, ref_hook, atol=1e-5)
+            finally:
+                handle.remove()
+            huge.tails[0].weight[0, 0] = 1.00390625
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                assert torch.allclose(huge(torch.ones(1, 1)), _ref_hierarchical_head(huge, torch.ones(1, 1)), atol=1e-5)
+
+
+def test_spelling_embed_sparse_lookup_matches_full_embedding_bag():
+    torch.manual_seed(28)
+    cfg = GPTConfig(sequence_len=32, vocab_size=64, n_layer=1, n_embd=24, head_group=16, spelling_trigrams=128)
+    model = GPT(cfg)
+    model.init_weights()
+    rows_list = []
+    offsets = [0]
+    for tok in range(64):
+        n_tri = 0 if tok == 63 else (tok % 4) + 1
+        rows_list.extend([(tok * 7 + k * 13) % 128 for k in range(n_tri)])
+        offsets.append(len(rows_list))
+    model.spelling_rows = torch.tensor(rows_list, dtype=torch.long)
+    model.spelling_offsets.copy_(torch.tensor(offsets, dtype=torch.long))
+    with torch.no_grad():
+        model.spelling.weight.normal_(0, 0.5)
+
+    for idx in (
+        torch.empty((1, 0), dtype=torch.long),
+        torch.tensor([[63]]),
+        torch.tensor([[5]]),
+        torch.tensor([[63, 63, 63]]),
+        torch.tensor([[0, 5, 5, 12, 63, 5]]),
+        torch.arange(48).view(2, 24),
+    ):
+        model.spelling.zero_grad(set_to_none=True)
+        got = model._spelling_embed(idx)
+        go = torch.randn_like(got)
+        if got.numel():
+            got.backward(go)
+        g_got = None if model.spelling.weight.grad is None else model.spelling.weight.grad.clone()
+
+        model.spelling.zero_grad(set_to_none=True)
+        ref = F.embedding(idx, model.spelling(model.spelling_rows, model.spelling_offsets))
+        if ref.numel():
+            ref.backward(go)
+        g_ref = None if model.spelling.weight.grad is None else model.spelling.weight.grad.clone()
+
+        assert torch.allclose(got, ref, atol=1e-6)
+        if g_ref is not None:
+            assert g_got is not None
+            assert torch.allclose(g_got, g_ref, atol=1e-5)
+
+    model_bf = copy.deepcopy(model).to(torch.bfloat16)
+    with torch.no_grad():
+        tok_bf = torch.tensor([[2]])
+        assert torch.equal(
+            model_bf._spelling_embed(tok_bf),
+            F.embedding(tok_bf, model_bf.spelling(model_bf.spelling_rows, model_bf.spelling_offsets)),
+        )
+
+    model_meta = copy.deepcopy(model).to("meta")
+    for shape in ((1, 1), (1, 2)):
+        assert model_meta._spelling_embed(torch.empty(shape, dtype=torch.long, device="meta")).shape == (*shape, 24)
+
+
+def test_native_ops_v2_are_thread_safe_under_concurrent_openmp_teams():
+    torch.manual_seed(29)
+    prev_threads = torch.get_num_threads()
+    try:
+        B, T, H, D = 2, 136, 1, 256
+        assert B * T * H * D >= 65_536
+        theta = torch.randn(1, T, 1, D // 2)
+        cos, sin = theta.cos(), theta.sin()
+        head = HierarchicalHead(width=128, vocab_size=1024, group_size=64, slope=True)
+        with torch.no_grad():
+            head.router.weight.normal_(0, 0.1)
+            for tail in head.tails:
+                tail.weight.normal_(0, 0.1)
+            head.log_slope.fill_(-0.3)
+
+        inputs = [
+            (
+                torch.randn(B, T, H, D) * 0.5,
+                torch.randn(B, T, H, D) * 0.5,
+                torch.randn(B, T, 2 * D) * 0.5,
+                torch.randn(B, T, H, D) * 0.05,
+                torch.randn(1, 1, 128),
+            )
+            for _ in range(4)
+        ]
+
+        def run_all(item, nt):
+            torch.set_num_threads(nt)
+            x0, k0, fc0, go, hx = item
+            x = x0.clone().requires_grad_(True)
+            k = k0.clone().requires_grad_(True)
+            fc = fc0.clone().requires_grad_(True)
+            a = torch.tensor(1.05, requires_grad=True)
+            b = torch.tensor(0.15, requires_grad=True)
+            m = residual_mix(x, k, a, b)
+            q = rope_rms_norm(m, cos, sin)
+            kv = rope_rms_norm(k, cos, sin)
+            y = _tiled_attention(q, kv, kv, window=64)
+            y = norm(y)
+            sw = swiglu_rms_norm(fc)
+            loss = (y * go).sum() + sw.sum() * 0.01
+            grads = torch.autograd.grad(loss, (x, k, fc, a, b))
+            with torch.no_grad():
+                lp = head(hx)
+            return y.detach(), sw.detach(), lp, grads
+
+        refs = [run_all(item, 1) for item in inputs]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            got = list(pool.map(lambda item: run_all(item, 2), inputs))
+
+        for (yr, swr, lpr, gsr), (yg, swg, lpg, gsg) in zip(refs, got):
+            assert torch.allclose(yg, yr, atol=1e-5)
+            assert torch.allclose(swg, swr, atol=1e-5)
+            assert torch.allclose(lpg, lpr, atol=1e-5)
+            for gr, gg in zip(gsr, gsg):
+                assert torch.allclose(gg, gr, atol=1e-4, rtol=1e-4)
+    finally:
+        torch.set_num_threads(prev_threads)

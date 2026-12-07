@@ -3,3 +3,4 @@
 - [doing] 16 vCPU / 32 GiB 機の入荷自動購入を監視中。取得でき次第セットアップし、既存 4 台の集約・整理を相談する。
 - [todo] 16 時間検証の結果を踏まえ、1B+ トークン COUNT テーブル（`--count-table-mmap`）など次段階のスケーリング候補を検証する。
 - [done] 閉ループ生成健全性チェック（`generation_check.py`: `T=1.0` での厳密バイト長一致 raw DEFLATE 比 `zlib_ratio`＋閉ループ `self_bpb` ドリフト＋分布正規化チェック）を実装・クロスベンダーレビュー・全 446 テスト通過・4 時間実モデル 7 アームでキャリブレーション完了（[generation-check.md](docs/research/experiments/generation-check.md)）。
+- [done] Track A 第 2 弾（数式不変 CPU 最適化：ブロック分割アテンション、`rms_norm` / `rope+norm` / `swiglu+norm` / `residual_mix` の AVX2+FMA+OpenMP 融合、単一トークン `HierarchicalHead`、疎 `spelling` 参照、ゼロコピー動的 KV キャッシュ、プロンプト先読み時の head スキップ）を実装・クロスベンダーレビュー・全 479 テスト通過・実テキスト 5 ラウンド交互 A/B で学習 +17.2%（1.17x）・キャッシュ付き生成 2.35x（17.0 -> 40.1 tok/s）を確認（[native-cpu-kernels.md](docs/research/experiments/native-cpu-kernels.md)）。

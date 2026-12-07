@@ -3,7 +3,7 @@ import torch
 import torch.nn.functional as F
 
 from gpt import (GPT, MLP, CausalGatedConv, GatedState, GPTConfig, HashedMLP, ProductKeyMemory, current_names,
-                 muon_step_fused, pair_rows)
+                 muon_step_fused, norm, pair_rows)
 
 HYBRID = dict(n_layer=4, attention_dim=24, mixers="CACA", mlp="swiglu")
 PAIRS = dict(HYBRID, mlp_hidden=16, conv_hidden=16, shared_decays=True, pair_buckets=(61, 67))
@@ -487,7 +487,7 @@ def test_the_tokens_that_go_on_leave_the_last_block_with_the_state_it_gave_them_
     _, last, on, hidden = deep_reads(model, x)
     for row in range(2):
         went = on[row].nonzero()[:, 0]
-        assert torch.equal(hidden[row, went], F.rms_norm(last[row, :len(went)], (last.size(-1),)))
+        assert torch.equal(hidden[row, went], norm(last[row, :len(went)]))
 
 
 @pytest.mark.parametrize("share, nearest", [(0.75, 1.0), (0.25, 0.0)])

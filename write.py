@@ -67,11 +67,18 @@ class Reader:
             return None
         return cls(model, online, in_context)
 
-    def next(self, token, following=-1):
+    def next(self, token, following=-1, need_logits=True):
         """The log-probabilities (vocab,) of the token after `token`, which is read at the row's next position;
         `following`, the token known to come next (-1 if none), teaches the online mixing as OnlineMixture learns from
-        the tokens that it is told follow."""
+        the tokens that it is told follow. When `need_logits=False` and no online mixture needs per-step probabilities,
+        updates all caches without evaluating the full-vocabulary head and returns None."""
         self.read.append(token)
+        if self.online is None and not need_logits:
+            self.model.step(token, self.cache, logits=False)
+            if self.in_context is not None:
+                self.ic_state.advance(token, learn=self._ic_learn)
+                self._ic_learn = following >= 0
+            return None
         own, hidden = self.model.step(token, self.cache)
         if self.online is None:
             log_probs = own
@@ -114,9 +121,14 @@ def write_steps(predictor, prompt, tokens, context=EVAL_LENGTH, temperature=1.0,
             reader = None
         if reader is not None:
             try:
-                for token in unread:
+                last_i = len(unread) - 1
+                for i, token in enumerate(unread):
                     at = len(reader.read)
-                    log_probs = reader.next(token, read[at + 1] if at + 1 < given else -1)
+                    log_probs = reader.next(
+                        token,
+                        read[at + 1] if at + 1 < given else -1,
+                        need_logits=(i == last_i),
+                    )
             except RuntimeError:  # a part failed: read whole, as the mixing then leaves it out
                 reader = None
             unread = []
