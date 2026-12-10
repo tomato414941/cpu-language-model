@@ -245,6 +245,282 @@ def count_lookup_raw(idx, bos, k, keys, tokens, scores, tokens0, scores0, levels
     return (toks[:, -1:], probs[:, -1:]) if last else (toks, probs)
 
 
+_COUNT_LOOKUP_COMPACT_ARGTYPES = [
+    _pointer, _int, _int, _int64, _int, _int,
+    _pointer, _pointer, _pointer, _pointer, _pointer, _pointer, _pointer,
+    _pointer, _pointer, _pointer, _pointer,
+    _pointer, _pointer,
+]
+
+
+@cache
+def _count_encode_chunk_kernel():
+    try:
+        fn = _native.count_encode_chunk
+    except (AttributeError, OSError) as error:
+        raise RuntimeError(
+            "compact COUNT encoding requires rebuilding the native kernels with native/build.sh"
+        ) from error
+    fn.argtypes = [
+        _pointer, _pointer, _int64, _int, _int, _pointer,
+        _pointer, _pointer, ctypes.c_uint64, _pointer,
+    ]
+    fn.restype = _int
+    return fn
+
+
+@cache
+def _count_lookup_compact_kernels():
+    try:
+        scaled = _native.count_lookup_compact
+        raw = _native.count_lookup_compact_raw
+        scaled_last = _native.count_lookup_compact_last
+        raw_last = _native.count_lookup_compact_raw_last
+    except (AttributeError, OSError) as error:
+        raise RuntimeError(
+            "compact COUNT lookup requires rebuilding the native kernels with native/build.sh"
+        ) from error
+    for fn in (scaled, raw, scaled_last, raw_last):
+        fn.argtypes = _COUNT_LOOKUP_COMPACT_ARGTYPES
+        fn.restype = None
+    return scaled, raw, scaled_last, raw_last
+
+
+_COUNT_ENCODE_OK = 0
+_COUNT_ENCODE_ERR_ARGS = 1
+_COUNT_ENCODE_ERR_EMPTY_GAP = 2
+_COUNT_ENCODE_ERR_EMPTY_TOK = 3
+_COUNT_ENCODE_ERR_TOKEN_OOB = 4
+_COUNT_ENCODE_ERR_ROW_LEN = 5
+_COUNT_ENCODE_ERR_CAPACITY = 6
+
+_COMPACT_BLOCK_ROWS = 56
+_COMPACT_BLOCK_BYTES = 64
+_COMPACT_HOT_TOKENS = 63
+_COMPACT_MAX_K = 63
+_COMPACT_MIN_BUCKET_BITS = 16
+_COMPACT_MAX_BUCKET_BITS = 22
+
+
+@cache
+def _compact_dtypes():
+    import numpy as np
+
+    return {
+        "u8": (np.ndarray, np.dtype(np.uint8), torch.uint8, 1),
+        "u16": (np.ndarray, np.dtype(np.uint16), torch.uint16, 2),
+        "u32": (np.ndarray, np.dtype(np.uint32), torch.uint32, 4),
+        "f32": (np.ndarray, np.dtype(np.float32), torch.float32, 4),
+    }
+
+
+def _validate_c_buffer(arr, name, spec, *, ndim=None, shape=None):
+    ndarray_cls, dt, expected_torch, itemsize = spec
+    if isinstance(arr, ndarray_cls):
+        if arr.dtype != dt:
+            raise ValueError(f"{name} must have dtype {dt}, got {arr.dtype}")
+        if not arr.flags.c_contiguous:
+            raise ValueError(f"{name} must be C-contiguous")
+        arr_shape = arr.shape
+        ptr = arr.ctypes.data
+    elif isinstance(arr, torch.Tensor):
+        if arr.device.type != "cpu":
+            raise ValueError(f"{name} must be on CPU")
+        if not arr.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
+        if arr.dtype != expected_torch:
+            raise ValueError(f"{name} must have dtype {expected_torch}, got {arr.dtype}")
+        arr_shape = tuple(arr.shape)
+        ptr = arr.data_ptr()
+    else:
+        raise TypeError(f"{name} must be a numpy ndarray or CPU torch Tensor, got {type(arr).__name__}")
+    if ndim is not None and len(arr_shape) != ndim:
+        raise ValueError(f"{name} must be {ndim}D, got shape {arr_shape}")
+    if shape is not None and arr_shape != shape:
+        raise ValueError(f"{name} must have shape {shape}, got {arr_shape}")
+    if itemsize > 1 and 0 not in arr_shape and (ptr % itemsize) != 0:
+        raise ValueError(f"{name} buffer is not {itemsize}-byte aligned")
+    return ptr, arr_shape
+
+
+def count_encode_chunk(tokens, scores, vocab, hot_rank, row_lens=None, out_buf=None):
+    """Encode M rows of (uint16[M, k], uint8[M, k]) into compact-v2 row lengths and entry bytes.
+
+    Optional preallocated contiguous uint8 buffers `row_lens` (>= M) and `out_buf` avoid per-chunk allocation.
+    Returns `(row_lens[:M], out_buf[:written])` views.
+    """
+    import numpy as np
+
+    if isinstance(vocab, bool) or not isinstance(vocab, int) or vocab <= 0 or vocab > 65536:
+        raise ValueError(f"vocab must be an int in 1..65536, got {vocab!r}")
+    if tokens.ndim != 2 or tokens.dtype != np.uint16:
+        raise ValueError(f"tokens must be 2D uint16, got shape {tokens.shape} dtype {tokens.dtype}")
+    if scores.shape != tokens.shape or scores.dtype != np.uint8:
+        raise ValueError(f"scores must be uint8 with shape {tokens.shape}, got shape {scores.shape} dtype {scores.dtype}")
+    if hot_rank.ndim != 1 or hot_rank.dtype != np.int8 or len(hot_rank) != vocab:
+        raise ValueError(f"hot_rank must be 1D int8 of length {vocab}, got shape {hot_rank.shape} dtype {hot_rank.dtype}")
+
+    tokens = np.require(tokens, dtype=np.uint16, requirements=["C", "A"])
+    scores = np.ascontiguousarray(scores)
+    hot_rank = np.ascontiguousarray(hot_rank)
+    m, k = tokens.shape
+    if row_lens is None:
+        row_lens = np.empty(m, dtype=np.uint8)
+    elif (
+        row_lens.ndim != 1
+        or row_lens.dtype != np.uint8
+        or not row_lens.flags.c_contiguous
+        or not row_lens.flags.writeable
+        or len(row_lens) < m
+    ):
+        raise ValueError(f"row_lens must be writeable contiguous 1D uint8 of length >= {m}")
+    if out_buf is None:
+        out_buf = np.empty(m * min(255, 4 * k), dtype=np.uint8)
+    elif (
+        out_buf.ndim != 1
+        or out_buf.dtype != np.uint8
+        or not out_buf.flags.c_contiguous
+        or not out_buf.flags.writeable
+    ):
+        raise ValueError("out_buf must be writeable contiguous 1D uint8")
+
+    written = ctypes.c_uint64(0)
+    status = _count_encode_chunk_kernel()(
+        tokens.ctypes.data, scores.ctypes.data, m, k, vocab, hot_rank.ctypes.data,
+        row_lens.ctypes.data, out_buf.ctypes.data, len(out_buf), ctypes.byref(written),
+    )
+    if status != _COUNT_ENCODE_OK:
+        messages = {
+            _COUNT_ENCODE_ERR_ARGS: "invalid arguments to count_encode_chunk",
+            _COUNT_ENCODE_ERR_EMPTY_GAP: "non-contiguous EMPTY gap in COUNT row",
+            _COUNT_ENCODE_ERR_EMPTY_TOK: "non-zero token in EMPTY COUNT slot",
+            _COUNT_ENCODE_ERR_TOKEN_OOB: f"COUNT token id >= vocab ({vocab})",
+            _COUNT_ENCODE_ERR_ROW_LEN: "encoded COUNT row exceeds 255 bytes",
+            _COUNT_ENCODE_ERR_CAPACITY: "compact encode output buffer capacity exceeded",
+        }
+        if status in messages:
+            raise ValueError(messages[status])
+        raise RuntimeError(f"count_encode_chunk failed with status {status}")
+    return row_lens[:m], out_buf[: written.value]
+
+
+def _run_count_lookup_compact(
+    kernel, idx, bos, k,
+    buckets, bucket_bits, keys, blocks, entries, hot_tokens,
+    tokens0, scores0, levels, out_shape, out_t=None,
+):
+    idx = _tokens(idx)
+    B, T = idx.shape
+    if B > _INT32_MAX or T > _INT32_MAX:
+        raise OverflowError("COUNT lookup dimensions exceed 32-bit C int bounds")
+    if isinstance(k, bool) or not isinstance(k, int) or k < 1 or k > _COMPACT_MAX_K:
+        raise ValueError(f"compact-v2 requires 1 <= k <= {_COMPACT_MAX_K}, got {k!r}")
+    num_orders = len(keys)
+    if not (len(buckets) == len(bucket_bits) == len(blocks) == len(entries) == num_orders):
+        raise ValueError("compact COUNT order lists must have equal length")
+
+    dtypes = _compact_dtypes()
+    u8, u16, u32, f32 = dtypes["u8"], dtypes["u16"], dtypes["u32"], dtypes["f32"]
+
+    hot_ptr, _ = _validate_c_buffer(hot_tokens, "hot_tokens", u16, shape=(_COMPACT_HOT_TOKENS,))
+    tok0_ptr, _ = _validate_c_buffer(tokens0, "tokens0", u16, shape=(k,))
+    sc0_ptr, _ = _validate_c_buffer(scores0, "scores0", u8, shape=(k,))
+    lvl_ptr, _ = _validate_c_buffer(levels, "levels", f32, shape=(256,))
+
+    bkt_ptrs_list = []
+    bbits_list = []
+    key_ptrs_list = []
+    lengths_list = []
+    blk_ptrs_list = []
+    ent_ptrs_list = []
+    ent_lens_list = []
+    for i in range(num_orders):
+        key_ptr, (rows,) = _validate_c_buffer(keys[i], f"keys[{i}]", u32, ndim=1)
+        if rows >= (1 << 32):
+            raise ValueError(f"keys[{i}] length {rows} exceeds uint32 range")
+        bbits = bucket_bits[i]
+        if isinstance(bbits, bool) or not isinstance(bbits, int):
+            raise ValueError(f"bucket_bits[{i}] must be an int, got {bbits!r}")
+        if rows == 0:
+            if bbits != 0:
+                raise ValueError(f"empty order {i} must have bucket_bits == 0, got {bbits}")
+            bkt_ptr, _ = _validate_c_buffer(buckets[i], f"buckets[{i}]", u32, ndim=1)
+            blk_ptr, _ = _validate_c_buffer(blocks[i], f"blocks[{i}]", u8, shape=(0, _COMPACT_BLOCK_BYTES))
+        else:
+            if not (_COMPACT_MIN_BUCKET_BITS <= bbits <= _COMPACT_MAX_BUCKET_BITS):
+                raise ValueError(
+                    f"bucket_bits[{i}]={bbits} out of range {_COMPACT_MIN_BUCKET_BITS}..{_COMPACT_MAX_BUCKET_BITS}"
+                )
+            bkt_ptr, _ = _validate_c_buffer(buckets[i], f"buckets[{i}]", u32, shape=((1 << bbits) + 1,))
+            expected_blocks = (rows + _COMPACT_BLOCK_ROWS - 1) // _COMPACT_BLOCK_ROWS
+            blk_ptr, _ = _validate_c_buffer(
+                blocks[i], f"blocks[{i}]", u8, shape=(expected_blocks, _COMPACT_BLOCK_BYTES),
+            )
+        ent_ptr, (ent_len,) = _validate_c_buffer(entries[i], f"entries[{i}]", u8, ndim=1)
+        bkt_ptrs_list.append(bkt_ptr)
+        bbits_list.append(bbits)
+        key_ptrs_list.append(key_ptr)
+        lengths_list.append(rows)
+        blk_ptrs_list.append(blk_ptr)
+        ent_ptrs_list.append(ent_ptr)
+        ent_lens_list.append(ent_len)
+
+    t_out = T if out_t is None else out_t
+    out_tokens = idx.new_empty((B, t_out, *out_shape), dtype=torch.int64)
+    out_weights = idx.new_empty((B, t_out, *out_shape), dtype=torch.float32)
+    bkt_ptrs = (ctypes.c_void_p * num_orders)(*bkt_ptrs_list)
+    bbits_arr = (ctypes.c_int * num_orders)(*bbits_list)
+    key_ptrs = (ctypes.c_void_p * num_orders)(*key_ptrs_list)
+    lengths = (ctypes.c_int64 * num_orders)(*lengths_list)
+    blk_ptrs = (ctypes.c_void_p * num_orders)(*blk_ptrs_list)
+    ent_ptrs = (ctypes.c_void_p * num_orders)(*ent_ptrs_list)
+    ent_lens = (ctypes.c_uint64 * num_orders)(*ent_lens_list)
+    kernel(
+        idx.data_ptr(), B, T, bos, k, num_orders,
+        bkt_ptrs, bbits_arr, key_ptrs, lengths, blk_ptrs, ent_ptrs, ent_lens,
+        hot_ptr, tok0_ptr, sc0_ptr, lvl_ptr,
+        out_tokens.data_ptr(), out_weights.data_ptr(),
+    )
+    return out_tokens, out_weights
+
+
+def count_lookup_compact(
+    idx, bos, k, buckets, bucket_bits, keys, blocks, entries, hot_tokens, tokens0, scores0, levels, last=False
+):
+    """Look up compact-v2 COUNT n-gram candidates for every position of idx (B, T) across order 0 and orders
+    1..len(keys) (native/count_lookup.c). Returns (tokens: int64[B, T, (len(keys)+1)*k],
+    weights: float32[B, T, (len(keys)+1)*k]), or time length 1 when `last=True`."""
+    scaled, _, scaled_last, _ = _count_lookup_compact_kernels()
+    if last and idx.shape[1] > 0:
+        return _run_count_lookup_compact(
+            scaled_last, idx, bos, k, buckets, bucket_bits, keys, blocks, entries, hot_tokens,
+            tokens0, scores0, levels, ((len(keys) + 1) * k,), out_t=1,
+        )
+    toks, wts = _run_count_lookup_compact(
+        scaled, idx, bos, k, buckets, bucket_bits, keys, blocks, entries, hot_tokens,
+        tokens0, scores0, levels, ((len(keys) + 1) * k,),
+    )
+    return (toks[:, -1:], wts[:, -1:]) if last else (toks, wts)
+
+
+def count_lookup_compact_raw(
+    idx, bos, k, buckets, bucket_bits, keys, blocks, entries, hot_tokens, tokens0, scores0, levels, last=False
+):
+    """Look up compact-v2 COUNT n-gram candidates returning unscaled per-order conditional probabilities
+    (tokens: int64[B, T, len(keys)+1, k], probs: float32[B, T, len(keys)+1, k]), or time length 1 when `last=True`."""
+    _, raw, _, raw_last = _count_lookup_compact_kernels()
+    if last and idx.shape[1] > 0:
+        return _run_count_lookup_compact(
+            raw_last, idx, bos, k, buckets, bucket_bits, keys, blocks, entries, hot_tokens,
+            tokens0, scores0, levels, (len(keys) + 1, k), out_t=1,
+        )
+    toks, probs = _run_count_lookup_compact(
+        raw, idx, bos, k, buckets, bucket_bits, keys, blocks, entries, hot_tokens,
+        tokens0, scores0, levels, (len(keys) + 1, k),
+    )
+    return (toks[:, -1:], probs[:, -1:]) if last else (toks, probs)
+
+
 _CTX_MAX_ORDER = 64
 _INT32_MAX = (1 << 31) - 1
 _INT64_MIN = -(1 << 63)

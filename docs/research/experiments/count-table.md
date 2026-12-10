@@ -97,3 +97,46 @@ Both runs reported `zero_prob_targets = 0`, `non_finite_steps = 0`, and `max_log
 - **Zero throughput or single-prompt RSS penalty from `--count-table-mmap`, with a clear RAM ceiling for the next step**: the `1.60 GiB` mmap table showed no paging stalls (`0 B` swap), no training slowdown (`3,327` vs `3,293` median tok/s), no `write.py` slowdown (`90.8–94.7` tok/s, `1.4s` load), and `+0 MB` `write.py` peak RSS (`1,447 MB`). Training peak RSS rose `+1,023 MB` (`5,000 -> 6,023 MB`) on 7.6 GiB RAM (~1.6 GiB headroom left) and 20-prompt batch `generation_check.py` peak RSS rose `+736 MB` (`2,100 -> 2,836 MB`). Scaling further to 3B–5B+ tokens uncompressed will therefore require either compact table packing or a >=16–32 GiB RAM host.
 - **Generation soundness trade-offs**: `1B-f6` improved `human_bpb` by `-3.37%` (`1.4983 -> 1.4478`) and removed late-sequence drift (`self_bpb_late_ratio 1.0458 -> 0.9950`) at `68.9 tok/s`, while `zlib_ratio` rose slightly (`1.0988 -> 1.1270`, min `0.939`) and `self_vs_human_bpb` widened slightly (`1.0023 -> 1.0845`). At 4h (~48M tokens), `write.py` text remains incoherent; 16h+ scaling with `1B-f6` is the next check.
 - **Adopted**: `count-v2x16k-1b-f6` with `--count-table-mmap` and decoupled `--count-output` replaces `count-v2x16k-200m` as the default COUNT baseline on 8 GiB+ CPU hosts.
+
+## Lossless compact COUNT table format (`compact-v2`)
+
+Run on 2026-12-10. The 1B-token `flat-v1` table (`1.60 GiB`) left only 1.6 GiB of RAM headroom on a 7.6 GiB server during training. The `compact-v2` format reduces table size and resident memory by more than 2x while returning bit-exact identical candidates and probabilities to `flat-v1`.
+
+### Format and tooling
+
+`count_table.py` accepts `--format compact-v2` to write the compact format directly during a build, and `--pack <src>` to convert an existing `flat-v1` directory without recounting tokens. `CountTable` reads `manifest.json` and loads either `flat-v1` or `compact-v2` transparently.
+
+For each n-gram order from 1 to 5, `compact-v2` replaces fixed 32-byte rows with four arrays:
+
+1. A bucket directory (`buckets_<n>.npy`, `uint32`) indexed by the top 16 to 22 bits of the 64-bit history hash, paired with sorted 32-bit suffix keys (`keys_<n>.npy`, `uint32`).
+2. A 64-byte block index (`blocks_<n>.npy`) covering 56 rows per block. Each block holds one `uint64` byte offset into the entry stream and 56 `uint8` row lengths.
+3. A contiguous entry byte stream (`entries_<n>.npy`, `uint8`) storing only non-empty continuations. Continuations in the top 63 hot tokens use 1 byte plus a 1-byte quantized score. All other tokens use 2 bytes plus a 1-byte quantized score.
+
+Native C kernels in `native/count_lookup.c` implement both encoding (`count_encode_chunk`) and lookup (`count_lookup_compact*`), matched by a Python reference implementation in `count_table.py`.
+
+### Benchmark (`count-v2x16k-200m`, `mmap=True`)
+
+Measured on `count-v2x16k-200m` (`19,484,610` rows across 1 to 5-grams, `k=8`) on an 8-vCPU Linux host (`OMP_NUM_THREADS=4`, 5 idle cores, `nice -n 19`) using held-out tokens from `data-v2x16k` across 5 interleaved rounds. Order hit rates on the held-out batch were `100.0%` (1-gram), `91.80%` (2-gram), `56.47%` (3-gram), `24.49%` (4-gram), and `10.55%` (5-gram).
+
+| Metric | `flat-v1` | `compact-v2` | Comparison |
+|---|---:|---:|---:|
+| Disk size (19.48M rows) | 594.63 MiB | 256.74 MiB | 2.316x smaller |
+| Bytes per row | 32.00 B | 13.82 B | -56.8% |
+| Pack time (`--pack`) | — | 4.15 s | 901 MiB peak RSS, 0 swaps |
+| Held-out parity errors | 0 | 0 | Bit-exact (`raw`, `last`, `mmap`) |
+| Warm 64-batch peak RSS (`VmHWM`) | 824.25 MB | 487.03 MB | -337.22 MB (2.24x lower table RSS) |
+| Single-prompt peak RSS (`VmHWM`, 160 steps) | 341.53 MB | 293.17 MB | -48.36 MB (load 31.1 ms vs 3.7 ms) |
+| Batch lookup (`B=16, T=512, raw=True`) | 5.025 ms (4.871–5.466) | 5.588 ms (5.409–5.778) | +0.563 ms (0.899x) |
+| Batch lookup (`B=16, T=512, raw=False`) | 4.564 ms (4.177–4.860) | 5.124 ms (5.046–5.802) | +0.560 ms (0.891x) |
+| Training step (`w384l10`, `B=16, T=512`, `--count-output`) | 2,047.2 ms (2,024.5–2,119.9) | 2,041.6 ms (1,979.3–2,097.9) | Lookup is 0.25% vs 0.27% of step |
+| Single-token lookup (`B=1, T=512, last=True, raw=True`) | 34.57 us (p99 58.85 us) | 69.11 us (p99 109.77 us) | +34.54 us (~0.3% of 11 ms decode step) |
+
+Compact file breakdown on `count-v2x16k-200m`: `entries` `157.92 MiB`, `keys` `74.33 MiB`, `blocks` `21.24 MiB`, and `buckets` `3.25 MiB` (`bucket_bits` 16, 17, 18, 18, 17 for orders 1 to 5). Separate-process RSS probes started from a `215.1 MB` Python and PyTorch base. Training loss on `w384l10` matched identically (`22.078271` across all 3 rounds).
+
+### Findings (`compact-v2`)
+
+- **No measurable end-to-end speed penalty.** COUNT lookup is single-threaded C and consumes `0.27%` of a `w384l10` training step (`5.59 ms` out of `2,042 ms`). The `+0.56 ms` batch delta is `0.027%` of a training step, and the `+34.5 us` single-token delta (mostly Python FFI validation across 5 orders) is `~0.3%` of a `write.py` token step at `90 tok/s`.
+- **Fits 3B to 5B token tables on 8 GiB hosts.** At `13.82 B/row`, packing `count-v2x16k-1b-f6` (`53.62M` rows, `1.60 GiB` flat) projects to roughly `0.7 GiB` (`707 MiB` at `13.82 B/row`), saving about `0.9 GiB` of RAM. A 5B-token table (`~150M` rows, `~4.47 GiB` flat) projects to roughly `2.0 GiB` (`1.93 GiB` at `13.82 B/row`), fitting inside an 8 GiB RAM machine without swap.
+- **Full load-time corruption checks.** `_CompactLayout.load` validates every block's base offset and row-length sum in bounded 65,536-block chunks (`31.1 ms` on 200M rows) and rejects truncated, misaligned, or out-of-range tables before lookup.
+- **Next step.** Pack `count-v2x16k-1b-f6` after the 16-hour run finishes, verify RSS headroom on the 4-vCPU server, and build 3B to 5B token tables directly with `--format compact-v2`.
+
