@@ -140,3 +140,75 @@ Compact file breakdown on `count-v2x16k-200m`: `entries` `157.92 MiB`, `keys` `7
 - **Full load-time corruption checks.** `_CompactLayout.load` validates every block's base offset and row-length sum in bounded 65,536-block chunks (`31.1 ms` on 200M rows) and rejects truncated, misaligned, or out-of-range tables before lookup.
 - **Next step.** Pack `count-v2x16k-1b-f6` after the 16-hour run finishes, verify RSS headroom on the 4-vCPU server, and build 3B to 5B token tables directly with `--format compact-v2`.
 
+## 16-hour scaling with Round 2 kernels and the 1B-f6 COUNT table
+
+Run on 2026-12-10 and 2026-12-11 (commit `170c7e8`). Does the 4-hour gain from Round 2 native CPU kernels and the 5x larger `count-v2x16k-1b-f6` table hold after 16 hours of training (~191M tokens), and how close does a single 16-hour CPU run come to the 128-hour `w384l10` checkpoint?
+
+### Setup
+
+The 16-hour run (`runs/scale-16h-r2-count1b-f6-mmap/points/00016.001h`, commit `170c7e8`) used the same 4-vCPU, 7.6 GiB RAM server (`OMP_NUM_THREADS=4`, `--workers 1`) and recipe as the Round 1 16-hour arms in [count-output.md](count-output.md): `hybrid-pairs`, width 384, 10 layers, `v2x16k`, the 24-part nine-source mix, `--rate 0.25 --decay-over 16 --until 16 --eval-at 4 8 16 --average 0.998 --count-table runs/count-v2x16k-1b-f6 --count-table-mmap --count-output`.
+
+Training completed step `11,685` at `16.001h` after reading `191,447,040` tokens (`191.45M`). Intermediate points saved at `4.001h` (`step 2,855`, `46.78M` tokens, peak RSS `6,031 MB`) and `8.001h` (`step 5,701`, `93.41M` tokens, peak RSS `6,031 MB`). The 16-hour point was evaluated on `selection-05cd62cea5a690b1` (`knowledge-en-part-2`, context 2048) with `score.py` (plain and post-hoc `--in-context-cache`), `mixing.py` (solo and paired against the 128-hour `w384l10` checkpoint), `generation_check.py` (`T=1.0`, 20 Paloma prefixes, 256 tokens), and `write.py` (`T=0.8`, 160 tokens, 3 prompts).
+
+### Results (`score.py`, throughput, memory, and learned gates)
+
+The measure is bits per UTF-8 byte (lower is better). Round 1 16-hour arms (`5f20a9f`, from [count-output.md](count-output.md)) are shown as references.
+
+| Metric | R1 16h no-COUNT `base` (`5f20a9f`) | R1 16h `200M` (`5f20a9f`) | **R2 16h `1B-f6` mmap (`170c7e8`)** | **R2 `1B-f6` vs R1 `200M`** | R2 `1B-f6` vs R1 `base` |
+|---|---:|---:|---:|---:|---:|
+| `qa_bpb` (plain) | 1.8665 | 1.8112 | **1.7844** | **-1.48% (better)** | -4.40% |
+| `math_bpb` (plain) | 1.1233 | 1.0995 | **1.0792** | **-1.85% (better)** | -3.93% |
+| `code_bpb` (plain) | 1.3231 | 1.2689 | **1.2282** | **-3.21% (better)** | -7.17% |
+| `val_bpb` (plain) | 1.2367 | 1.2081 | **1.1798** | **-2.34% (better)** | -4.60% |
+| `qa_bpb` (+ post-hoc IC) | 1.8567 | 1.8040 | **1.7744** (-0.56%) | **-1.64% (better)** | -4.43% |
+| `math_bpb` (+ post-hoc IC) | 1.1248 | 1.1029 | **1.0828** (+0.34%) | **-1.82% (better)** | -3.73% |
+| `code_bpb` (+ post-hoc IC) | 1.3263 | 1.2729 | **1.2326** (+0.36%) | **-3.17% (better)** | -7.06% |
+| `val_bpb` (+ post-hoc IC) | 1.2353 | 1.2070 | **1.1789** (-0.08%) | **-2.33% (better)** | -4.57% |
+| Training steps and tokens (16h) | 9,788 / 160.37M | 9,681 / 158.61M | **11,685 / 191.45M** | +20.70% tokens | +19.38% tokens |
+| Train throughput (avg / median, range tok/s) | — | — | **3,326 / 3,359** (3,003 to 3,521) | — | — |
+| Train peak RSS (MB) | 4,364 | 5,132 | 6,041 | +909 MB (0 B swap) | +1,677 MB |
+| `score.py` plain wall time (s) | 806.4 | 834.5 | **648.1** | -22.3% | -19.6% |
+| `score.py` + post-hoc IC wall time (s) | 830.5 | 841.4 | **659.5** | -21.6% | -20.6% |
+| `write.py` speed (`T=0.8`, 3 prompts, tok/s) | 96.8 to 109.2 | 93.2 to 95.8 | **94.1 to 100.0** | 1.3 to 1.4 s load | — |
+| `write.py` peak RSS (MB) | 1,398 | 1,447 | **1,447** | **+0 MB** | +49 MB |
+| Learned `count_gates` | — | `[0.703, 0.186, 0.070]` | **`[0.851, 0.199, 0.070]`** | Higher input and mid gates | — |
+| `count_out_gate` `feat_mean_abs` / `hidden` | — | `0.5728` / `0.0469` | `0.4967` / `0.0446` | `bias[0] = 3.6263` | — |
+
+### Canonical `knowledge-en-part-2` (`mixing.py`, all 5 OLMES + 6 Paloma domains)
+
+`evaluation.improvement` (positive is better) comparing the 16-hour arms and the 128-hour pre-loop `w384l10` checkpoint (`whole-128h-r025-w384l10-v2x16k`, `1,225M` tokens, from [model-size.md](model-size.md)):
+
+| Model | `stem_qa` | `nonstem_qa` | `gen_qa` | `math` | `code` | Paloma `text` | KE2 vs R1 16h `200M` | KE2 vs R1 16h `base` | KE2 vs 128h `w384l10` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| R1 16h `base` (alone) | 1.9985 | 1.8599 | 1.5162 | 1.1233 | 1.3231 | 1.3894 | — | +0.00% | — |
+| R1 16h `200M` (alone) | 1.9628 | 1.7771 | 1.4908 | 1.0995 | 1.2689 | 1.3669 | +0.00% | +2.22% | — |
+| **R2 16h `1B-f6` mmap (alone)** | **1.9400** | **1.7450** | **1.4643** | **1.0792** | **1.2282** | **1.3440** | **+1.82%** | **+3.99%** | **-1.20%** |
+| 128h `w384l10` (alone) | 1.9819 | 1.7593 | 1.4330 | 1.0467 | 1.2086 | 1.3229 | — | — | +0.00% |
+| R1 16h `base` (+ own caches) | 1.9923 | 1.8481 | 1.4917 | 1.1218 | 1.3130 | 1.3810 | — | +0.00% | — |
+| R1 16h `200M` (+ own caches) | 1.9526 | 1.7700 | 1.4689 | 1.0984 | 1.2617 | 1.3601 | +0.00% | +2.13% | — |
+| **R2 16h `1B-f6` mmap (+ own caches)** | **1.9313** | **1.7379** | **1.4449** | **1.0781** | **1.2174** | **1.3381** | **+1.80%** | **+3.89%** | **-1.18%** |
+| 128h `w384l10` (+ own caches) | 1.9706 | 1.7509 | 1.4176 | 1.0460 | 1.1993 | 1.3170 | — | — | +0.00% |
+| 128h `w384l10` + R2 16h `1B-f6` ensemble (+ caches) | 1.8949 | 1.6926 | 1.3957 | 1.0226 | 1.1532 | 1.2939 | — | — | **+2.36%** |
+
+Compared with R1 16h `200M`, R2 16h `1B-f6` improved every OLMES and Paloma sub-domain (alone and with own continuous caches): `code` (-3.21% and -3.52%), `encyclopedia` (-2.74% and -2.68%), `books` (-2.07% and -2.06%), `math` (-1.85% and -1.84%), `nonstem_qa` (-1.81% and -1.81%), `web` (-1.80% and -1.78%), `papers` (-1.78% and -1.68%), `gen_qa` (-1.78% and -1.63%), `posts` (-1.26% and -1.21%), `stem_qa` (-1.16% and -1.09%), and `news` (-0.63% and -0.77%). Without continuous caches, R2 16h `1B-f6` alone beat R1 16h `200M` with continuous caches by `+1.27%`. With own caches, the single R2 16h `1B-f6` model also beat the 2-model R1 16h ensemble (`base + 200M`, from [count-output.md](count-output.md)) by `+0.47%`. Against its own 4-hour checkpoint (`ab-4h-r2-count1b-f6-mmap`), 16 hours gained `+6.84%` alone and `+6.23%` with own caches. Paired with `w384l10`'s continuous caches in `mixing.py models`, R2 16h `1B-f6` scored `qa_bpb 1.7680`, `math_bpb 1.0770`, `code_bpb 1.2169`, and `text 1.3360` (`-1.03%` against 128h `w384l10`).
+
+### Closed-loop generation soundness (`generation_check.py`, `T=1.0`, 20 Paloma prefixes, 256 tokens)
+
+| Arm (16h) | `human_bpb` | `zlib_ratio` | `zlib_ratio` min to max | `self_bpb` | `self_vs_human_bpb` | `self_bpb_late_ratio` | `eos_rate` | `tok/s` | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| R1 16h `200M` (plain, ref) | 1.4063 | 1.0741 | 0.971 to 1.202 | 1.4954 | 1.0633 | 0.9875 | 0.05 | 70.2 | 2,102 MB |
+| R1 16h `200M` (+ post-hoc IC, ref) | 1.4045 | 1.0755 | 0.936 to 1.274 | 1.4561 | 1.0361 | 0.9871 | 0.05 | 65.3 | 2,104 MB |
+| **R2 16h `1B-f6` mmap (plain)** | **1.3672** | 1.0701 | **0.520** to 1.239 | 1.4546 | 1.0639 | 0.9703 | 0.05 | 69.1 | 2,803 MB |
+| **R2 16h `1B-f6` mmap (+ post-hoc IC)** | **1.3658** | 1.0748 | **0.520** to 1.227 | 1.4682 | 1.0749 | 0.9941 | 0.05 | 68.7 | 2,805 MB |
+
+Both R2 16h runs reported `zero_prob_targets = 0`, `non_finite_steps = 0`, and `max_logprob_norm_err <= 7.5e-7`.
+
+### Findings (16-hour Round 2 and `1B-f6` scaling)
+
+- **The 5x COUNT and Round 2 gain holds at 16 hours.** Across 191.45M training tokens, R2 16h `1B-f6` beat R1 16h `200M` by `+1.82%` alone (`+1.80%` with own caches) and beat R1 16h `base` by `+3.99%` alone (`+3.89%` with own caches), with gains in every OLMES and Paloma sub-domain. This single 16-hour run compares both Round 2 kernels (`+20.70%` tokens over R1 `200M`) and the 5x table together rather than holding tokens constant. In the paired 4-hour decomposition above, about one quarter of the combined `+2.36%` gain came from Round 2 kernels and about three quarters came from the 5x COUNT table.
+- **Sustained reliance on the larger table.** Even after 191.45M training tokens, the model kept a higher input residual gate than R1 16h `200M` (`count_gates = [0.851, 0.199, 0.070]` versus `[0.703, 0.186, 0.070]`). Scaling from 4 hours to 16 hours stayed strong at `+6.84%` alone and `+6.23%` with own caches, compared with `+7.34%` and `+6.60%` on R1 `200M`.
+- **One 16-hour run surpasses the historical 64-hour `w384l10` level and beats 128-hour `w384l10` on QA.** Against `whole-128h-r025-w384l10-v2x16k` (8x longer wall time, `1,225M` tokens), R2 16h `1B-f6` trails by `-1.20%` alone (`-1.18%` own-cached, `-1.03%` with the 128-hour model's caches). It beats the 128-hour model on `stem_qa` (`1.9400` versus `1.9819`, `-2.11%`), `nonstem_qa` (`1.7450` versus `1.7593`, `-0.81%`), and `qa_bpb` (`1.7844` versus `1.8052`, `-1.15%`). Because `w384l10` at 128 hours beat 64 hours by roughly `+1.9%` ([training-length.md](training-length.md), [model-size.md](model-size.md)), the 16-hour R2 `1B-f6` model sits above the pre-loop 64-hour `w384l10` baseline. Ensembling 128h `w384l10` with R2 16h `1B-f6` adds `+2.36%` over 128h `w384l10` with caches.
+- **Closed-loop generation and `write.py` caveats.** Open-loop `human_bpb` on the 20 Paloma prefixes dropped `-2.78%` from R1 16h `200M` (`1.4063` to `1.3672`), and 19 of 20 prompts stayed calibrated (`zlib_ratio` `0.997` to `1.239` plain, `0.989` to `1.227` with post-hoc `--in-context-cache`). One web prompt (`web:mc4/mc4#1`) entered a `" Tweet"` repetition loop both plain and with post-hoc `--in-context-cache` (`zlib_ratio = 0.5197`, `self_bpb_late_ratio = 0.0043` plain and `0.0141` with cache). Querying the repeated `" Tweet"` token sequence in `count-v2x16k-1b-f6` returned zero matches at orders 3 to 5 and only generic tokens (`<= 3.7%`) at orders 1 and 2, so the loop came from neural self-reinforcement rather than COUNT table pollution. In `write.py` at `T=0.8` (`94.1` to `100.0 tok/s`, `1,447 MB` peak RSS), the code prompt (`def merge_sorted(a, b):`) also looped on `def merge_sorted(a, b): a`, while prose prompts were more fluent than at 4 hours but still drifted off topic.
+- **Post-hoc `--in-context-cache` (`max_weight=0.55`) repeats the 16-hour trade-off.** Adding the fixed analytical cache helped `qa_bpb` (`-0.56%`) and `val_bpb` (`-0.08%`) at `+11.4 s` eval time, but regressed `math_bpb` (`+0.34%`) and `code_bpb` (`+0.36%`). Retuning `max_weight` or adding entropy-based gating on the saved 16-hour checkpoint requires no retraining.
+- **Zero mmap slowdown and clear next step.** Training held `3,359` median tok/s at `6,041 MB` peak RSS with `0 B` swap across all 16 hours, and `score.py` dropped `22.3%` in wall time (`834.5 s` to `648.1 s`). With 16-hour scaling verified on `1B-f6`, the next step is to pack `count-v2x16k-1b-f6` into `compact-v2` and build a 3B to 5B token `compact-v2` COUNT table for a 4-hour A/B test.
+
