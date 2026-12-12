@@ -1303,7 +1303,7 @@ def _apportion(total, weights):
 
 def build(
     output, data, mix, tokens, skip_tokens=0, floor=4, k=K, parts=16, chunk=1 << 22, workers=4, encode_batch=1024,
-    format=FLAT_FORMAT,
+    format=FLAT_FORMAT, inventory=False, fill_from_last=False,
 ):
     """Tokenize overlap-excluded corpus sources into a temporary uint16 memmap and build a COUNT table."""
     from stream import source
@@ -1319,6 +1319,8 @@ def build(
     if format == COMPACT_FORMAT and (k < 1 or k > COMPACT_MAX_K):
         raise ValueError(f"compact-v2 requires 1 <= k <= {COMPACT_MAX_K}, got {k}")
 
+    if chunk < 1:
+        raise ValueError("chunk must be >= 1")
     sources = parse_mix(mix)
     tokenizer = Tokenizer.load(os.path.join(data, "tokenizer"))
     tokenizer.threads = max(1, workers)
@@ -1339,13 +1341,21 @@ def build(
         began = time.time()
         overlap_workers = workers if workers > 1 else 0
         for (name, weight, skip_docs), target, skip_target in zip(sources, take_targets, skip_targets):
+            last = name == sources[-1][0]
+            if last and fill_from_last:
+                target = tokens - filled
+            available = previous = 0
+            if inventory:
+                print(json.dumps({"source": name, "skip": skip_docs, "target": target}), flush=True)
             skipped_docs = skipped_toks = used_docs = used_toks = 0
             texts = source(data, name, skip=0, workers=overlap_workers).once()
             if skip_docs > 0:
                 for _ in itertools.islice(texts, skip_docs):
                     skipped_docs += 1
+                    if inventory and skipped_docs % 50000 == 0:
+                        print(json.dumps({"source": name, "skipped": skipped_docs}), flush=True)
             done_source = target == 0
-            while not done_source:
+            while inventory or not done_source:
                 chunk_texts = list(itertools.islice(texts, encode_batch))
                 if not chunk_texts:
                     break
@@ -1354,10 +1364,10 @@ def build(
                         skipped_toks += len(doc)
                         skipped_docs += 1
                         continue
+                    available += len(doc)
+                    if done_source:
+                        continue
                     remaining = target - used_toks
-                    if remaining <= 0:
-                        done_source = True
-                        break
                     take = min(len(doc), remaining)
                     buf[filled : filled + take] = np.asarray(doc[:take], dtype=np.uint16)
                     filled += take
@@ -1365,8 +1375,12 @@ def build(
                     used_docs += 1
                     if used_toks >= target:
                         done_source = True
-                        break
-            if target > 0 and used_toks < target:
+                        if not inventory:
+                            break
+                if inventory and available // 50000000 != previous:
+                    previous = available // 50000000
+                    print(json.dumps({"source": name, "available": available, "used": used_toks}), flush=True)
+            if used_toks < target and (last or not fill_from_last):
                 raise ValueError(
                     f"source {name!r} exhausted after {skipped_docs} skipped docs and {used_toks}/{target} tokens"
                 )
@@ -1377,6 +1391,9 @@ def build(
                 "documents": used_docs,
                 "tokens": used_toks,
             }
+            if inventory:
+                source_stats[name]["available_tokens"] = available
+                print(json.dumps({"source": name, **source_stats[name]}), flush=True)
         buf.flush()
         read_seconds = round(time.time() - began, 1)
         print(json.dumps({"event": "tokenized", "tokens": filled, "read_seconds": read_seconds,
@@ -1408,6 +1425,11 @@ def main():
     parser.add_argument("--workers", type=int, default=4, help="parallel worker processes")
     parser.add_argument("--format", choices=(FLAT_FORMAT, COMPACT_FORMAT), default=FLAT_FORMAT,
                         help="COUNT table storage format to build (default: flat-v1)")
+    parser.add_argument("--inventory", action="store_true",
+                        help="count all available tokens after skips, including those beyond each quota")
+    parser.add_argument("--fill-from-last", action="store_true",
+                        help="allow exhausted sources and add their missing tokens to the final source quota")
+    parser.add_argument("--chunk", type=parse_count, default=1 << 22, help="counting chunk size in tokens")
     parser.add_argument("--pack", default=None, metavar="SRC",
                         help="pack an existing flat-v1 COUNT table directory SRC into compact-v2 at output")
     args = parser.parse_args()
@@ -1421,7 +1443,7 @@ def main():
         manifest = build(
             args.output, args.data, args.mix, args.tokens,
             skip_tokens=args.skip_tokens, floor=args.floor, parts=args.parts, workers=args.workers,
-            format=args.format,
+            format=args.format, chunk=args.chunk, inventory=args.inventory, fill_from_last=args.fill_from_last,
         )
     print(json.dumps(manifest, indent=2), flush=True)
 

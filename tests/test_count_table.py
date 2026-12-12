@@ -332,6 +332,18 @@ def test_build_from_sources_applies_mix_weights_and_skip_tokens(tmp_path, monkey
     with pytest.raises(ValueError, match="exhausted"):
         count_table.build(tmp_path / "too_far", data=str(tmp_path), mix=["src_a:1:25"], tokens=100, floor=4, parts=2, workers=1)
 
+    # Only 25 tokens remain in A. B supplies the shortfall without wrapping or counting its unused tail.
+    opts = dict(data=str(tmp_path), mix=["src_a:1:25", "src_b:1:10"], floor=4, parts=2,
+                workers=1, encode_batch=4, inventory=True, fill_from_last=True, format="compact-v2")
+    result = count_table.build(tmp_path / "filled", tokens=97, **opts)
+    a, b = result["sources"].values()
+    assert (a["available_tokens"], a["tokens"], a["documents"]) == (25, 25, 5)
+    assert (b["available_tokens"], b["tokens"], b["documents"]) == (100, 72, 15)
+    assert result["tokens"] == 97
+    with pytest.raises(ValueError, match="src_b.*exhausted"):
+        count_table.build(tmp_path / "insufficient", tokens=126, **opts)
+
+
 
 def test_count_table_spread_across_worker_threads_matches_sequential(tmp_path):
     vocab, bos = 64, 0
