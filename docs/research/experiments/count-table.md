@@ -286,3 +286,62 @@ at 55M rows, before transient copies). The 5.59 GiB temporary uint16 file
 is reclaimable when mapped for counting. Allow about 2.4 GiB more for staged
 output at linear 1B scaling. These are estimates, not measured full-build
 peaks. The detached job has a 6.5 GiB memory limit including file cache.
+
+### 3B-f6 build results and training memory check
+
+On 2026-12-12, the detached `runs/count-v2x16k-3b-f6-compact` build completed
+cleanly at `46f747b` under the 6.5 GiB cgroup limit (`10:59:42` to `14:10:55`
+UTC, `3h 11m 13s` wall time, `5h 45m 18s` CPU time, `6.0 GiB` cgroup peak
+memory including page cache, `0 B` swap). Tokenization and full post-skip
+inventory across all nine sources took `8,784.2 s` (`2h 26m 24s`); counting
+all five orders took `2,668.8 s` (`44m 29s`: order 1 `418.9 s`, order 2
+`484.5 s`, order 3 `575.3 s`, order 4 `599.3 s`, order 5 `590.8 s`).
+
+| Order | Rows (`3B-f6`) | Entry bytes |
+|---|---:|---:|
+| 1 | 16,364 | 311,069 |
+| 2 | 11,593,194 | 154,382,550 |
+| 3 | 47,224,233 | 565,313,550 |
+| 4 | 53,983,737 | 571,556,106 |
+| 5 | 39,800,776 | 359,357,650 |
+| **Total** | **152,618,304** | **2,463,343,495 total array bytes** |
+
+Total array size is `2,463,343,495` bytes (`2,349.23 MiB`, `2,405,704 KiB`
+allocated on disk), or `16.14 B/row`. Relative to `1B-f6` `compact-v2`
+(`53,621,278` rows, `859,843,163` bytes), tripling tokens multiplied rows by
+`2.846×` and bytes by `2.865×`.
+
+Measured post-skip corpus inventory totaled `6,458,938,254` tokens (`6.459B`):
+
+| Source | Nominal share | Available post-skip (M) | Used in `3B-f6` (M) | Actual share | vs initial quota (M) |
+|---|---:|---:|---:|---:|---:|
+| common-pile | 26.09% | 593.2 | 593.2 | 19.77% | -189.5 |
+| finemath-4plus | 13.04% | 411.0 | 391.3 | 13.04% | 0.0 |
+| infiwebmath-4plus | 13.04% | 351.6 | 351.6 | 11.72% | -39.7 |
+| wikipedia | 4.35% | 219.9 | 130.4 | 4.35% | 0.0 |
+| pes2o | 4.35% | 905.9 | 130.4 | 4.35% | 0.0 |
+| stackexchange | 4.35% | 1,130.6 | 130.4 | 4.35% | 0.0 |
+| project-gutenberg | 4.35% | 715.1 | 130.4 | 4.35% | 0.0 |
+| cccc | 4.35% | 400.8 | 130.4 | 4.35% | 0.0 |
+| fineweb-edu | 26.09% | 1,730.9 | 1,011.7 | 33.72% | +229.1 |
+| **Total** | **100.00%** | **6,458.9** | **3,000.0** | **100.00%** | **0.0** |
+
+`finemath-4plus` exceeded its `332M` estimate and met its full `391.3M` quota;
+only `common-pile` (`-189.5M`) and `infiwebmath-4plus` (`-39.7M`) ran dry,
+transferring `229.1M` tokens (`7.64%` of the table) to `fineweb-edu` (`33.72%`
+vs `26.09%` nominal). `wikipedia` had `219.9M` post-skip tokens (below the
+`421M` estimate, still above its `130.4M` quota).
+
+Before launching the paired 4-hour A/B run, a 36-update (`589,824`-token)
+training smoke check ran the same 4-hour `learn.py` recipe against
+`runs/count-v2x16k-3b-f6-compact` with `--count-table-mmap --count-output` on
+the 4-vCPU, `7,751 MiB` RAM, zero-swap machine, stopping cleanly via SIGTERM
+with an interrupt checkpoint. Process `VmHWM` / `ru_maxrss` peaked at
+`6,611.7 MiB` (`6,770,384 KiB`). At step 36, `RssAnon` was `3,596.7 MiB` and
+`RssFile` was `2,468.7 MiB` (clean page-cache-backed mmap and libraries), with
+`3,044 MiB` kernel `available` memory (`4,706 MiB` used, `0 B` swap). Training
+throughput across steps 8 to 36 held `3,011` to `3,206 tok/s` (median
+`3,120 tok/s`), confirming that the `2.29 GiB` 3B `compact-v2` table stays
+resident during training without swap or thrashing. The paired 4-hour A/B
+pipeline (`ab-4h-r2-count1b-f6-compact` versus `ab-4h-r2-count3b-f6-compact`)
+started immediately afterward with a `7,296 MiB` unit memory ceiling.
