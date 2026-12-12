@@ -212,3 +212,77 @@ Both R2 16h runs reported `zero_prob_targets = 0`, `non_finite_steps = 0`, and `
 - **Post-hoc `--in-context-cache` (`max_weight=0.55`) repeats the 16-hour trade-off.** Adding the fixed analytical cache helped `qa_bpb` (`-0.56%`) and `val_bpb` (`-0.08%`) at `+11.4 s` eval time, but regressed `math_bpb` (`+0.34%`) and `code_bpb` (`+0.36%`). Retuning `max_weight` or adding entropy-based gating on the saved 16-hour checkpoint requires no retraining.
 - **Zero mmap slowdown and clear next step.** Training held `3,359` median tok/s at `6,041 MB` peak RSS with `0 B` swap across all 16 hours, and `score.py` dropped `22.3%` in wall time (`834.5 s` to `648.1 s`). With 16-hour scaling verified on `1B-f6`, the next step is to pack `count-v2x16k-1b-f6` into `compact-v2` and build a 3B to 5B token `compact-v2` COUNT table for a 4-hour A/B test.
 
+
+## 1B-f6 compact verification and 3B build design
+
+On 2026-12-12, packed `runs/count-v2x16k-1b-f6` into the separate
+`runs/count-v2x16k-1b-f6-compact` directory with `count_table.py --pack`
+at `d39e4df`. The 4-vCPU machine had 7,937,220 KiB RAM and no swap.
+Packing all 53,621,278 rows took 12.08 s and peaked at 1,923.0 MiB RSS.
+
+| Measurement | flat-v1 | compact-v2 |
+|---|---:|---:|
+| Array files, bytes | 1,715,883,096 | 859,843,163 |
+| Allocated directory size, KiB | 1,675,704 | 839,780 |
+| Array bytes per row | 32.00 | 16.04 |
+| mmap constructor, ms | 4.09 | 96.59 |
+| Warm lookup peak RSS, MiB | 1,895.6 | 1,079.4 |
+| Eight training updates including checkpoint, peak RSS, MiB | 5,926.3 | 5,060.8 |
+| Physical RAM minus training peak RSS, GiB | 1.78 | 2.63 |
+| Single-prompt write.py peak RSS, MiB | 1,447.7 | 1,520.6 |
+
+Each native mmap layout ran in a fresh process with four OpenMP threads.
+Constructor times are single observations after imports. The compact loader
+validates block offsets and bucket boundaries. Warm lookup used 64 raw
+16 × 512 batches from the start of held-out FineWeb-Edu with the v2x16k
+tokenizer and BOS. Comparing native outputs byte by byte gave zero differences
+in token IDs and floating-point values across 524,288 batch positions and
+1,024 separate single-sequence last-token queries, each in both raw and
+scaled modes. This checks sampled lookups across all orders.
+
+Training used the prior 4h recipe with mmap, count output and one worker,
+stopping via SIGTERM at update eight (131,072 tokens). Peak RSS fell by
+865.6 MiB. The headroom calculation excludes other processes and kernel
+memory. Short runs do not establish the full 4h peak. The 16h checkpoint
+generated identical output for “The history of science” at temperature 0.8,
+seed 0 and 160 tokens. Single-prompt peak RSS **rose** by 72.9 MiB.
+The measured disk ratio was 1.996×, below the 200M result of 2.316×.
+
+### 3B-f6 feasibility
+
+Keep the 1B document skips and floor 6. The prior 16h checkpoint consumed
+fewer documents than each skip. Estimates below extrapolate overlap-filtered
+file samples using parquet row counts or uncompressed gzip bytes, then
+subtract the skipped document count times the 1B run's mean tokens per
+document. File starts can be unrepresentative. The build records exact
+post-skip totals in `sources.*.available_tokens` and actual usage in `tokens`.
+
+| Source | Documents skipped | Estimated available, M tokens | Initial quota, M tokens |
+|---|---:|---:|---:|
+| common-pile | 420,000 | 631 | 783 |
+| finemath-4plus | 150,000 | 332 | 391 |
+| infiwebmath-4plus | 150,000 | 290 | 391 |
+| wikipedia | 70,000 | 421 | 130 |
+| pes2o | 25,000 | 908 | 130 |
+| stackexchange | 80,000 | 1,063 | 130 |
+| project-gutenberg | 20,000 | 694 | 130 |
+| cccc | 50,000 | 399 | 130 |
+| fineweb-edu | 650,000 | 1,708 | 783 |
+
+With `--inventory --fill-from-last`, exhausted sources transfer only their
+shortfall to FineWeb-Edu. No source wraps. Compare the final shares before
+interpreting the 4h pair, since a shift in corpus composition will confound
+a pure size comparison. Both arms use compact mmap and the original 24-part
+training mix, which also includes news.
+
+Two workers and 32 balanced parts give a mean of 93.75M candidate pairs
+per part (715 MiB per int64 buffer before BOS filtering). A frequent token
+can make a part larger. Counting uses 1,048,576-token chunks. A disposable
+187,695,104-token repeated-input pilot with two parts and two workers took
+40.84 s and peaked at 2.0 GiB for the unit. It exercised comparable pair
+buffers but far fewer unique histories than the real corpus. The full build
+also holds rows for one order and its sorting permutation (about 2.05 GiB
+at 55M rows, before transient copies). The 5.59 GiB temporary uint16 file
+is reclaimable when mapped for counting. Allow about 2.4 GiB more for staged
+output at linear 1B scaling. These are estimates, not measured full-build
+peaks. The detached job has a 6.5 GiB memory limit including file cache.
