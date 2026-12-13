@@ -345,3 +345,98 @@ throughput across steps 8 to 36 held `3,011` to `3,206 tok/s` (median
 resident during training without swap or thrashing. The paired 4-hour A/B
 pipeline (`ab-4h-r2-count1b-f6-compact` versus `ab-4h-r2-count3b-f6-compact`)
 started immediately afterward with a `7,296 MiB` unit memory ceiling.
+
+## 3x COUNT table scaling (`count-v2x16k-3b-f6-compact`, paired 4-hour A/B)
+
+Run on 2026-12-12 and 2026-12-13 (commit `a68dc3e`). Does scaling the
+`compact-v2` COUNT table 3x from `1B-f6` (`820.0 MiB` array bytes, `53.62M`
+rows) to `3B-f6` (`2,349.2 MiB` / `2.29 GiB` array bytes, `152.62M` rows) add
+further FLOP-free quality gains on top of Round 2 kernels and decoupled
+`--count-output` while staying within a 7.6 GiB RAM, zero-swap ceiling?
+
+### Setup
+
+Both sequential 4-hour arms ran back-to-back on the same 4-vCPU, `7,751 MiB`
+RAM, zero-swap Linux server (`OMP_NUM_THREADS=4`, `--workers 1`, systemd
+`MemoryMax=7296M`, commit `a68dc3e`) with identical settings: `hybrid-pairs`,
+width 384, 10 layers, `v2x16k`, the 24-part nine-source mix, `--rate 0.25
+--decay-over 4 --until 4 --eval-at 4 --average 0.998 --count-table-mmap
+--count-output`:
+
+1. **R2 `1B-f6` compact control**: `runs/ab-4h-r2-count1b-f6-compact/points/00004.001h` using `runs/count-v2x16k-1b-f6-compact` (`820.0 MiB` array bytes, `53,621,278` rows, nominal nine-source shares).
+2. **R2 `3B-f6` compact treatment**: `runs/ab-4h-r2-count3b-f6-compact/points/00004.000h` using `runs/count-v2x16k-3b-f6-compact` (`2,349.2 MiB` array bytes, `152,618,304` rows; actual shares in the inventory table above).
+
+Both 4-hour checkpoints were evaluated on `selection-05cd62cea5a690b1`
+(`knowledge-en-part-2`, context 2048) with `score.py` (plain and post-hoc
+`--in-context-cache`), `mixing.py` (solo own-cache and paired KE2),
+`generation_check.py` (`T=1.0`, 20 Paloma prefixes, 256 tokens), and
+`write.py` (`T=0.8`, 160 tokens, 3 prompts).
+
+### Results (`score.py`, throughput, memory, and learned gates)
+
+The measure is bits per UTF-8 byte (lower is better). The prior Round 2 4-hour
+`1B-f6` `flat-v1` arm (`170c7e8`) is included as a reference for `compact-v2`
+full-run memory savings and 4-hour run-to-run variance. RSS figures are
+process `ru_maxrss / 1024` (MiB).
+
+| Metric | R2 4h `1B-f6` `flat-v1` (`170c7e8`, ref) | R2 4h `1B-f6` `compact-v2` (`a68dc3e`) | **R2 4h `3B-f6` `compact-v2` (`a68dc3e`)** | **`3B-f6` vs `1B-f6` (paired compact)** |
+|---|---:|---:|---:|---:|
+| `qa_bpb` (plain) | 1.9021 | 1.9186 | **1.9135** | **-0.26% (better)** |
+| `math_bpb` (plain) | 1.1945 | 1.1973 | **1.1858** | **-0.96% (better)** |
+| `code_bpb` (plain) | 1.4122 | 1.4147 | **1.3771** | **-2.66% (better)** |
+| `val_bpb` (plain) | 1.2505 | 1.2492 | **1.2190** | **-2.42% (better)** |
+| `qa_bpb` (+ post-hoc IC) | 1.8906 | 1.9014 (-0.90%) | **1.8936** (-1.04%) | **-0.41% (better)** |
+| `math_bpb` (+ post-hoc IC) | 1.1930 | 1.1954 (-0.16%) | **1.1837** (-0.17%) | **-0.98% (better)** |
+| `code_bpb` (+ post-hoc IC) | 1.4128 | 1.4152 (+0.03%) | **1.3778** (+0.05%) | **-2.64% (better)** |
+| `val_bpb` (+ post-hoc IC) | 1.2477 | 1.2465 (-0.22%) | **1.2163** (-0.22%) | **-2.42% (better)** |
+| Training steps / tokens (4h) | 2,920 / 47.84M | 2,985 / 48.91M | **2,993 / 49.04M** | +0.27% tokens |
+| Train throughput (avg / median, range tok/s) | 3,322 / 3,327 (3,076–3,506) | 3,396 / 3,420 (3,187–3,481) | **3,407 / 3,422** (3,220–3,483) | +0.1% median (no slowdown) |
+| Train peak RSS (MiB) | 6,023 | 5,207 (median 4,727) | **6,652** (median 6,333) | +1,445 MiB (0 B swap) |
+| `score.py` plain / + IC wall time (s) | 675.4 / — | 640.3 / 637.0 | 655.8 / 652.7 | +2.4% / +2.5% |
+| `write.py` speed (`T=0.8`, 3 prompts, tok/s) | 90.8–94.7 (1.4 s load) | 92.1–100.9 (1.4 s load) | 89.6–92.3 (1.6 s load) | Mild decode slowdown |
+| `write.py` peak RSS (MiB) | 1,447 | 1,520 | 1,642 | +122 MiB |
+| Learned `count_gates` | `[1.017, 0.473, 0.170]` | `[1.0730, 0.3851, 0.1840]` | **`[1.0616, 0.5544, 0.2052]`** | Mid +44.0%, output +11.5% |
+| `count_out_gate` `feat_mean_abs` / `hidden` / `bias[0]` | `0.3861` / `0.0356` / — | `0.3899` / `0.0351` / `3.7332` | **`0.4104`** / `0.0353` / `3.7193` | +5.26% feature weight |
+
+### Canonical `knowledge-en-part-2` (`mixing.py`, all 5 OLMES + 6 Paloma domains)
+
+`evaluation.improvement` (positive is better) comparing the paired `compact-v2`
+arms alone, with each model's own continuous caches (`solo mixing.py models`),
+and as a 2-model ensemble:
+
+| Model (4h R2 `compact-v2`) | `stem_qa` | `nonstem_qa` | `gen_qa` | `math` | `code` | Paloma `text` | KE2 vs `1B-f6` compact |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `1B-f6` compact (alone) | 2.0840 | 1.8660 | 1.5801 | 1.1973 | 1.4147 | 1.4179 | +0.00% |
+| **`3B-f6` compact (alone)** | 2.0974 | **1.8362** | 1.5900 | **1.1858** | **1.3771** | **1.4021** | **+0.95%** |
+| `1B-f6` compact (+ own caches) | 2.0615 | 1.8429 | 1.5410 | 1.1911 | 1.3932 | 1.4035 | +0.00% |
+| **`3B-f6` compact (+ own caches)** | 2.0721 | **1.8190** | 1.5439 | **1.1802** | **1.3569** | **1.3877** | **+0.98%** |
+| `3B-f6` + `1B-f6` ensemble (+ caches) | 2.0304 | 1.7963 | 1.5142 | 1.1595 | 1.3381 | 1.3727 | **+2.34%** (+1.37% vs `3B-f6`) |
+
+In the paired `mixing.py models` invocation using `3B-f6`'s continuous caches,
+`1B-f6` scored `qa_bpb 1.8883`, `math_bpb 1.1903`, `code_bpb 1.3917`, and
+`text 1.4026` (`3B-f6` leads by `+0.91%`; `1B-f6` prints as `-0.92%` on `3B-f6`).
+Nine of the 11 OLMES and Paloma sub-domains improved (`3B-f6` vs `1B-f6`, alone
+/ own-cached): `encyclopedia` (-2.71% / -2.68%), `code` (-2.66% / -2.61%),
+`nonstem_qa` (-1.60% / -1.29%), `books` (-1.41% / -1.41%), `web` (-1.34% /
+-1.35%), `papers` (-0.97% / -0.97%), `math` (-0.96% / -0.91%), `posts` (-0.62%
+/ -0.61%), and `news` (-0.29% / -0.39%), bringing aggregate Paloma `text` down
+`-1.12%` alone (`-1.13%` own-cached). Two QA categories rose slightly: `gen_qa`
+(+0.62% / +0.19%) and `stem_qa` (+0.65% / +0.51%).
+
+### Closed-loop generation soundness (`generation_check.py`, `T=1.0`, 20 Paloma prefixes, 256 tokens)
+
+| Arm (4h R2 `compact-v2`) | `human_bpb` | `zlib_ratio` | `zlib_ratio` min–max | `self_bpb` | `self_vs_human_bpb` | `self_bpb_late_ratio` | `eos_rate` | `tok/s` | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `1B-f6` compact (plain) | 1.4455 | 1.1061 | 0.981–1.307 | 1.5350 | 1.0619 | 1.0483 | 0.15 | 69.4 | 2,271 MiB |
+| **`3B-f6` compact (plain)** | **1.4233** | **1.0757** | 0.917–1.230 | 1.5504 | 1.0893 | **1.0126** | 0.20 | 63.2 | 3,081 MiB |
+
+Both arms reported `zero_prob_targets = 0`, `non_finite_steps = 0`, and
+`max_logprob_norm_err <= 8.7e-7`.
+
+### Findings (3x COUNT scaling and `compact-v2` training check)
+
+- **Positive FLOP-free scaling continues at 3B tokens (`+0.95%` alone, `+0.98%` own-cached KE2).** Both arms processed virtually identical training tokens (`49.04M` vs `48.91M`, `+0.27%`, accounting for `<0.01%` BPB). Scaling rows by `2.85x` from `1B-f6` to `3B-f6` delivered another `~+1.0%` canonical KE2 gain at zero extra neural FLOPs, compared with `+1.73%` for the prior `2.75x` row jump (`200M -> 1B-f6`). The model increased its reliance on the larger table at the mid-layer residual site (`count_gates[1]: 0.3851 -> 0.5544`, `+44.0%`), output site (`0.1840 -> 0.2052`, `+11.5%`), and output mixture (`feat_mean_abs: 0.3899 -> 0.4104`, `+5.26%`).
+- **Confounders: corpus-share shift and 4-hour `stem_qa` variance.** Because `common-pile` and `infiwebmath-4plus` ran dry during the 3B build, `3B-f6` shifted `7.64%` of table tokens into `fineweb-edu` (`33.72%` vs `26.09%`), which likely amplified `val_bpb` (`-2.42%`, held-out FineWeb-Edu). Even so, both dry sources still saw more total raw tokens in `3B-f6` than in `1B-f6` (`common-pile`: `593.2M` vs `260.9M`, `2.27x`; `infiwebmath-4plus`: `351.6M` vs `130.4M`, `2.70x`), and `code` (`-2.66%`) and `math` (`-0.96%`) both improved strongly. Meanwhile, 4-hour `stem_qa` shows substantial run-to-run variance: the identical `1B-f6` table scored `stem_qa 2.0494` alone on `flat-v1` (`170c7e8`) versus `2.0840` here on `compact-v2`, whereas `text` (`1.4192` vs `1.4179`), `code` (`1.4122` vs `1.4147`), `math` (`1.1945` vs `1.1973`), and `val_bpb` (`1.2505` vs `1.2492`) replicated within `0.1–0.2%`.
+- **Full 4-hour `compact-v2` memory savings and zero-swap 3B headroom verified.** Full 4-hour training peak RSS on `1B-f6` dropped `-816 MiB` versus `flat-v1` (`6,023 -> 5,207 MiB`, median `4,727 MiB`), confirming the 8-update smoke check (`-865.6 MiB`). With `3B-f6` (`2.29 GiB` mapped), full 4-hour training peaked at `6,652 MiB` (median `6,333 MiB`, `0 B` swap, `644 MiB` below the `7,296 MiB` cgroup limit) with no throughput penalty (`3,422` vs `3,420` median tok/s). Evaluation overhead stayed modest: `score.py` `+2.4%`, batch `generation_check.py` `69.4 -> 63.2 tok/s` (`+810 MiB` RSS), and single-prompt `write.py` `92.1–100.9 -> 89.6–92.3 tok/s` (`+122 MiB` RSS, `1.6 s` load).
+- **Clean closed-loop generation.** `3B-f6` reduced open-loop `human_bpb` by `-1.54%` (`1.4455 -> 1.4233`), moved `zlib_ratio` closer to `1.0` (`1.1061 -> 1.0757`, min `0.917`, no repetition loops), and reduced late-sequence drift (`self_bpb_late_ratio 1.0483 -> 1.0126`), with `self_vs_human_bpb` slightly higher (`1.0619 -> 1.0893`).
+- **Next step.** Run a 16-hour scaling check with `count-v2x16k-3b-f6-compact` under the same `7,296 MiB` ceiling to test whether the `+0.95%` 4-hour gain persists at `~195M` tokens and narrows or closes the `-1.20%` KE2 gap between 16-hour R2 `1B-f6` and 128-hour `w384l10`.
