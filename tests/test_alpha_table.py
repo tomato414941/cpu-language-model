@@ -787,3 +787,112 @@ def test_thread_safety_concurrent_calls(tok: Tokenizer, alpha_vocab: AlphaVocab,
         assert torch.equal(m, ref_mix)
         assert torch.equal(n, ref_nll)
         assert (stream_out - ref_mix[0]).abs().max().item() == 0.0
+
+
+def test_alpha_stream_step_target_matches_full_and_skips_full_head_during_prefill(
+    tok: Tokenizer, alpha_vocab: AlphaVocab, code_table: AlphaTable, tmp_path
+):
+    from count_table import CountTable, build_from_tokens as build_count_table
+
+    doc = (
+        "def process(my_variable, worker_node):\n"
+        "    buffer_size = my_variable + worker_node\n"
+        "    return my_variable + buffer_size\n"
+    )
+    ids = tok.encode([doc], bos=True)[0]
+    row = ids[:-1] + [tok.bos] + ids[:12]
+    flw = ids[1:] + [-1] + ids[1:13]
+    base_lp = _random_base_logp(1, len(row), tok.vocab, seed=91)[0]
+
+    for gate in (AlphaGateConfig(prior=0.10, rate=2.0), AlphaGateConfig(prior=0.25, rate=0.0)):
+        st_full = IncrementalAlphaState(alpha_vocab, code_table, gate)
+        st_tgt = IncrementalAlphaState(alpha_vocab, code_table, gate)
+        for t in range(len(row) - 1):
+            st_full.step_mix(row[t], flw[t], base_lp[t], need_logits=False)
+            lp_f = float(base_lp[t, flw[t]].item()) if flw[t] >= 0 else 0.0
+            st_tgt.step_target(row[t], flw[t], lp_f)
+        out_full = st_full.step_mix(row[-1], -1, base_lp[-1], need_logits=True)
+        out_tgt = st_tgt.step_mix(row[-1], -1, base_lp[-1], need_logits=True)
+        torch.testing.assert_close(out_tgt, out_full, atol=1e-6, rtol=0)
+
+    # Validation checks on step_target
+    st_err = IncrementalAlphaState(alpha_vocab, code_table, AlphaGateConfig(prior=0.10, rate=2.0))
+    st_err.step_target(row[0], flw[0], -math.inf)
+    for bad_lp in (math.nan, math.inf, True):
+        with pytest.raises(ValueError):
+            st_err.step_target(row[0], flw[0], bad_lp)
+    with pytest.raises(ValueError):
+        st_err.step_target(-1, 0, -1.0)
+    with pytest.raises(ValueError):
+        st_err.step_target(0, tok.vocab, -1.0)
+
+    # End-to-end cached vs recompute parity with online alpha hedge across plain, count-output,
+    # built-in in-context cache, and post-hoc InContextCachePredictor, plus proof that prefill
+    # evaluates only 1 tail group per token instead of all groups.
+    prompt = ids[:22]
+    ct_dir = tmp_path / "ct"
+    build_count_table(
+        np.array((ids * 6)[:1200], dtype=np.uint16), ct_dir,
+        vocab=tok.vocab, bos=tok.bos, floor=2, parts=1, workers=1,
+    )
+    ct = CountTable(ct_dir)
+    gate_online = AlphaGateConfig(prior=0.10, rate=2.0)
+
+    def make_gpt(**extra):
+        torch.manual_seed(7)
+        m = GPT(GPTConfig(
+            sequence_len=128, vocab_size=tok.vocab, n_layer=2, n_embd=32,
+            short_window=16, train_length=32, head_group=16, head_slope=True, **extra,
+        ))
+        m.init_weights()
+        with torch.no_grad():
+            for blk in m.transformer.h:
+                blk.attn.c_proj.weight.normal_(0, 0.1)
+                blk.mlp.c_proj.weight.normal_(0, 0.1)
+            m.lm_head.router.weight.normal_(0, 0.2)
+            for tail in m.lm_head.tails:
+                tail.weight.normal_(0, 0.2)
+            if m.count_out_gate is not None:
+                m.count_out_gate.weight.normal_(0, 0.2)
+            if m.in_context_gate is not None:
+                m.in_context_gate.weight.normal_(0, 0.2)
+        if m.count_embed is not None:
+            m.count = ct
+        return m.eval()
+
+    plain = make_gpt()
+    with_count = make_gpt(count_table=True, count_output=True)
+    with_builtin_ic = make_gpt(in_context_cache=True, in_context_bos=tok.bos, in_context_order=8)
+    with_posthoc_ic = InContextCachePredictor(
+        make_gpt(), bos=tok.bos, gate_table=GateTable(max_order=8, max_weight=0.45), max_context=128
+    ).eval()
+
+    for name, base in [
+        ("plain", plain),
+        ("count_out", with_count),
+        ("builtin_ic", with_builtin_ic),
+        ("posthoc_ic", with_posthoc_ic),
+    ]:
+        pred = AlphaMemoryPredictor(base, code_table, tok, gate=gate_online, max_context=128).eval()
+        cached = list(write_steps(pred, prompt, 12, context=128, temperature=0.0, cached=True))
+        recomp = list(write_steps(pred, prompt, 12, context=128, temperature=0.0, cached=False))
+        assert [t for t, _ in cached] == [t for t, _ in recomp], name
+        for step_i, ((_, lpc), (_, lpr)) in enumerate(zip(cached, recomp)):
+            torch.testing.assert_close(lpc, lpr, atol=1e-4, rtol=0, msg=f"{name} step {step_i}")
+
+    # Verify target-only prefill invokes only 1 tail per prefill token (not all G tails).
+    model_hook = make_gpt(count_table=True, count_output=True)
+    tail_calls = [0]
+    handles = [t.register_forward_hook(lambda _m, _i, _o: tail_calls.__setitem__(0, tail_calls[0] + 1))
+               for t in model_hook.lm_head.tails]
+    try:
+        pred_hook = AlphaMemoryPredictor(model_hook, code_table, tok, gate=gate_online, max_context=128).eval()
+        reader = Reader.of(pred_hook)
+        assert reader is not None
+        for i in range(len(prompt) - 1):
+            out = reader.next(prompt[i], prompt[i + 1], need_logits=False)
+            assert out is None
+        assert tail_calls[0] == len(prompt) - 1
+    finally:
+        for h in handles:
+            h.remove()

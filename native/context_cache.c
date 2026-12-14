@@ -535,3 +535,109 @@ int context_cache_mix_logprobs_v2(
     table_free(&tbl);
     return CTX_OK;
 }
+
+int context_cache_online_lambda_v1(
+    const int64_t *idx,
+    const int64_t *following,
+    const float *base_following_lp,
+    const float *lam_prior,
+    const float *following_prob,
+    int B,
+    int T,
+    int64_t bos,
+    double max_weight,
+    double rate,
+    double init_bias,
+    double logit_bound,
+    float *out_lam
+) {
+    if (B < 0 || T < 0) {
+        return CTX_ERR_INVALID;
+    }
+    if (!isfinite(max_weight) || max_weight < 0.0 || max_weight >= 1.0) {
+        return CTX_ERR_INVALID;
+    }
+    if (!isfinite(rate) || rate < 0.0) {
+        return CTX_ERR_INVALID;
+    }
+    if (!isfinite(init_bias) || !isfinite(logit_bound) || logit_bound <= 0.0) {
+        return CTX_ERR_INVALID;
+    }
+    if (B == 0 || T == 0) {
+        return CTX_OK;
+    }
+    if (idx == NULL || lam_prior == NULL || out_lam == NULL) {
+        return CTX_ERR_INVALID;
+    }
+    if (rate > 0.0 && (following == NULL || base_following_lp == NULL || following_prob == NULL)) {
+        return CTX_ERR_INVALID;
+    }
+    if ((size_t)B > SIZE_MAX / (size_t)T) {
+        return CTX_ERR_OVERFLOW;
+    }
+
+    double cap = (max_weight < 1.0 - 1e-7) ? max_weight : (1.0 - 1e-7);
+    for (int b = 0; b < B; b++) {
+        size_t base_off = (size_t)b * (size_t)T;
+        double bias = init_bias;
+        for (int t = 0; t < T; t++) {
+            size_t at = base_off + (size_t)t;
+            if (idx[at] == bos) {
+                bias = init_bias;
+            }
+            double w0 = (double)lam_prior[at];
+            if (!(w0 > 0.0) || !(cap > 0.0)) {
+                out_lam[at] = 0.0f;
+                continue;
+            }
+            double w;
+            if (bias == 0.0) {
+                w = w0;
+            } else {
+                double l0 = (w0 < 1e-12) ? 1e-12 : ((w0 > 1.0 - 1e-12) ? (1.0 - 1e-12) : w0);
+                double z = log(l0 / (1.0 - l0)) + bias;
+                if (z > 30.0) {
+                    z = 30.0;
+                } else if (z < -30.0) {
+                    z = -30.0;
+                }
+                w = 1.0 / (1.0 + exp(-z));
+            }
+            if (w > cap) {
+                w = cap;
+            }
+            out_lam[at] = (float)w;
+
+            if (rate > 0.0 && following[at] >= 0 && w > 0.0) {
+                double p_cache = (double)following_prob[at];
+                double base_lp = (double)base_following_lp[at];
+                double share;
+                if (!(p_cache > 0.0)) {
+                    share = 0.0;
+                } else {
+                    double log_cache = log(w) + log(p_cache);
+                    if (!isfinite(base_lp)) {
+                        share = (base_lp < 0.0) ? 1.0 : 0.0;
+                    } else {
+                        double log_base = log1p(-w) + base_lp;
+                        double diff = log_base - log_cache;
+                        if (diff > 50.0) {
+                            share = 0.0;
+                        } else if (diff < -50.0) {
+                            share = 1.0;
+                        } else {
+                            share = 1.0 / (1.0 + exp(diff));
+                        }
+                    }
+                }
+                bias += rate * (share - w);
+                if (bias > logit_bound) {
+                    bias = logit_bound;
+                } else if (bias < -logit_bound) {
+                    bias = -logit_bound;
+                }
+            }
+        }
+    }
+    return CTX_OK;
+}

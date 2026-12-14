@@ -544,22 +544,16 @@ class IncrementalAlphaState:
         self.alpha_vocab = alpha_vocab
         self.table = table
         self.gate = gate
-        self._buf = native.alpha_stream_alloc(gate.prior, gate.rate, gate.logit_bound)
+        self._handle = native.AlphaStreamHandle(
+            alpha_vocab, table, gate.weights, gate.prior, gate.rate, gate.logit_bound
+        )
+        self._buf = self._handle._buf
 
     def reset(self) -> None:
-        native.alpha_stream_init(self._buf, self.gate.prior, self.gate.rate, self.gate.logit_bound)
+        self._handle.reset()
 
     def advance(self, token: int) -> None:
-        native.alpha_stream_step_mix(
-            self._buf,
-            int(token),
-            -1,
-            None,
-            self.alpha_vocab,
-            self.table,
-            self.gate.weights,
-            need_logits=False,
-        )
+        self._handle.step_mix(int(token), -1, None, need_logits=False)
 
     def step_mix(
         self,
@@ -568,16 +562,15 @@ class IncrementalAlphaState:
         base_logp: torch.Tensor | None,
         need_logits: bool = True,
     ) -> torch.Tensor | None:
-        return native.alpha_stream_step_mix(
-            self._buf,
-            int(token),
-            int(following),
-            base_logp,
-            self.alpha_vocab,
-            self.table,
-            self.gate.weights,
-            need_logits=need_logits,
-        )
+        return self._handle.step_mix(int(token), int(following), base_logp, need_logits=need_logits)
+
+    def step_target(
+        self,
+        token: int,
+        following: int,
+        base_following_logp: float,
+    ) -> None:
+        self._handle.step_target(int(token), int(following), base_following_logp)
 
 
 class AlphaMemoryPredictor(nn.Module):

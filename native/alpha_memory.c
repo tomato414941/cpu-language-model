@@ -1847,3 +1847,76 @@ int alpha_stream_step_mix(
     alpha_stream_step_full_vocab(st, (int32_t)token, flw, base_logp, &vi, &tbl, weights7, out_logp);
     return ALPHA_OK;
 }
+
+int alpha_stream_step_target(
+    void *state_buf, size_t state_bytes, int64_t token, int64_t following,
+    double base_following_logp,
+    const uint8_t *pieces, const uint32_t *offsets,
+    const uint8_t *tok_class, const uint8_t *tok_starts_id,
+    const int32_t *strip_space_exact, const int32_t *bare_first_fb,
+    const int32_t *add_space_exact, const int32_t *space_first_fb,
+    int32_t vocab, int32_t bos,
+    const uint64_t *k1, const uint16_t *t1, const uint8_t *s1, size_t r1,
+    const uint64_t *k2, const uint16_t *t2, const uint8_t *s2, size_t r2,
+    const uint64_t *k3, const uint16_t *t3, const uint8_t *s3, size_t r3,
+    const uint64_t *k4, const uint16_t *t4, const uint8_t *s4, size_t r4,
+    const uint64_t *k5, const uint16_t *t5, const uint8_t *s5, size_t r5,
+    const double *weights7
+) {
+    ensure_alpha_tables_init();
+    if (state_buf == NULL || state_bytes < sizeof(AlphaStreamState)) {
+        return ALPHA_ERR_INVALID;
+    }
+    if (((uintptr_t)state_buf % _Alignof(AlphaStreamState)) != 0) {
+        return ALPHA_ERR_INVALID;
+    }
+    VocabInfo vi = {
+        pieces, offsets, tok_class, tok_starts_id,
+        strip_space_exact, bare_first_fb, add_space_exact, space_first_fb,
+        vocab, bos
+    };
+    int rc = validate_vocab_info(&vi);
+    if (rc != ALPHA_OK) return rc;
+
+    AlphaNgramTable tbl = {
+        {k1, k2, k3, k4, k5},
+        {t1, t2, t3, t4, t5},
+        {s1, s2, s3, s4, s5},
+        {r1, r2, r3, r4, r5},
+    };
+    rc = validate_ngram_table(&tbl);
+    if (rc != ALPHA_OK) return rc;
+    rc = validate_weights(weights7);
+    if (rc != ALPHA_OK) return rc;
+
+    if (token < 0 || token >= (int64_t)vocab) {
+        return ALPHA_ERR_TOKEN_OOB;
+    }
+    if (following >= (int64_t)vocab) {
+        return ALPHA_ERR_TOKEN_OOB;
+    }
+
+    AlphaStreamState *st = (AlphaStreamState *)state_buf;
+    if (st->use_hedge && following >= 0) {
+        if (isnan(base_following_logp) || (isinf(base_following_logp) && base_following_logp > 0.0)) {
+            return ALPHA_ERR_INVALID;
+        }
+    }
+
+    if ((int32_t)token == vi.bos) {
+        st->bias = 0.0;
+    }
+
+    int32_t cand_tok[MAX_SPARSE_CANDS];
+    double  cand_wp[MAX_SPARSE_CANDS];
+    int ncand = 0;
+    double ws_unit = 0.0;
+    alpha_step_eval_sparse(&st->alpha, &vi, &tbl, (int32_t)token, weights7, cand_tok, cand_wp, &ncand, &ws_unit);
+
+    if (st->use_hedge && following >= 0) {
+        double g = alpha_stream_gate(st);
+        double wp_unit_f = sparse_lookup_cand(cand_tok, cand_wp, ncand, (int32_t)following);
+        alpha_hedge_update(st, g, ws_unit, wp_unit_f, base_following_logp);
+    }
+    return ALPHA_OK;
+}

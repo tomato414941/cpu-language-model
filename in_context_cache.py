@@ -19,6 +19,10 @@ import torch.nn as nn
 MAX_ORDER = 64
 DEFAULT_MAX_ORDER = 16
 DEFAULT_MAX_WEIGHT = 0.55
+DEFAULT_POSTHOC_MAX_WEIGHT = 0.45
+DEFAULT_ONLINE_RATE = 2.0
+DEFAULT_INIT_BIAS = -1.0
+DEFAULT_LOGIT_BOUND = 4.0
 DEFAULT_TOP_K = 8
 CACHE_FEATURES = 4
 
@@ -47,8 +51,60 @@ def _validate_max_weight(max_weight: float, name: str = "max_weight") -> float:
     return val
 
 
+def _validate_rate(rate: float, name: str = "rate") -> float:
+    if isinstance(rate, bool) or not isinstance(rate, (int, float)):
+        raise ValueError(f"{name} must be a finite float >= 0.0, got {rate!r}")
+    val = float(rate)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0.0, got {rate!r}")
+    return val
+
+
+def _validate_logit_bound(logit_bound: float, name: str = "logit_bound") -> float:
+    if isinstance(logit_bound, bool) or not isinstance(logit_bound, (int, float)):
+        raise ValueError(f"{name} must be a finite float > 0.0, got {logit_bound!r}")
+    val = float(logit_bound)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0.0, got {logit_bound!r}")
+    return val
+
+
+def _validate_init_bias(init_bias: float, logit_bound: float, rate: float, name: str = "init_bias") -> float:
+    if isinstance(init_bias, bool) or not isinstance(init_bias, (int, float)):
+        raise ValueError(f"{name} must be a finite float, got {init_bias!r}")
+    val = float(init_bias)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be finite, got {init_bias!r}")
+    if rate > 0.0 and abs(val) > logit_bound:
+        raise ValueError(f"{name} must lie in [-logit_bound, logit_bound] ([-{logit_bound:g}, {logit_bound:g}]), got {val!r}")
+    return val
+
+
 def _native_missing_error(error: Exception) -> RuntimeError:
     return RuntimeError("in-context cache requires rebuilding the native kernels with native/build.sh")
+
+
+def _native_online_lambda(
+    idx: torch.Tensor,
+    following: torch.Tensor | None,
+    base_following_lp: torch.Tensor | None,
+    lam_prior: torch.Tensor,
+    following_prob: torch.Tensor | None,
+    bos: int,
+    max_weight: float,
+    rate: float,
+    init_bias: float,
+    logit_bound: float,
+) -> torch.Tensor:
+    """Lazily invoke native.context_cache_online_lambda."""
+    try:
+        from native import context_cache_online_lambda
+    except (AttributeError, OSError) as error:
+        raise _native_missing_error(error) from error
+    return context_cache_online_lambda(
+        idx, following, base_following_lp, lam_prior, following_prob,
+        bos, max_weight, rate, init_bias, logit_bound,
+    )
 
 
 def scan_targets(
@@ -168,18 +224,31 @@ def _purity_bucket_tensor(total: torch.Tensor, top_count: torch.Tensor) -> torch
 
 @dataclass(frozen=True)
 class GateTable:
-    """Mapping from suffix match statistics to cache mixture weight lambda in [0, max_weight]."""
+    """Mapping from suffix match statistics to cache mixture weight lambda in [0, max_weight],
+    with optional causal per-document online log-odds hedging."""
 
     max_order: int = DEFAULT_MAX_ORDER
-    max_weight: float = DEFAULT_MAX_WEIGHT
+    max_weight: float = DEFAULT_POSTHOC_MAX_WEIGHT
     gates: dict[str, float] | None = None
+    rate: float | None = None
+    init_bias: float | None = None
+    logit_bound: float = DEFAULT_LOGIT_BOUND
     _lookup: torch.Tensor | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         max_order = _validate_max_order(self.max_order)
         max_weight = _validate_max_weight(self.max_weight)
+        resolved_rate = (0.0 if self.gates is not None else DEFAULT_ONLINE_RATE) if self.rate is None else self.rate
+        rate = _validate_rate(resolved_rate)
+        logit_bound = _validate_logit_bound(self.logit_bound)
+        default_bias = 0.0 if rate == 0.0 else DEFAULT_INIT_BIAS
+        resolved_bias = default_bias if self.init_bias is None else self.init_bias
+        init_bias = _validate_init_bias(resolved_bias, logit_bound, rate)
         object.__setattr__(self, "max_order", max_order)
         object.__setattr__(self, "max_weight", max_weight)
+        object.__setattr__(self, "rate", rate)
+        object.__setattr__(self, "logit_bound", logit_bound)
+        object.__setattr__(self, "init_bias", init_bias)
         if self.gates is not None:
             if not isinstance(self.gates, dict):
                 raise ValueError(f"gates must be a mapping or None, got {type(self.gates).__name__}")
@@ -196,11 +265,14 @@ class GateTable:
             object.__setattr__(self, "_lookup", lookup)
 
     def fingerprint(self) -> str:
-        """Short SHA-256 hex digest of the normalized (max_order, max_weight, gates) configuration."""
+        """Short SHA-256 hex digest of the normalized gate and online-hedge configuration."""
         payload = {
             "max_order": self.max_order,
             "max_weight": self.max_weight,
             "gates": self.gates,
+            "rate": self.rate,
+            "init_bias": self.init_bias,
+            "logit_bound": self.logit_bound,
         }
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()[:8]
@@ -251,17 +323,38 @@ class GateTable:
         path: str | Path,
         max_order: int | None = None,
         max_weight: float | None = None,
+        rate: float | None = None,
+        init_bias: float | None = None,
+        logit_bound: float | None = None,
     ) -> "GateTable":
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f, object_pairs_hook=_reject_duplicate_json_keys)
         if not isinstance(data, dict):
             raise ValueError(f"gate table JSON root must be an object, got {type(data).__name__}")
-        resolved_order = data.get("max_order", DEFAULT_MAX_ORDER) if max_order is None else max_order
-        resolved_weight = data.get("max_weight", DEFAULT_MAX_WEIGHT) if max_weight is None else max_weight
         raw_gates = data.get("gates", None)
         if raw_gates is not None and not isinstance(raw_gates, dict):
             raise ValueError(f"gates must be a JSON object or null, got {type(raw_gates).__name__}")
-        return cls(max_order=resolved_order, max_weight=resolved_weight, gates=raw_gates)
+        resolved_order = data.get("max_order", DEFAULT_MAX_ORDER) if max_order is None else max_order
+        resolved_weight = data.get("max_weight", DEFAULT_POSTHOC_MAX_WEIGHT) if max_weight is None else max_weight
+        default_rate = 0.0 if raw_gates is not None else DEFAULT_ONLINE_RATE
+        file_rate = _validate_rate(data.get("rate", default_rate), name="rate")
+        resolved_rate = file_rate if rate is None else _validate_rate(rate, name="rate")
+        if init_bias is not None:
+            resolved_bias = init_bias
+        elif rate is not None and resolved_rate == 0.0 and file_rate != 0.0:
+            resolved_bias = 0.0
+        else:
+            default_bias = 0.0 if resolved_rate == 0.0 else DEFAULT_INIT_BIAS
+            resolved_bias = data.get("init_bias", default_bias)
+        resolved_bound = data.get("logit_bound", DEFAULT_LOGIT_BOUND) if logit_bound is None else logit_bound
+        return cls(
+            max_order=resolved_order,
+            max_weight=resolved_weight,
+            gates=raw_gates,
+            rate=resolved_rate,
+            init_bias=resolved_bias,
+            logit_bound=resolved_bound,
+        )
 
     def save(self, path: str | Path) -> None:
         dest = Path(path)
@@ -271,6 +364,9 @@ class GateTable:
             "max_order": self.max_order,
             "max_weight": self.max_weight,
             "gates": self.gates,
+            "rate": self.rate,
+            "init_bias": self.init_bias,
+            "logit_bound": self.logit_bound,
         }
         with open(dest, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2, sort_keys=True)
@@ -411,6 +507,128 @@ class IncrementalSuffixCache:
         )
 
 
+def _effective_ic_weight(lam_prior: float, bias: float, max_weight: float) -> float:
+    """Apply log-odds bias and max_weight cap matching native context_cache_online_lambda_v1."""
+    cap = max_weight if max_weight < 1.0 - 1e-7 else (1.0 - 1e-7)
+    w0 = float(lam_prior)
+    if not (w0 > 0.0) or not (cap > 0.0):
+        return 0.0
+    if bias == 0.0:
+        w = w0
+    else:
+        l0 = 1e-12 if w0 < 1e-12 else ((1.0 - 1e-12) if w0 > 1.0 - 1e-12 else w0)
+        z = math.log(l0 / (1.0 - l0)) + bias
+        if z > 30.0:
+            z = 30.0
+        elif z < -30.0:
+            z = -30.0
+        w = 1.0 / (1.0 + math.exp(-z))
+    return cap if w > cap else w
+
+
+def _update_ic_bias(
+    bias: float,
+    lam_eff: float,
+    base_lp: float,
+    p_cache: float,
+    rate: float,
+    logit_bound: float,
+) -> float:
+    """Single-step online log-odds hedge update matching native context_cache_online_lambda_v1."""
+    if not (p_cache > 0.0):
+        share = 0.0
+    else:
+        log_cache = math.log(lam_eff) + math.log(p_cache)
+        if not math.isfinite(base_lp):
+            share = 1.0 if base_lp < 0.0 else 0.0
+        else:
+            log_base = math.log1p(-lam_eff) + base_lp
+            diff = log_base - log_cache
+            if diff > 50.0:
+                share = 0.0
+            elif diff < -50.0:
+                share = 1.0
+            else:
+                share = 1.0 / (1.0 + math.exp(diff))
+    updated = bias + rate * (share - lam_eff)
+    if updated > logit_bound:
+        return logit_bound
+    if updated < -logit_bound:
+        return -logit_bound
+    return updated
+
+
+class IncrementalInContextState:
+    """Streaming single-row suffix cache and causal online log-odds hedge state for `write.Reader`."""
+
+    def __init__(self, gate_table: GateTable, bos: int) -> None:
+        self.gate_table = gate_table
+        self.bos = int(bos)
+        self.cache = IncrementalSuffixCache(gate_table.max_order, self.bos)
+        self._learn = False
+        self.bias = float(gate_table.init_bias)
+
+    def reset(self) -> None:
+        self.cache.reset()
+        self._learn = False
+        self.bias = float(self.gate_table.init_bias)
+
+    def _effective_weight(self, state: MatchState) -> float:
+        w0 = self.gate_table.weight(state.order, state.total, state.top_count)
+        return _effective_ic_weight(w0, self.bias, self.gate_table.max_weight)
+
+    def _update_online(self, lam_eff: float, state: MatchState, following: int, base_lp: float) -> None:
+        rate = self.gate_table.rate
+        if not (rate > 0.0) or following < 0 or not (lam_eff > 0.0) or state.total <= 0:
+            return
+        cnt = state.counts.get(following, 0)
+        p_cache = float(cnt) / float(state.total) if cnt > 0 else 0.0
+        self.bias = _update_ic_bias(
+            self.bias, lam_eff, base_lp, p_cache, rate, self.gate_table.logit_bound
+        )
+
+    def advance(self, token: int, following: int = -1) -> MatchState:
+        """Advance suffix state without base probabilities (valid when online rate == 0 or following < 0)."""
+        tok = int(token)
+        if tok == self.bos:
+            self.bias = float(self.gate_table.init_bias)
+        state = self.cache.advance(tok, learn=self._learn)
+        self._learn = following >= 0
+        return state
+
+    def step_target(self, token: int, following: int, base_following_lp: float) -> float:
+        """Advance one token with target-only base log-prob; update bias and return mixed target log-prob."""
+        tok = int(token)
+        if tok == self.bos:
+            self.bias = float(self.gate_table.init_bias)
+        state = self.cache.advance(tok, learn=self._learn)
+        self._learn = following >= 0
+        lam_eff = self._effective_weight(state)
+        mixed_lp = mix_target_logprob(base_following_lp, lam_eff, state.counts, state.total, following)
+        self._update_online(lam_eff, state, following, float(base_following_lp))
+        return mixed_lp
+
+    def step_mix(
+        self,
+        token: int,
+        following: int,
+        base_logp: torch.Tensor,
+        need_logits: bool = True,
+    ) -> torch.Tensor:
+        """Advance one token with full-vocab base log-probs; update bias and optionally mix full vector."""
+        tok = int(token)
+        if tok == self.bos:
+            self.bias = float(self.gate_table.init_bias)
+        state = self.cache.advance(tok, learn=self._learn)
+        self._learn = following >= 0
+        lam_eff = self._effective_weight(state)
+        if following >= 0 and self.gate_table.rate > 0.0:
+            self._update_online(lam_eff, state, following, float(base_logp[following].item()))
+        if not need_logits:
+            return base_logp
+        return mix_vector_logprobs(base_logp, lam_eff, state.counts, state.total)
+
+
 def _log_mix_smooth(base_d: torch.Tensor, eff_lam: torch.Tensor, prob_d: torch.Tensor) -> torch.Tensor:
     """Exact log((1 - lam) * exp(base_d) + lam * prob_d) in float64 with exact right-derivative at lam == 0."""
     log_base = base_d + torch.log1p(-eff_lam)
@@ -478,6 +696,44 @@ def mix_vector_logprobs(
             m = a if a > b_term else b_term
             out[tok] = float(m + math.log1p(math.exp(-abs(a - b_term))))
     return out
+
+
+def mix_target_logprob(
+    base_logp: float,
+    lam: float,
+    counts: dict[int, int],
+    total: int,
+    target: int,
+) -> float:
+    """Exact single-target log-probability matching mix_vector_logprobs(base, lam, counts, total)[target]."""
+    if isinstance(base_logp, bool):
+        raise ValueError(f"base_logp must be a real float, got {base_logp!r}")
+    if isinstance(lam, bool):
+        raise ValueError(f"lam must be a real float, got {lam!r}")
+    if isinstance(target, bool) or not isinstance(target, int) or target < 0:
+        raise ValueError(f"target must be a non-negative int, got {target!r}")
+    lp = float(base_logp)
+    if math.isnan(lp) or lp == math.inf:
+        raise ValueError(f"base_logp must not be NaN or +inf, got {base_logp!r}")
+    w = float(lam)
+    if not math.isfinite(w):
+        raise ValueError(f"lam must be finite, got {lam!r}")
+    cnt = counts.get(target, 0)
+    if cnt < 0:
+        raise ValueError(f"count for token {target} must be non-negative, got {cnt}")
+    if total <= 0 or not counts or not (w > 0.0):
+        return lp
+    if w > 1.0 - 1e-7:
+        w = 1.0 - 1e-7
+    log_keep = math.log1p(-w)
+    a = lp + log_keep
+    if cnt == 0:
+        return a
+    b_term = math.log(w) + math.log(float(cnt) / float(total))
+    if a == -math.inf:
+        return b_term
+    m = a if a > b_term else b_term
+    return float(m + math.log1p(math.exp(-abs(a - b_term))))
 
 
 def mix_logprobs_differentiable(
@@ -585,6 +841,46 @@ class InContextCachePredictor(nn.Module):
             or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
         )
 
+    def _effective_following(
+        self,
+        idx: torch.Tensor,
+        targets: torch.Tensor | None,
+        following: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if following is not None:
+            return following
+        eff = torch.full_like(idx, -1)
+        if idx.shape[1] > 1:
+            eff[:, :-1] = idx[:, 1:]
+        if targets is not None:
+            target_grid = targets.view(idx.shape)
+            eff = torch.where(target_grid >= 0, target_grid, eff)
+        return eff
+
+    def _resolve_lam(
+        self,
+        idx: torch.Tensor,
+        lam_prior: torch.Tensor,
+        eff_following: torch.Tensor | None = None,
+        base_following_lp: torch.Tensor | None = None,
+        following_prob: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        gt = self.gate_table
+        if gt.rate == 0.0 and gt.init_bias == 0.0:
+            return lam_prior
+        return _native_online_lambda(
+            idx,
+            eff_following,
+            base_following_lp,
+            lam_prior,
+            following_prob,
+            self.bos,
+            gt.max_weight,
+            gt.rate,
+            gt.init_bias,
+            gt.logit_bound,
+        )
+
     def forward(
         self,
         idx: torch.Tensor,
@@ -600,10 +896,21 @@ class InContextCachePredictor(nn.Module):
 
         if targets is None:
             base_logp = self.base(idx, **base_kwargs)
-            order, total, top, _, _, _, _ = scan_targets(
-                idx, self.bos, self.gate_table.max_order, learn_mask=learn_mask
-            )
-            lam = self.gate_table.weights_tensor(order, total, top)
+            if self.gate_table.rate > 0.0:
+                eff_following = self._effective_following(idx, None, following)
+                order, total, top, _, follow_prob, _, _ = scan_targets(
+                    idx, self.bos, self.gate_table.max_order, y=eff_following, learn_mask=learn_mask
+                )
+                lam_prior = self.gate_table.weights_tensor(order, total, top)
+                safe_follow = eff_following.clamp(min=0)
+                base_follow_lp = base_logp.detach().gather(-1, safe_follow.unsqueeze(-1)).squeeze(-1)
+                lam = self._resolve_lam(idx, lam_prior, eff_following, base_follow_lp, follow_prob)
+            else:
+                order, total, top, _, _, _, _ = scan_targets(
+                    idx, self.bos, self.gate_table.max_order, learn_mask=learn_mask
+                )
+                lam_prior = self.gate_table.weights_tensor(order, total, top)
+                lam = self._resolve_lam(idx, lam_prior)
             return mix_logprobs(
                 idx, lam, base_logp, self.bos, self.gate_table.max_order, learn_mask=learn_mask
             )
@@ -611,13 +918,47 @@ class InContextCachePredictor(nn.Module):
         if reduction not in ("none", "sum", "mean"):
             raise ValueError(f"unsupported reduction: {reduction!r}")
         target_grid = targets.view(idx.shape)
-        nll = self.base(idx, target_grid, reduction="none", **base_kwargs).view(idx.shape)
-        order, total, top, _, target_prob, _, _ = scan_targets(
-            idx, self.bos, self.gate_table.max_order, y=target_grid, learn_mask=learn_mask
-        )
-        lam = self.gate_table.weights_tensor(order, total, top)
-        valid = target_grid != -1
-        losses = mix_target_nll(nll, lam, target_prob, valid=valid).reshape(-1)
+        valid = target_grid >= 0
+        if idx.numel() == 0:
+            losses = torch.empty((0,), dtype=torch.float32)
+        elif self.gate_table.rate == 0.0:
+            nll = self.base(idx, target_grid, reduction="none", **base_kwargs).view(idx.shape)
+            order, total, top, _, target_prob, _, _ = scan_targets(
+                idx, self.bos, self.gate_table.max_order, y=target_grid, learn_mask=learn_mask
+            )
+            lam_prior = self.gate_table.weights_tensor(order, total, top)
+            lam = self._resolve_lam(idx, lam_prior)
+            losses = mix_target_nll(nll, lam, target_prob, valid=valid).reshape(-1)
+        else:
+            eff_following = self._effective_following(idx, target_grid, following)
+            need_full_fallback = bool(((target_grid >= 0) & (eff_following >= 0) & (target_grid != eff_following)).any())
+            if following is not None and self._base_accepts_following and bool((eff_following < 0).any()):
+                need_full_fallback = True
+            if need_full_fallback:
+                base_logp = self.base(idx, **base_kwargs)
+                order, total, top, _, follow_prob, _, _ = scan_targets(
+                    idx, self.bos, self.gate_table.max_order, y=eff_following, learn_mask=learn_mask
+                )
+                lam_prior = self.gate_table.weights_tensor(order, total, top)
+                safe_follow = eff_following.clamp(min=0)
+                base_follow_lp = base_logp.detach().gather(-1, safe_follow.unsqueeze(-1)).squeeze(-1)
+                lam = self._resolve_lam(idx, lam_prior, eff_following, base_follow_lp, follow_prob)
+                mixed_logp = mix_logprobs(
+                    idx, lam, base_logp, self.bos, self.gate_table.max_order, learn_mask=learn_mask
+                )
+                safe_tgt = target_grid.clamp(min=0)
+                gathered = mixed_logp.gather(-1, safe_tgt.unsqueeze(-1)).squeeze(-1)
+                losses = torch.where(valid, -gathered, torch.zeros_like(gathered)).reshape(-1)
+            else:
+                read = torch.where(valid, target_grid, eff_following)
+                nll = self.base(idx, read, reduction="none", **base_kwargs).view(idx.shape)
+                order, total, top, _, read_prob, _, _ = scan_targets(
+                    idx, self.bos, self.gate_table.max_order, y=read, learn_mask=learn_mask
+                )
+                lam_prior = self.gate_table.weights_tensor(order, total, top)
+                lam = self._resolve_lam(idx, lam_prior, eff_following, -nll.detach(), read_prob)
+                losses = mix_target_nll(nll, lam, read_prob, valid=valid).reshape(-1)
+
         if reduction == "none":
             return losses
         if reduction == "sum":

@@ -532,6 +532,7 @@ def _context_cache_kernels():
     try:
         scan = _native.context_cache_scan_targets_v2
         mix = _native.context_cache_mix_logprobs_v2
+        online_lam = _native.context_cache_online_lambda_v1
     except (AttributeError, OSError) as error:
         raise RuntimeError(
             "in-context cache requires rebuilding the native kernels with native/build.sh"
@@ -546,7 +547,12 @@ def _context_cache_kernels():
         _pointer, _pointer, _pointer, _pointer, _int, _int, _int, _int64, _int, _pointer,
     ]
     mix.restype = _int
-    return scan, mix
+    online_lam.argtypes = [
+        _pointer, _pointer, _pointer, _pointer, _pointer,
+        _int, _int, _int64, _double, _double, _double, _double, _pointer,
+    ]
+    online_lam.restype = _int
+    return scan, mix, online_lam
 
 
 def _validate_context_cache_args(B, T, bos, max_order, top_k=0, vocab=None):
@@ -633,7 +639,7 @@ def context_cache_scan_targets(idx, bos, max_order=16, y=None, top_k=0, learn_ma
     else:
         cand_toks, cand_probs = None, None
         ct_ptr, cp_ptr = None, None
-    scan, _ = _context_cache_kernels()
+    scan, _, _ = _context_cache_kernels()
     status = scan(
         idx.data_ptr(), y_ptr, mask_ptr, B, T, bos, max_order, top_k,
         order.data_ptr(), total.data_ptr(), top.data_ptr(), types.data_ptr(),
@@ -663,12 +669,87 @@ def context_cache_mix_logprobs(idx, lam, base_logp, bos, max_order=16, learn_mas
     _validate_context_cache_args(B, T, bos, max_order, vocab=vocab)
     mask_u8, mask_ptr = _prepare_learn_mask(learn_mask, (B, T))
     out = torch.empty_like(base_logp)
-    _, mix = _context_cache_kernels()
+    _, mix, _ = _context_cache_kernels()
     status = mix(
         idx.data_ptr(), mask_ptr, lam.data_ptr(), base_logp.data_ptr(),
         B, T, vocab, bos, max_order, out.data_ptr(),
     )
     del mask_u8
+    _check_context_cache_status(status)
+    return out
+
+
+def context_cache_online_lambda(
+    idx,
+    following,
+    base_following_lp,
+    lam_prior,
+    following_prob,
+    bos,
+    max_weight,
+    rate,
+    init_bias,
+    logit_bound,
+):
+    """Compute causal per-document online log-odds hedged mixture weights (B, T) (native/context_cache.c)."""
+    if idx.device.type != "cpu" or lam_prior.device.type != "cpu":
+        raise ValueError("context_cache_online_lambda requires CPU tensors")
+    idx = _tokens(idx)
+    if idx.ndim != 2:
+        raise ValueError(f"idx must be 2D (B, T), got shape {tuple(idx.shape)}")
+    B, T = idx.shape
+    if isinstance(bos, bool) or not isinstance(bos, int):
+        raise ValueError(f"bos must be an int, got {bos!r}")
+    if not (_INT64_MIN <= bos <= _INT64_MAX):
+        raise OverflowError(f"bos out of int64 range: {bos}")
+    if B > _INT32_MAX or T > _INT32_MAX:
+        raise OverflowError("context cache dimensions exceed 32-bit C int bounds")
+    lam_prior = lam_prior.detach().contiguous().to(torch.float32)
+    if lam_prior.shape != (B, T):
+        raise ValueError(f"lam_prior must have shape {(B, T)}, got {tuple(lam_prior.shape)}")
+    rate_f = float(rate)
+    if rate_f > 0.0:
+        if following is None or base_following_lp is None or following_prob is None:
+            raise ValueError("following, base_following_lp, and following_prob are required when rate > 0")
+        if (
+            following.device.type != "cpu"
+            or base_following_lp.device.type != "cpu"
+            or following_prob.device.type != "cpu"
+        ):
+            raise ValueError("context_cache_online_lambda requires CPU tensors")
+        following = _tokens(following)
+        if following.shape != (B, T):
+            raise ValueError(f"following must have shape {(B, T)}, got {tuple(following.shape)}")
+        base_following_lp = base_following_lp.detach().contiguous().to(torch.float32)
+        if base_following_lp.shape != (B, T):
+            raise ValueError(f"base_following_lp must have shape {(B, T)}, got {tuple(base_following_lp.shape)}")
+        following_prob = following_prob.detach().contiguous().to(torch.float32)
+        if following_prob.shape != (B, T):
+            raise ValueError(f"following_prob must have shape {(B, T)}, got {tuple(following_prob.shape)}")
+        follow_ptr = following.data_ptr()
+        base_ptr = base_following_lp.data_ptr()
+        prob_ptr = following_prob.data_ptr()
+    else:
+        follow_ptr = None
+        base_ptr = None
+        prob_ptr = None
+    out = torch.empty((B, T), dtype=torch.float32)
+    _, _, online_lam = _context_cache_kernels()
+    status = online_lam(
+        idx.data_ptr(),
+        follow_ptr,
+        base_ptr,
+        lam_prior.data_ptr(),
+        prob_ptr,
+        B,
+        T,
+        bos,
+        float(max_weight),
+        rate_f,
+        float(init_bias),
+        float(logit_bound),
+        out.data_ptr(),
+    )
     _check_context_cache_status(status)
     return out
 
@@ -1196,6 +1277,7 @@ def _alpha_memory_kernels():
         stream_sizeof = _native.alpha_stream_sizeof
         stream_init = _native.alpha_stream_init
         stream_step = _native.alpha_stream_step_mix
+        stream_step_target = _native.alpha_stream_step_target
     except (AttributeError, OSError) as error:
         raise RuntimeError(
             "alpha memory requires rebuilding the native kernels with native/build.sh"
@@ -1240,9 +1322,16 @@ def _alpha_memory_kernels():
     ]
     stream_step.restype = _int
 
+    stream_step_target.argtypes = [
+        _pointer, _size_t, _int64, _int64, _double,
+        *_ALPHA_VOCAB_ARGTYPES, *_ALPHA_TABLE_ARGTYPES,
+        _pointer,
+    ]
+    stream_step_target.restype = _int
+
     return (
         canonicalize, extract, pack, scan, mix_lp, mix_nll,
-        stream_sizeof, stream_init, stream_step,
+        stream_sizeof, stream_init, stream_step, stream_step_target,
     )
 
 
@@ -1693,3 +1782,93 @@ def alpha_stream_step_mix(
     del base_f32, w_arr, v_keep, t_keep
     _check_alpha_status(status)
     return out
+
+
+def alpha_stream_step_target(
+    state_buf, token, following, base_following_logp, vocab_arrays, table_arrays, weights
+):
+    """Advance incremental `AlphaStreamState` by one token and update hedge using only `following`'s base log-prob."""
+    import math
+
+    ptr, nbytes = _alpha_stream_ptr(state_buf)
+    tok = _alpha_validate_int(token, "token")
+    flw = _alpha_validate_int(following, "following")
+    if isinstance(base_following_logp, bool):
+        raise ValueError(f"base_following_logp must be a real float, got {base_following_logp!r}")
+    lp = float(base_following_logp)
+    if math.isnan(lp) or lp == math.inf:
+        raise ValueError(f"base_following_logp must not be NaN or +inf, got {base_following_logp!r}")
+    vocab_args, _, _, v_keep = _alpha_vocab_c_args(vocab_arrays)
+    table_args, t_keep = _alpha_table_c_args(table_arrays)
+    w_arr = _alpha_weights_c_arg(weights)
+
+    status = _alpha_memory_kernels()[9](
+        ptr, nbytes, tok, flw, lp,
+        *vocab_args, *table_args,
+        w_arr.ctypes.data,
+    )
+    del w_arr, v_keep, t_keep
+    _check_alpha_status(status)
+
+
+class AlphaStreamHandle:
+    """Validated, pre-bound ctypes handle for low-overhead incremental streaming alpha-memory calls."""
+
+    def __init__(self, vocab_arrays, table_arrays, weights, prior, rate, logit_bound=6.0):
+        vocab_args, vocab, _, v_keep = _alpha_vocab_c_args(vocab_arrays)
+        table_args, t_keep = _alpha_table_c_args(table_arrays)
+        w_arr = _alpha_weights_c_arg(weights)
+        prior_f, rate_f, bound_f = _alpha_validate_gate(prior, rate, logit_bound)
+
+        self._buf = alpha_stream_alloc(prior_f, rate_f, bound_f)
+        self._ptr, self._nbytes = _alpha_stream_ptr(self._buf)
+        self._vocab = vocab
+        self._prior = prior_f
+        self._rate = rate_f
+        self._bound = bound_f
+        self._c_tail = (*vocab_args, *table_args, w_arr.ctypes.data)
+        self._keepalive = (v_keep, t_keep, w_arr)
+
+        kernels = _alpha_memory_kernels()
+        self._fn_init = kernels[7]
+        self._fn_mix = kernels[8]
+        self._fn_target = kernels[9]
+
+    def reset(self):
+        status = self._fn_init(self._ptr, self._nbytes, self._prior, self._rate, self._bound)
+        _check_alpha_status(status)
+
+    def step_mix(self, token, following, base_logp, need_logits=True):
+        tok = _alpha_validate_int(token, "token")
+        flw = _alpha_validate_int(following, "following")
+        base_ptr = None
+        base_f32 = None
+        if base_logp is not None:
+            if base_logp.device.type != "cpu":
+                raise ValueError("base_logp must be a CPU tensor")
+            base_f32 = base_logp.detach().contiguous().to(torch.float32)
+            if base_f32.shape != (self._vocab,):
+                raise ValueError(f"base_logp must have shape ({self._vocab},), got {tuple(base_f32.shape)}")
+            base_ptr = base_f32.data_ptr()
+
+        out = torch.empty((self._vocab,), dtype=torch.float32) if need_logits else None
+        out_ptr = out.data_ptr() if out is not None else None
+        status = self._fn_mix(
+            self._ptr, self._nbytes, tok, flw, base_ptr, *self._c_tail, out_ptr,
+        )
+        del base_f32
+        _check_alpha_status(status)
+        return out
+
+    def step_target(self, token, following, base_following_logp):
+        import math
+
+        tok = _alpha_validate_int(token, "token")
+        flw = _alpha_validate_int(following, "following")
+        if isinstance(base_following_logp, bool):
+            raise ValueError(f"base_following_logp must be a real float, got {base_following_logp!r}")
+        lp = float(base_following_logp)
+        if math.isnan(lp) or lp == math.inf:
+            raise ValueError(f"base_following_logp must not be NaN or +inf, got {base_following_logp!r}")
+        status = self._fn_target(self._ptr, self._nbytes, tok, flw, lp, *self._c_tail)
+        _check_alpha_status(status)

@@ -156,7 +156,7 @@ def test_self_reinforcing_loop_predictor_looks_healthy_open_loop_but_collapses_c
         f"{ob},{cb},{pb}": (0.0 if ob < 3 else (0.70 if ob == 3 else 0.98))
         for ob in range(1, 9) for cb in range(4) for pb in range(3)
     }
-    gate_table = GateTable(max_order=8, max_weight=0.98, gates=gates)
+    gate_table = GateTable(max_order=8, max_weight=0.98, gates=gates, rate=0.0, init_bias=0.0)
     guarded = InContextCachePredictor(BigramModule(), bos=tok.bos, gate_table=gate_table, max_context=512).eval()
 
     def unguarded(idx):
@@ -477,6 +477,12 @@ def test_cli_rejects_same_out_paths_remote_corpus_index_and_zero_discount(tmp_pa
         ["generation_check.py", "pt", "--out", same, "--samples-out", same],
         ["generation_check.py", "pt", "--corpus-indexes", "web@127.0.0.1:9000"],
         ["generation_check.py", "pt", "--corpus-indexes", "runs/web", "--corpus-index-discount", "0"],
+        ["generation_check.py", "pt", "--in-context-cache-rate", "1.0"],
+        ["generation_check.py", "pt", "--in-context-cache-bias", "-0.5"],
+        ["generation_check.py", "pt", "--alpha-prior", "0.1"],
+        ["generation_check.py", "pt", "--alpha-rate", "1.0"],
+        ["generation_check.py", "pt", "--alpha-weights", "0.1", "0.2"],
+        ["generation_check.py", "pt", "--alpha-table", "runs/alpha", "--alpha-weights", "0.1", "0.2"],
     ):
         monkeypatch.setattr(sys, "argv", bad_argv)
         with pytest.raises(SystemExit) as exc:
@@ -582,3 +588,64 @@ def test_cli_outputs_valid_json_summary_report_and_samples(tmp_path, monkeypatch
     assert len(sample_lines) == 2
     assert sample_lines[0]["prefix_text"] == PROSE_A[:24]
     assert sample_lines[0]["human_text"] == PROSE_A[24:56]
+
+
+def test_cli_supports_online_ic_and_alpha_table(tmp_path, monkeypatch, capsys):
+    import numpy as np
+    from alpha_table import build_from_tokens as build_alpha
+
+    tok = ByteTokenizer()
+    tok.encoding = types.SimpleNamespace(
+        _special_tokens={"<bos>": tok.bos, "<sp>": tok.special},
+        decode_single_token_bytes=lambda tid: bytes([tid - 2]) if tid >= 2 else b"",
+        encode_ordinary=lambda s: [b + 2 for b in s.encode("ascii")],
+    )
+    model = small_model(vocab=tok.vocab, seq_len=128)
+    point = tmp_path / "point"
+    point.mkdir()
+    save_scored(point, model, [], Gate(32, []), shared=False, kind="ours", hours=1.0, cooldown=0.0)
+    monkeypatch.setattr(score.Tokenizer, "load", lambda path: tok)
+
+    alpha_dir = tmp_path / "alpha"
+    corpus_ids = tok.encode([PROSE_A + " " + PROSE_B], bos=True)[0] * 3
+    build_alpha(alpha_dir, np.array(corpus_ids, dtype=np.int64), tok, budget_mib=1.0, min_count=2)
+
+    stories = tmp_path / "stories.txt"
+    stories.write_text(PROSE_A + "<|endoftext|>" + PROSE_B + "<|endoftext|>", encoding="utf-8")
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "generation_check.py",
+            str(point),
+            "--text",
+            str(stories),
+            "--prompts",
+            "2",
+            "--prefix-tokens",
+            "24",
+            "--tokens",
+            "32",
+            "--context",
+            "128",
+            "--in-context-cache",
+            "--in-context-cache-rate",
+            "2.0",
+            "--in-context-cache-bias",
+            "-1.0",
+            "--alpha-table",
+            str(alpha_dir),
+        ],
+    )
+    generation_check.main()
+    stdout_data = json.loads(capsys.readouterr().out)
+    assert stdout_data["summary"]["prompts"] == 2
+    assert stdout_data["summary"]["max_logprob_norm_err"] < 1e-4
+    assert stdout_data["summary"]["non_finite_steps"] == 0
+    meta = stdout_data["meta"]
+    assert meta["in_context_cache"] is True
+    assert meta["in_context_cache_rate"] == 2.0
+    assert meta["in_context_cache_bias"] == -1.0
+    assert meta["alpha_table"] == alpha_dir.name
+    assert meta["alpha_rate"] == 2.0

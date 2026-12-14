@@ -18,8 +18,10 @@ from count_table import (
     build_from_tokens,
     count_output_features,
     mix_count_logprobs,
+    mix_count_target_logprob_step,
     mix_count_target_nll,
     normalize_count_probs,
+    normalize_count_probs_and_features_step,
 )
 from gpt import GPT, GPTConfig
 from in_context_cache import GateTable, InContextCachePredictor
@@ -201,12 +203,38 @@ def test_normalize_count_probs_and_pure_mixture_math_overshoot_duplicates_and_gr
     mixed_lp_nograd = mix_count_logprobs(base_logp, alpha, toks, p_n, S_n)
     assert torch.allclose(torch.logsumexp(mixed_lp_nograd, dim=-1), torch.zeros(1, 2, dtype=torch.float64), atol=1e-12)
 
-    # Check every single vocab token matches mix_count_target_nll (including token 7, token 0, token 3, and non-candidates)
+    # Check every single vocab token matches mix_count_target_nll and scalar step fast path
+    for t_pos in range(2):
+        p_step, S_step, f_step = normalize_count_probs_and_features_step(probs[:, t_pos : t_pos + 1])
+        assert torch.allclose(p_step, p_n[:, t_pos : t_pos + 1], atol=1e-15)
+        assert torch.allclose(S_step, S_n[:, t_pos : t_pos + 1], atol=1e-15)
+        assert torch.equal(f_step, count_output_features(p_n[:, t_pos : t_pos + 1], S_n[:, t_pos : t_pos + 1]))
     for v in range(vocab):
         tgt = torch.full((1, 2), v, dtype=torch.int64)
         nll_base = -base_logp[..., v]
         nll_mix = mix_count_target_nll(nll_base, alpha, toks, p_n, S_n, tgt)
         assert torch.allclose(nll_mix, -mixed_lp_nograd[..., v], atol=1e-12), v
+        for t_pos in range(2):
+            lp_step = mix_count_target_logprob_step(
+                float(base_logp[0, t_pos, v].item()),
+                alpha[:, t_pos : t_pos + 1],
+                toks[:, t_pos : t_pos + 1],
+                p_n[:, t_pos : t_pos + 1],
+                S_n[:, t_pos : t_pos + 1],
+                v,
+            )
+            assert math.isclose(lp_step, float(mixed_lp_nograd[0, t_pos, v].item()), rel_tol=0.0, abs_tol=1e-12), (t_pos, v)
+
+    # Check -inf base logprob edge case: unmatched token returns -inf (not NaN); matched token returns finite COUNT term.
+    lp_inf_unmatched = mix_count_target_logprob_step(
+        -math.inf, alpha[:, :1], toks[:, :1], p_n[:, :1], S_n[:, :1], 29
+    )
+    assert lp_inf_unmatched == -math.inf
+    lp_inf_matched = mix_count_target_logprob_step(
+        -math.inf, alpha[:, :1], toks[:, :1], p_n[:, :1], S_n[:, :1], 7
+    )
+    expected_matched_prob = float((alpha[0, 0] * (p_n[0, 0] * (toks[0, 0] == 7)).sum(dim=-1)).sum().item())
+    assert math.isclose(lp_inf_matched, math.log(expected_matched_prob), rel_tol=0.0, abs_tol=1e-12)
 
     # Check 1D (V,) shape matches batch slice identically
     lp_1d = mix_count_logprobs(base_logp[0, 0], alpha[0, 0], toks[0, 0], p_n[0, 0], S_n[0, 0])

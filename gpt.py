@@ -28,8 +28,10 @@ from count_table import (
     ORDERS as COUNT_ORDERS,
     count_output_features,
     mix_count_logprobs,
+    mix_count_target_logprob_step,
     mix_count_target_nll,
     normalize_count_probs,
+    normalize_count_probs_and_features_step,
 )
 from in_context_cache import (
     CACHE_FEATURES,
@@ -40,6 +42,7 @@ from in_context_cache import (
     IncrementalSuffixCache,
     cache_features,
     mix_logprobs,
+    mix_target_logprob,
     mix_target_nll,
     mix_vector_logprobs,
     scan_targets,
@@ -1149,6 +1152,22 @@ class HierarchicalHead(nn.Module):
     def active_weight_count(self):
         return self.router.weight.numel() + self.tails[0].weight.numel()
 
+    def target_logprob(self, hidden, target):
+        """Log-probability of a single `target` token id at one position, evaluating only the router and one tail."""
+        if isinstance(target, bool) or not isinstance(target, int) or target < 0 or target >= self.vocab_size:
+            raise ValueError("target outside the vocabulary")
+        flat = hidden.reshape(-1, hidden.size(-1))
+        if flat.size(0) != 1:
+            raise ValueError(f"target_logprob expects a single position, got {flat.size(0)}")
+        slot = int(self.places[target].item()) if self.places is not None else target
+        group, local = divmod(slot, self.group_size)
+        router = self.router(flat)
+        acc = torch.promote_types(router.dtype, torch.float32)
+        root_lp = F.log_softmax(router.to(acc), dim=-1)[0, group]
+        tail = self.tail_logits(self.tails[group], flat)
+        local_lp = F.log_softmax(tail.to(acc), dim=-1)[0, local]
+        return root_lp + local_lp
+
     def forward(self, hidden, targets=None, reduction="mean"):
         flat = hidden.reshape(-1, hidden.size(-1))
         router = self.router(flat)
@@ -1665,8 +1684,11 @@ class GPT(nn.Module):
             raise RuntimeError("a model with count_table=True requires a CountTable attached at model.count")
         with torch.no_grad():
             toks, probs = self.count.candidates(idx, raw=True, last=last)
-            p_norm, S = normalize_count_probs(probs)
-            count_feats = count_output_features(p_norm, S)
+            if last and toks.size(0) == 1 and probs.device.type == "cpu":
+                p_norm, S, count_feats = normalize_count_probs_and_features_step(probs)
+            else:
+                p_norm, S = normalize_count_probs(probs)
+                count_feats = count_output_features(p_norm, S)
             hint_toks = toks.reshape(toks.shape[0], toks.shape[1], -1)
             hint_wts = (probs / COUNT_ORDERS).reshape(probs.shape[0], probs.shape[1], -1)
         hint = self._count_hint_from_candidates(hint_toks, hint_wts)
@@ -1901,15 +1923,52 @@ class GPT(nn.Module):
         return not (len(self.ngrams) or self.match_rows is not None or self.suggested is not None
                     or self.state_tables is not None or self.memory is not None)
 
+    def _step_target_logprob_mixed(self, x, target, count_payload, ic_match):
+        head_dtype = self.lm_head.router.weight.dtype
+        x_head = x if x.dtype == head_dtype else x.to(head_dtype)
+        mix_dtype = torch.float64 if head_dtype == torch.float64 else torch.float32
+        target_lp = self.lm_head.target_logprob(x_head, target)
+        lp_val = float(target_lp.item())
+        if self.count_out_gate is not None:
+            toks, p_norm, S, count_feats = count_payload
+            alpha = self._count_output_alpha(x_head, count_feats)
+            if x_head.device.type == "cpu":
+                lp_val = mix_count_target_logprob_step(lp_val, alpha, toks, p_norm, S, target)
+            else:
+                nll = mix_count_target_nll(
+                    (-target_lp.to(mix_dtype)).view(1, 1),
+                    alpha,
+                    toks,
+                    p_norm,
+                    S,
+                    torch.tensor([[target]], dtype=torch.long, device=x.device),
+                )
+                lp_val = float((-nll[0, 0]).item())
+        if self.in_context_gate is not None:
+            if ic_match is not None and ic_match.order > 0:
+                h_gate = x_head[0, 0]
+                feats = ic_match.features(self.config.in_context_order).to(h_gate.dtype)
+                lam = float(self.config.in_context_max_weight
+                            * torch.sigmoid(self.in_context_gate(torch.cat([h_gate, feats], dim=-1)))[0].item())
+                lp_val = mix_target_logprob(lp_val, lam, ic_match.counts, ic_match.total, target)
+        return lp_val
+
     @torch.no_grad()
-    def step(self, token, cache, logits=True):
+    def step(self, token, cache, logits=True, target=None):
         """The log-probabilities of the token after `token` (vocab_size,) and the final normalized hidden state
         (n_embd,), with `token` read at a row's next position: as forward gives them at the last position of the row
         read whole, but from what the row's earlier positions left in `cache` (a dict, empty at the row's start, that
         this method keeps), so that a token costs one position's computation. Only a model that steps reads so.
-        When `logits=False`, updates all caches and returns `(None, h)` without evaluating the vocabulary head."""
+        When `logits=False` and `target` is None, updates all caches and returns `(None, h)` without evaluating the
+        vocabulary head. When `logits=False` and `target` is a token id, evaluates only `target`'s head group (and any
+        built-in output mixtures for `target`) and returns `(float_logp, h)`."""
         if not self.steps():
             raise NotImplementedError("a model with these tables or a memory reads a row whole")
+        if target is not None:
+            if logits:
+                raise ValueError("target requires logits=False")
+            if isinstance(target, bool) or not isinstance(target, int) or target < 0 or target >= self.config.vocab_size:
+                raise ValueError("target outside the vocabulary")
         position = cache.get("position", 0)
         idx = torch.tensor([[token]])
         # the pair of the token before (none at the row's start) and the token
@@ -1927,7 +1986,7 @@ class GPT(nn.Module):
                 raise RuntimeError("a model with count_table=True requires a CountTable attached at model.count")
             history = (*cache.get("count_tokens", ()), token)[-self.count.history_length:]
             cache["count_tokens"] = history
-            if self.count_out_gate is not None and logits:
+            if self.count_out_gate is not None and (logits or target is not None):
                 hint, count_payload = self._count_hint_and_payload(torch.tensor([history]), last=True)
             else:
                 hint = self.count_hint(torch.tensor([history]), last=True)
@@ -1993,7 +2052,14 @@ class GPT(nn.Module):
         cache["position"], cache["previous"] = position + 1, token
         h = x[0, 0]
         if not logits:
-            return None, h
+            if target is None:
+                return None, h
+            if self.count_out_gate is None and self.in_context_gate is None:
+                return float(self.lm_head.target_logprob(x, target).item()), h
+            if torch.is_autocast_enabled(x.device.type):
+                with torch.autocast(x.device.type, enabled=False):
+                    return self._step_target_logprob_mixed(x, target, count_payload, ic_match), h
+            return self._step_target_logprob_mixed(x, target, count_payload, ic_match), h
         if self.count_out_gate is None and self.in_context_gate is None:
             return self.lm_head(x)[0, 0], h
         with torch.autocast(x.device.type, enabled=False):

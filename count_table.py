@@ -1143,6 +1143,64 @@ def count_output_features(p_norm, S):
     return torch.stack((S, max_p), dim=-1).flatten(-2).to(torch.float32)
 
 
+def normalize_count_probs_and_features_step(probs):
+    """Single-position CPU fast path returning `(p_norm, S, count_feats)` identical to
+    `normalize_count_probs` + `count_output_features` without per-op PyTorch dispatch overhead."""
+    import torch
+
+    p_d = np.maximum(probs[0, 0].detach().numpy().astype(np.float64, copy=False), 0.0)
+    S_d = p_d.sum(axis=-1)
+    scale = np.maximum(S_d, 1.0)
+    p_norm = p_d / scale[:, None]
+    S_after = p_norm.sum(axis=-1)
+    if np.any(S_after > 1.0):
+        p_norm = np.where((S_after > 1.0)[:, None], p_norm * (1.0 - 1e-15), p_norm)
+    S_norm = p_norm.sum(axis=-1)
+    max_p = p_norm.max(axis=-1)
+    feats = np.empty((1, 1, 2 * p_norm.shape[0]), dtype=np.float32)
+    feats[0, 0, 0::2] = S_norm
+    feats[0, 0, 1::2] = max_p
+    return (
+        torch.from_numpy(p_norm[None, None, ...]),
+        torch.from_numpy(S_norm[None, None, ...]),
+        torch.from_numpy(feats),
+    )
+
+
+def mix_count_target_logprob_step(base_logp, alpha, toks, p_norm, S, target):
+    """Exact scalar float64 mixed log-probability for one target at one CPU position under no_grad."""
+    import math
+
+    a = alpha.detach().numpy().astype(np.float64, copy=False).reshape(-1)
+    s = S.detach().numpy().astype(np.float64, copy=False).reshape(-1)
+    t = toks.detach().numpy()
+    p = p_norm.detach().numpy().astype(np.float64, copy=False)
+    if t.ndim > 2:
+        t = t.reshape(-1, t.shape[-1])
+        p = p.reshape(-1, p.shape[-1])
+    matched_p = (p * (t == int(target))).sum(axis=-1)
+    neural_weight = max(1.0 - float(np.dot(a, s)), 1e-12)
+    base_d = float(base_logp)
+    log_neural = base_d + math.log(neural_weight)
+    m = log_neural
+    for o in range(len(a)):
+        mp = float(matched_p[o])
+        ao = float(a[o])
+        if mp > 0.0 and ao > 0.0:
+            term = math.log(mp) + math.log(ao)
+            if term > m:
+                m = term
+    if m == -math.inf:
+        return -math.inf
+    total = neural_weight * math.exp(base_d - m)
+    for o in range(len(a)):
+        mp = float(matched_p[o])
+        ao = float(a[o])
+        if mp > 0.0 and ao > 0.0:
+            total += ao * math.exp(min(math.log(mp) - m, 700.0))
+    return m + math.log(total)
+
+
 def _log_mix_count_smooth(base_d, neural_weight, alpha_d, matched_p):
     """Exact log(neural_weight * exp(base_d) + sum_o alpha_o * matched_p_o) in float64 with exact finite gradients
     even when matched_p == 0 or alpha == 0."""

@@ -38,7 +38,14 @@ from count_table import CountTable
 from corpus_index import suggester
 from corpus_index_server import open_corpus_index
 from gpt import GPT, GPTConfig
-from in_context_cache import DEFAULT_MAX_ORDER, DEFAULT_MAX_WEIGHT, GateTable, InContextCachePredictor
+from in_context_cache import (
+    DEFAULT_INIT_BIAS,
+    DEFAULT_MAX_ORDER,
+    DEFAULT_ONLINE_RATE,
+    DEFAULT_POSTHOC_MAX_WEIGHT,
+    GateTable,
+    InContextCachePredictor,
+)
 from learn import EVAL_LENGTH, load_scored, score, score_rc
 from evaluation import SELECTION
 from original import OriginalConfig, OriginalGPT
@@ -118,6 +125,7 @@ def predictor_of(point, data="data", names=None, online=0.0, continuous_caches=(
                  corpus_indexes=(), corpus_index_prior=0.05, corpus_index_lowest=1, corpus_index_discount=0.75,
                  count_table=None, in_context_cache=False, in_context_cache_order=None,
                  in_context_cache_max_weight=None, in_context_cache_gates=None,
+                 in_context_cache_rate=None, in_context_cache_bias=None,
                  alpha_table=None, alpha_prior=None, alpha_rate=None, alpha_weights=None):
     """A measured point's model as score.py scores it and write.py writes with it: with its parts `names` (all of the
     point's by default; [] for the model alone), and, when `online`, `continuous_caches` or corpus indexes that are
@@ -137,12 +145,15 @@ def predictor_of(point, data="data", names=None, online=0.0, continuous_caches=(
     if online or continuous_caches or beside:
         predictor = OnlineMixture(Mixture(model, parts, gate), online, continuous_caches, continuous_cache_prior,
                                   corpus_indexes=beside, corpus_index_prior=corpus_index_prior)
-    if (in_context_cache_order is not None or in_context_cache_max_weight is not None) and not (
-        in_context_cache or in_context_cache_gates
-    ):
+    if (
+        in_context_cache_order is not None
+        or in_context_cache_max_weight is not None
+        or in_context_cache_rate is not None
+        or in_context_cache_bias is not None
+    ) and not (in_context_cache or in_context_cache_gates):
         raise ValueError(
-            "in_context_cache_order and in_context_cache_max_weight require "
-            "in_context_cache or in_context_cache_gates"
+            "in_context_cache_order, in_context_cache_max_weight, in_context_cache_rate, and "
+            "in_context_cache_bias require in_context_cache or in_context_cache_gates"
         )
     if in_context_cache or in_context_cache_gates:
         if getattr(model.config, "in_context_cache", False):
@@ -152,11 +163,19 @@ def predictor_of(point, data="data", names=None, online=0.0, continuous_caches=(
                 in_context_cache_gates,
                 max_order=in_context_cache_order,
                 max_weight=in_context_cache_max_weight,
+                rate=in_context_cache_rate,
+                init_bias=in_context_cache_bias,
             )
         else:
             gate_table = GateTable(
                 max_order=DEFAULT_MAX_ORDER if in_context_cache_order is None else in_context_cache_order,
-                max_weight=DEFAULT_MAX_WEIGHT if in_context_cache_max_weight is None else in_context_cache_max_weight,
+                max_weight=(
+                    DEFAULT_POSTHOC_MAX_WEIGHT
+                    if in_context_cache_max_weight is None
+                    else in_context_cache_max_weight
+                ),
+                rate=in_context_cache_rate,
+                init_bias=in_context_cache_bias,
             )
         predictor = InContextCachePredictor(
             predictor,
@@ -218,8 +237,14 @@ def main():
                         help=f"longest in-context suffix length tracked per document (default: {DEFAULT_MAX_ORDER}, "
                              "or the gates file's value)")
     parser.add_argument("--in-context-cache-max-weight", type=float, default=None,
-                        help=f"upper bound on the in-context cache mixture weight (default: {DEFAULT_MAX_WEIGHT:g}, "
+                        help=f"upper bound on the in-context cache mixture weight (default: {DEFAULT_POSTHOC_MAX_WEIGHT:g}, "
                              "or the gates file's value)")
+    parser.add_argument("--in-context-cache-rate", type=float, default=None,
+                        help=f"online log-odds learning rate for in-context cache; 0 for static "
+                             f"(default: {DEFAULT_ONLINE_RATE:g}, or the gates file's value)")
+    parser.add_argument("--in-context-cache-bias", type=float, default=None,
+                        help=f"initial log-odds bias for in-context cache at each document start "
+                             f"(default: {DEFAULT_INIT_BIAS:g}, or the gates file's value)")
     parser.add_argument("--in-context-cache-gates", default=None, metavar="FILE",
                         help="JSON file of fitted in-context cache gate weights (enables --in-context-cache)")
     parser.add_argument("--alpha-table", default=None, metavar="DIRECTORY",
@@ -231,12 +256,15 @@ def main():
     parser.add_argument("--alpha-weights", type=float, nargs="+", default=None, metavar="FLOAT",
                         help=f"{ALPHA_CHANNELS} per-channel alpha memory mixture weights (default: {list(DEFAULT_ALPHA_WEIGHTS)})")
     args = parser.parse_args()
-    if (args.in_context_cache_order is not None or args.in_context_cache_max_weight is not None) and not (
-        args.in_context_cache or args.in_context_cache_gates
-    ):
+    if (
+        args.in_context_cache_order is not None
+        or args.in_context_cache_max_weight is not None
+        or args.in_context_cache_rate is not None
+        or args.in_context_cache_bias is not None
+    ) and not (args.in_context_cache or args.in_context_cache_gates):
         parser.error(
-            "--in-context-cache-order and --in-context-cache-max-weight require "
-            "--in-context-cache or --in-context-cache-gates"
+            "--in-context-cache-order, --in-context-cache-max-weight, --in-context-cache-rate, "
+            "and --in-context-cache-bias require --in-context-cache or --in-context-cache-gates"
         )
     if (args.alpha_prior is not None or args.alpha_rate is not None or args.alpha_weights is not None) and not args.alpha_table:
         parser.error("--alpha-prior, --alpha-rate, and --alpha-weights require --alpha-table")
@@ -249,6 +277,8 @@ def main():
         in_context_cache=args.in_context_cache, in_context_cache_order=args.in_context_cache_order,
         in_context_cache_max_weight=args.in_context_cache_max_weight,
         in_context_cache_gates=args.in_context_cache_gates,
+        in_context_cache_rate=args.in_context_cache_rate,
+        in_context_cache_bias=args.in_context_cache_bias,
         alpha_table=args.alpha_table, alpha_prior=args.alpha_prior,
         alpha_rate=args.alpha_rate, alpha_weights=args.alpha_weights)
     names, indexed = [part.name for part in parts], {}
@@ -264,7 +294,8 @@ def main():
         gt = ic_pred.gate_table
         ic_hash = gt.fingerprint()
         ic_meta = dict(in_context_cache=True, in_context_cache_order=gt.max_order,
-                       in_context_cache_max_weight=gt.max_weight, in_context_cache_hash=ic_hash)
+                       in_context_cache_max_weight=gt.max_weight, in_context_cache_rate=gt.rate,
+                       in_context_cache_bias=gt.init_bias, in_context_cache_hash=ic_hash)
         ic_suffix = f"-in-context-cache{gt.max_order}-w{gt.max_weight:g}-{ic_hash}"
         if args.in_context_cache_gates:
             gate_name = os.path.basename(args.in_context_cache_gates)

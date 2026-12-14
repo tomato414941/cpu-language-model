@@ -104,6 +104,26 @@ Verified on `scale-16h-count-out-decoupled` + `alpha_128m` (2 threads on a share
   - `alpha_online` (`prior=0.1, rate=2.0`): median `2.1696s` (`29.50 gen tok/s`, range `2.0165-2.2818s`, `+19.60%` / `+355.6ms`).
   - Limiter: `alpha_step_mix` itself cost `58.2ms` total (`27.7ms` prefill = `0.19 ms/tok`, `30.5ms` decode = `0.48 ms/tok`, `4.3%` of decode). The extra `+355ms` came from `model.step(logits=True)` evaluating the full 16k `HierarchicalHead` during 145-token prefill to supply `base_logp[following]` for the online hedge. A target-only prefill fast path (matching `AlphaMemoryPredictor.forward`) would recover nearly all of that `+19.6%`.
 
+### Target-only prefill fast path for online `write.py` (2026-12-14)
+
+To remove the full-vocab prefill bottleneck identified above, we added a target-only single-step fast path across `GPT.step(..., logits=False, target=...)` (`gpt.py`), single-position COUNT target mixing (`normalize_count_probs_and_features_step` and `mix_count_target_logprob_step` in `count_table.py`), a native C target-only alpha hedge kernel (`alpha_stream_step_target_v1` in `native/alpha_memory.c` with cached `AlphaStreamHandle` ctypes bindings in `native.py`), and `write.Reader` prefill dispatch (`write.py`, also shared with online `--in-context-cache`). During prompt prefill (`need_logits=False`, `following >= 0`), the model now computes only the exact scalar log-probability of the single following token instead of projecting all 16,384 vocabulary logits.
+
+Verified via 1 warmup + 5 interleaved 4-arm A/B/C/D rounds on frozen 16-hour checkpoints (`64` greedy decode tokens, `errors=0`, short `220`-token and long `947`-token code prompts on an 8-vCPU AVX2 Linux host):
+
+- **Exact parity**: `64/64` exact greedy token match against the full-vocab prefill path across all 6 configurations (max abs log-prob diff `9.54e-07` to `3.81e-06`), and `16/16` exact greedy token match against `--recompute` (max abs log-prob diff `2.29e-05` to `3.43e-05`).
+- **Prefill and end-to-end latency (median of 5 interleaved rounds)**:
+
+| Checkpoint / threads | Prompt | `base` prefill | `alpha_online` old prefill | `alpha_online` new prefill | Prefill speedup (saved) | New prefill vs `base` | New total vs `base` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `count-out-decoupled` / 4T | 220 tok | `958.3 ms` | `1,302.4 ms` (`+35.9%`) | **`1,068.0 ms`** | **`1.220x`** (`-234 ms`) | `+11.45%` | `+9.65%` (was `+27.52%`) |
+| `count-out-decoupled` / 4T | 947 tok | `4,685.7 ms` | `6,506.4 ms` (`+38.9%`) | **`5,341.9 ms`** | **`1.218x`** (`-1,164 ms`) | `+14.01%` | `+13.15%` (was `+35.76%`) |
+| `count-out-decoupled` / 2T | 220 tok | `1,207.2 ms` | `1,705.6 ms` (`+41.3%`) | **`1,320.3 ms`** | **`1.292x`** (`-385 ms`) | `+9.37%` | `+5.90%` (was `+29.70%`) |
+| `count-out-decoupled` / 2T | 947 tok | `4,747.4 ms` | `6,867.6 ms` (`+44.7%`) | **`5,103.6 ms`** | **`1.346x`** (`-1,764 ms`) | `+7.50%` | `+6.76%` (was `+41.02%`) |
+| `base-native` / 4T | 220 tok | `959.1 ms` | `1,184.0 ms` (`+23.5%`) | **`993.3 ms`** | **`1.192x`** (`-191 ms`) | `+3.57%` | `+2.34%` (was `+16.45%`) |
+| `base-native` / 4T | 947 tok | `4,029.5 ms` | `5,080.3 ms` (`+26.1%`) | **`4,186.9 ms`** | **`1.213x`** (`-893 ms`) | `+3.91%` | `+3.40%` (was `+23.89%`) |
+
+On `base-native`, online alpha prefill overhead dropped from `+26.1%` to `+3.9%` (`+3.4%` end-to-end). On `count-out-decoupled`, the remaining `+7.5%` to `+14.0%` vs `base` comes from the per-token COUNT table lookup required to score `following` during prefill; at 2 threads on the 947-token prompt, total overhead fell from `+41.0%` to `+6.8%`.
+
 ### `alpha_table.py build` real-corpus smoke test
 
 Building from 200,000 raw tokens of `data-v2x16k/common-pile` (171 interleaved multi-language documents) compressed to 172,019 alpha symbols (`14.0%` compression) and produced an exact `1.0 MiB` table (`32,768` rows at `32 B/row`, row counts `[2604, 5568, 8646, 8614, 7336]`, order-1 coverage `96.8%`, order-5 coverage `35.3%`, full entropy `0.883 bits`).

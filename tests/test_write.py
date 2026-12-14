@@ -260,3 +260,141 @@ def test_step_prefill_skip_logits_matches_full_step_and_recompute_with_in_contex
     lp_mixed, _ = model.step(prompt[1], cache_mixed, logits=True)
     assert lp_mixed.dtype == torch.float32 and torch.isfinite(lp_mixed).all()
 
+
+def test_step_target_logprob_matches_full_step_across_head_and_builtin_mixtures(tmp_path):
+    import numpy as np
+    from count_table import CountTable, build_from_tokens
+
+    row = corpus()[5:25]
+    ct_dir = tmp_path / "ct"
+    build_from_tokens(
+        np.array(corpus()[:400], dtype=np.uint16), ct_dir, vocab=64, bos=0, floor=2, parts=1, workers=1
+    )
+    ct = CountTable(ct_dir)
+
+    configs = [
+        ("plain-slope", dict(mixers="MAMA", head_slope=True)),
+        ("output-places", dict(mixers="MAMA", output_spelling=True, head_slope=True)),
+        ("count-output", dict(mixers="MAMA", count_table=True, count_output=True, head_slope=True)),
+        ("builtin-ic", dict(mixers="MAMA", in_context_cache=True, in_context_order=8, in_context_bos=0)),
+        ("count-and-ic", dict(mixers="MAMA", count_table=True, count_output=True,
+                              in_context_cache=True, in_context_order=8, in_context_bos=0)),
+    ]
+    for name, changes in configs:
+        m = hybrid_model(**changes)
+        with torch.no_grad():
+            m.lm_head.router.weight.normal_(0, 0.25)
+            for tail in m.lm_head.tails:
+                tail.weight.normal_(0, 0.25)
+            if m.lm_head.places is not None:
+                m.lm_head.places.copy_(torch.randperm(m.config.vocab_size))
+            if m.count_out_gate is not None:
+                m.count_out_gate.weight.normal_(0, 0.25)
+            if m.in_context_gate is not None:
+                m.in_context_gate.weight.normal_(0, 0.25)
+        if m.count_embed is not None:
+            m.count = ct
+
+        cache_full, cache_tgt = {}, {}
+        for pos in range(len(row) - 1):
+            tok, nxt = row[pos], row[pos + 1]
+            lp_full, h_full = m.step(tok, cache_full, logits=True)
+            lp_tgt, h_tgt = m.step(tok, cache_tgt, logits=False, target=nxt)
+            assert isinstance(lp_tgt, float), name
+            assert math.isclose(lp_tgt, float(lp_full[nxt].item()), abs_tol=1e-5), (name, pos)
+            torch.testing.assert_close(h_tgt, h_full, atol=1e-6, rtol=0)
+        final_full, _ = m.step(row[-1], cache_full, logits=True)
+        final_tgt, _ = m.step(row[-1], cache_tgt, logits=True)
+        torch.testing.assert_close(final_tgt, final_full, atol=1e-6, rtol=0)
+
+    # Autocast bf16 check and error validation
+    m = hybrid_model(mixers="MAMA", head_slope=True)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        lp_f, _ = m.step(row[0], {}, logits=True)
+        lp_t, _ = m.step(row[0], {}, logits=False, target=row[1])
+    assert math.isclose(lp_t, float(lp_f[row[1]].item()), abs_tol=1e-4)
+
+    with pytest.raises(ValueError):
+        m.step(row[0], {}, logits=True, target=row[1])
+    with pytest.raises(ValueError):
+        m.step(row[0], {}, logits=False, target=-1)
+    with pytest.raises(ValueError):
+        m.step(row[0], {}, logits=False, target=m.config.vocab_size)
+    with pytest.raises(ValueError):
+        m.step(row[0], {}, logits=False, target=True)
+
+
+def test_write_prefill_target_only_path_for_online_ic_and_stacked_alpha(tmp_path):
+    import types
+    import numpy as np
+    from alpha_table import AlphaGateConfig, AlphaMemoryPredictor
+    from alpha_table import build_from_tokens as build_alpha
+
+    vocab = 64
+    tok_pieces = [b""] + [f"v{i}".encode("ascii") if i % 2 else f" v{i}".encode("ascii") for i in range(1, vocab)]
+    piece_map = {p: i for i, p in enumerate(tok_pieces) if p}
+    fake_tok = types.SimpleNamespace(
+        vocab=vocab,
+        bos=0,
+        encoding=types.SimpleNamespace(
+            _special_tokens={"<bos>": 0},
+            decode_single_token_bytes=lambda tid: tok_pieces[tid],
+            encode_ordinary=lambda s: [piece_map[s.encode("ascii")]] if s.encode("ascii") in piece_map else [],
+        ),
+    )
+    alpha_dir = tmp_path / "alpha"
+    alpha_tbl = build_alpha(alpha_dir, np.array(corpus()[:800], dtype=np.int64), fake_tok, budget_mib=1.0, min_count=2)
+
+    # Prompt with repeated suffixes AND a mid-prompt BOS so both adaptation and BOS reset are exercised.
+    prompt = [0, 5, 6, 7, 5, 6, 7, 8, 5, 6, 0, 11, 12, 13, 11, 12, 13, 11, 12]
+    given = len(prompt)
+
+    base = hybrid_model(mixers="MAMA", head_slope=True)
+    ic_online = InContextCachePredictor(
+        base, bos=0, gate_table=GateTable(max_order=8, max_weight=0.45, rate=2.0, init_bias=-1.0), max_context=64
+    ).eval()
+    ic_alpha_online = AlphaMemoryPredictor(
+        ic_online, alpha_tbl, fake_tok, gate=AlphaGateConfig(prior=0.12, rate=2.0)
+    ).eval()
+    ic_alpha_static = AlphaMemoryPredictor(
+        ic_online, alpha_tbl, fake_tok, gate=AlphaGateConfig(prior=0.12, rate=0.0)
+    ).eval()
+    online_corpus = OnlineMixture(
+        Mixture(base, [], Gate(32, [])), 0.3,
+        corpus_indexes=[CorpusIndex.of(corpus(), vocab, 0)], corpus_index_prior=0.1,
+    )
+    ic_with_corpus = InContextCachePredictor(
+        online_corpus, bos=0, gate_table=GateTable(max_order=8, max_weight=0.45, rate=2.0, init_bias=-1.0), max_context=64
+    ).eval()
+
+    for name, predictor, expect_target_only_prefill in [
+        ("online-ic", ic_online, True),
+        ("online-ic+online-alpha", ic_alpha_online, True),
+        ("online-ic+static-alpha", ic_alpha_static, True),
+        ("online-ic+corpus", ic_with_corpus, False),
+    ]:
+        calls = []
+        orig_step = base.step
+
+        def spy_step(token, cache, logits=True, target=None):
+            calls.append((logits, target))
+            return orig_step(token, cache, logits=logits, target=target)
+
+        base.step = spy_step
+        try:
+            cached = list(write_steps(predictor, prompt, 12, context=64, temperature=0.0, cached=True))
+        finally:
+            base.step = orig_step
+        recomp = list(write_steps(predictor, prompt, 12, context=64, temperature=0.0, cached=False))
+
+        assert [t for t, _ in cached] == [t for t, _ in recomp], name
+        for step_idx, ((_, lpc), (_, lpr)) in enumerate(zip(cached, recomp)):
+            torch.testing.assert_close(lpc, lpr, atol=1e-4, rtol=0, msg=f"{name} step {step_idx}")
+
+        if expect_target_only_prefill:
+            prefill_calls = calls[: given - 1]
+            assert len(prefill_calls) == given - 1, name
+            assert all(logits is False and target is not None for logits, target in prefill_calls), (name, prefill_calls)
+            assert calls[given - 1] == (True, None), (name, calls[given - 1])
+
+

@@ -35,11 +35,12 @@ from alpha_table import (
 )
 from gpt import GPT
 from in_context_cache import (
+    DEFAULT_INIT_BIAS,
     DEFAULT_MAX_ORDER,
-    DEFAULT_MAX_WEIGHT,
+    DEFAULT_ONLINE_RATE,
+    DEFAULT_POSTHOC_MAX_WEIGHT,
     InContextCachePredictor,
-    IncrementalSuffixCache,
-    mix_vector_logprobs,
+    IncrementalInContextState,
 )
 from learn import EVAL_LENGTH
 from parts import Mixture, OnlineMixture, mix
@@ -60,9 +61,8 @@ class Reader:
     def __init__(self, model, online=None, in_context=None, alpha=None):
         self.model, self.online, self.cache, self.read, self.bias = model, online, {}, [], None
         self.in_context = in_context
-        self.ic_state = (IncrementalSuffixCache(in_context.gate_table.max_order, in_context.bos)
+        self.ic_state = (IncrementalInContextState(in_context.gate_table, in_context.bos)
                          if in_context is not None else None)
-        self._ic_learn = False
         self.alpha = alpha
         self.alpha_state = (IncrementalAlphaState(alpha.alpha_vocab, alpha.table, alpha.gate)
                             if alpha is not None else None)
@@ -87,16 +87,25 @@ class Reader:
         mixture needs per-step probabilities, updates all caches without evaluating the full-vocabulary head and
         returns None."""
         self.read.append(token)
-        needs_step_logits = (self.online is not None) or (
-            self.alpha is not None and self.alpha.gate.rate > 0.0 and following >= 0
-        )
+        ic_online = self.in_context is not None and self.in_context.gate_table.rate > 0.0 and following >= 0
+        alpha_online = self.alpha is not None and self.alpha.gate.rate > 0.0 and following >= 0
+        needs_step_logits = (self.online is not None) or ic_online or alpha_online
         if not needs_step_logits and not need_logits:
             self.model.step(token, self.cache, logits=False)
-            if self.in_context is not None:
-                self.ic_state.advance(token, learn=self._ic_learn)
-                self._ic_learn = following >= 0
+            if self.ic_state is not None:
+                self.ic_state.advance(token, following)
             if self.alpha_state is not None:
                 self.alpha_state.advance(token)
+            return None
+        if not need_logits and self.online is None and (ic_online or alpha_online):
+            target_lp, _ = self.model.step(token, self.cache, logits=False, target=following)
+            if self.ic_state is not None:
+                target_lp = self.ic_state.step_target(token, following, target_lp)
+            if self.alpha_state is not None:
+                if alpha_online:
+                    self.alpha_state.step_target(token, following, target_lp)
+                else:
+                    self.alpha_state.advance(token)
             return None
         own, hidden = self.model.step(token, self.cache)
         if self.online is None:
@@ -120,12 +129,8 @@ class Reader:
                 share = torch.softmax(weights + torch.stack([lp[following] for lp in parts_lp]).double(), -1)
                 self.bias = self.bias + online.rate * (share - weights.exp())
             log_probs = mix(weights.float().view(1, 1, -1), [lp.view(1, 1, -1) for lp in parts_lp])[0, 0]
-        if self.in_context is not None:
-            state = self.ic_state.advance(token, learn=self._ic_learn)
-            self._ic_learn = following >= 0
-            lam = self.in_context.gate_table.weight(state.order, state.total, state.top_count)
-            if need_logits or (self.alpha is not None and self.alpha.gate.rate > 0.0 and following >= 0):
-                log_probs = mix_vector_logprobs(log_probs, lam, state.counts, state.total)
+        if self.ic_state is not None:
+            log_probs = self.ic_state.step_mix(token, following, log_probs, need_logits=(need_logits or alpha_online))
         if self.alpha_state is not None:
             log_probs = self.alpha_state.step_mix(token, following, log_probs, need_logits=need_logits)
         return log_probs
@@ -226,8 +231,14 @@ def main():
                         help=f"longest in-context suffix length tracked per document (default: {DEFAULT_MAX_ORDER}, "
                              "or the gates file's value)")
     parser.add_argument("--in-context-cache-max-weight", type=float, default=None,
-                        help=f"upper bound on the in-context cache mixture weight (default: {DEFAULT_MAX_WEIGHT:g}, "
+                        help=f"upper bound on the in-context cache mixture weight (default: {DEFAULT_POSTHOC_MAX_WEIGHT:g}, "
                              "or the gates file's value)")
+    parser.add_argument("--in-context-cache-rate", type=float, default=None,
+                        help=f"online log-odds learning rate for in-context cache; 0 for static "
+                             f"(default: {DEFAULT_ONLINE_RATE:g}, or the gates file's value)")
+    parser.add_argument("--in-context-cache-bias", type=float, default=None,
+                        help=f"initial log-odds bias for in-context cache at each document start "
+                             f"(default: {DEFAULT_INIT_BIAS:g}, or the gates file's value)")
     parser.add_argument("--in-context-cache-gates", default=None, metavar="FILE",
                         help="JSON file of fitted in-context cache gate weights (enables --in-context-cache)")
     parser.add_argument("--alpha-table", default=None, metavar="DIRECTORY",
@@ -241,12 +252,15 @@ def main():
     parser.add_argument("--recompute", action="store_true",
                         help="read the whole row again for each token instead of keeping each position's computation")
     args = parser.parse_args()
-    if (args.in_context_cache_order is not None or args.in_context_cache_max_weight is not None) and not (
-        args.in_context_cache or args.in_context_cache_gates
-    ):
+    if (
+        args.in_context_cache_order is not None
+        or args.in_context_cache_max_weight is not None
+        or args.in_context_cache_rate is not None
+        or args.in_context_cache_bias is not None
+    ) and not (args.in_context_cache or args.in_context_cache_gates):
         parser.error(
-            "--in-context-cache-order and --in-context-cache-max-weight require "
-            "--in-context-cache or --in-context-cache-gates"
+            "--in-context-cache-order, --in-context-cache-max-weight, --in-context-cache-rate, "
+            "and --in-context-cache-bias require --in-context-cache or --in-context-cache-gates"
         )
     if (args.alpha_prior is not None or args.alpha_rate is not None or args.alpha_weights is not None) and not args.alpha_table:
         parser.error("--alpha-prior, --alpha-rate, and --alpha-weights require --alpha-table")
@@ -260,6 +274,8 @@ def main():
         in_context_cache=args.in_context_cache, in_context_cache_order=args.in_context_cache_order,
         in_context_cache_max_weight=args.in_context_cache_max_weight,
         in_context_cache_gates=args.in_context_cache_gates,
+        in_context_cache_rate=args.in_context_cache_rate,
+        in_context_cache_bias=args.in_context_cache_bias,
         alpha_table=args.alpha_table, alpha_prior=args.alpha_prior,
         alpha_rate=args.alpha_rate, alpha_weights=args.alpha_weights)
     loaded = time.time()

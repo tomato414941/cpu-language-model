@@ -20,22 +20,27 @@ from corpus_index import CorpusIndex
 from count_table import CountTable, build_from_tokens
 from gpt import GPT, GPTConfig
 from in_context_cache import (
+    DEFAULT_INIT_BIAS,
     DEFAULT_MAX_ORDER,
     DEFAULT_MAX_WEIGHT,
+    DEFAULT_ONLINE_RATE,
+    DEFAULT_POSTHOC_MAX_WEIGHT,
     MAX_ORDER,
     GateTable,
     InContextCachePredictor,
+    IncrementalInContextState,
     IncrementalSuffixCache,
     cache_features,
     default_gate_weight,
     fit_gates,
     gate_key,
     mix_logprobs_differentiable,
+    mix_target_logprob,
     mix_target_nll,
     mix_vector_logprobs,
 )
 from learn import build, save_scored, spread
-from native import context_cache_mix_logprobs, context_cache_scan_targets
+from native import context_cache_mix_logprobs, context_cache_online_lambda, context_cache_scan_targets
 from parts import Gate, Mixture, OnlineMixture
 from write import Reader, write
 
@@ -330,12 +335,14 @@ def test_max_order_bounds_overflow_and_error_codes(monkeypatch):
     with pytest.raises(ValueError):
         native._check_context_cache_status(4)
 
-    # Simulate C returning ENOMEM (status 3) from scan/mix.
-    monkeypatch.setattr(native, "_context_cache_kernels", lambda: (lambda *a: 3, lambda *a: 3))
+    # Simulate C returning ENOMEM (status 3) from scan/mix/online_lambda.
+    monkeypatch.setattr(native, "_context_cache_kernels", lambda: (lambda *a: 3, lambda *a: 3, lambda *a: 3))
     with pytest.raises(MemoryError):
         context_cache_scan_targets(idx, BOS, max_order=4)
     with pytest.raises(MemoryError):
         context_cache_mix_logprobs(idx, lam, base_logp, BOS, max_order=4)
+    with pytest.raises(MemoryError):
+        context_cache_online_lambda(idx, idx, lam, lam, lam, BOS, 0.45, 2.0, -1.0, 4.0)
 
 
 def test_oob_and_negative_token_ids_rejected_in_mix_apis():
@@ -475,13 +482,15 @@ def test_strict_bos_document_isolation():
 @pytest.mark.parametrize(
     "gate_table",
     [
-        GateTable(max_order=8, max_weight=0.55, gates=None),
+        GateTable(max_order=8, max_weight=0.55, gates=None, rate=0.0, init_bias=0.0),
         GateTable(
             max_order=8,
             max_weight=0.45,
             gates={"1,0,2": 0.15, "2,0,2": 0.35, "3,0,2": 0.70, "2,1,1": 0.25},
         ),
+        GateTable(max_order=8, max_weight=0.45, gates=None, rate=2.0, init_bias=-1.0),
     ],
+    ids=["static-analytical", "static-gates", "online-analytical"],
 )
 def test_predictor_four_views_agree_with_real_gpt(gate_table):
     gpt = _small_gpt(vocab=64)
@@ -522,13 +531,23 @@ def test_predictor_four_views_agree_with_real_gpt(gate_table):
     feats_batch = cache_features(order, total, top, gate_table.max_order)
     for b in range(x.shape[0]):
         cache = IncrementalSuffixCache(max_order=gate_table.max_order, bos=BOS)
+        inc_full = IncrementalInContextState(gate_table, BOS)
+        inc_tgt = IncrementalInContextState(gate_table, BOS)
         snapshots = []
-        for t in range(x.shape[1]):
-            state = cache.advance(int(x[b, t].item()))
+        T = x.shape[1]
+        for t in range(T):
+            tok = int(x[b, t].item())
+            flw = int(x[b, t + 1].item()) if t + 1 < T else -1
+            state = cache.advance(tok)
             snapshots.append((state, dict(state.counts)))
-            w = gate_table.weight(state.order, state.total, state.top_count)
-            vec_lp = mix_vector_logprobs(base_logp[b, t], w, state.counts, state.total)
-            assert torch.allclose(vec_lp, full_logp[b, t], atol=1e-6)
+            vec_lp = inc_full.step_mix(tok, flw, base_logp[b, t], need_logits=True)
+            assert torch.allclose(vec_lp, full_logp[b, t], atol=1e-5)
+            if flw >= 0:
+                tgt_lp = inc_tgt.step_target(tok, flw, float(base_logp[b, t, flw].item()))
+                assert math.isclose(tgt_lp, float(full_logp[b, t, flw].item()), abs_tol=1e-5)
+            else:
+                vec_last = inc_tgt.step_mix(tok, -1, base_logp[b, t], need_logits=True)
+                assert torch.allclose(vec_last, full_logp[b, t], atol=1e-5)
             assert torch.equal(state.features(gate_table.max_order), feats_batch[b, t])
         for state, original_counts in snapshots:
             assert state.counts == original_counts
@@ -641,12 +660,30 @@ def test_gate_table_canonicalization_vectorization_persistence_and_fit_gates(tmp
         dict(gates={"-1,0,2": 0.2}),
         dict(gates={"1,0,2": 0.2, "01,0,2": 0.3}),
         dict(gates={"1,0,2": 0.2, " 1, 0, 2 ": 0.2}),
+        dict(rate=-0.1),
+        dict(rate=float("nan")),
+        dict(rate=True),
+        dict(logit_bound=0.0),
+        dict(logit_bound=-1.0),
+        dict(init_bias=float("nan")),
+        dict(rate=2.0, init_bias=5.0, logit_bound=4.0),
     ):
         with pytest.raises(ValueError):
             GateTable(**bad_kwargs)
 
+    # Defaults: analytical GateTable enables online hedging; static rate=0 and fitted gates default to bias=0.
+    default_online = GateTable()
+    assert default_online.max_weight == DEFAULT_POSTHOC_MAX_WEIGHT
+    assert default_online.rate == DEFAULT_ONLINE_RATE
+    assert default_online.init_bias == DEFAULT_INIT_BIAS
+    static_analytical = GateTable(rate=0.0)
+    assert static_analytical.rate == 0.0 and static_analytical.init_bias == 0.0
+    assert default_online.fingerprint() != static_analytical.fingerprint()
+    assert GateTable(rate=2.0, init_bias=-1.0).fingerprint() != GateTable(rate=2.0, init_bias=-0.5).fingerprint()
+
     # Whitespace and leading zeros canonicalize cleanly to 'ob,cb,pb' and scalar weight() matches weights_tensor().
     canon = GateTable(max_order=16, max_weight=0.50, gates={" 01, 0, 2 ": 0.12, "05,02,02": 0.42})
+    assert canon.rate == 0.0 and canon.init_bias == 0.0
     assert canon.gates == {"1,0,2": 0.12, "5,2,2": 0.42}
     assert canon.fingerprint() == GateTable(max_order=16, max_weight=0.50, gates={"1,0,2": 0.12, "5,2,2": 0.42}).fingerprint()
     assert canon.fingerprint() != GateTable(max_order=16, max_weight=0.50, gates={"1,0,2": 0.13, "5,2,2": 0.42}).fingerprint()
@@ -689,6 +726,14 @@ def test_gate_table_canonicalization_vectorization_persistence_and_fit_gates(tmp
     default_path = tmp_path / "default_gates.json"
     default_tbl.save(default_path)
     assert GateTable.load(default_path) == default_tbl
+    static_override = GateTable.load(default_path, rate=0.0)
+    assert static_override.rate == 0.0 and static_override.init_bias == 0.0
+
+    # Legacy static gates JSON without rate/init_bias keys loads as static (rate=0, init_bias=0).
+    legacy_path = tmp_path / "legacy_gates.json"
+    legacy_path.write_text('{"max_order": 8, "max_weight": 0.45, "gates": {"2,0,2": 0.3}}', encoding="utf-8")
+    legacy_tbl = GateTable.load(legacy_path)
+    assert legacy_tbl.rate == 0.0 and legacy_tbl.init_bias == 0.0
 
     path = tmp_path / "subdir" / "gates.json"
     custom_tbl.save(path)
@@ -1506,7 +1551,7 @@ def test_post_hoc_write_learns_only_from_prompt_not_generated_tokens():
                 assert torch.allclose(step_lp, base_lp[at], atol=1e-4), at
 
 
-@pytest.mark.parametrize("kind", ["wrapper-gpt", "wrapper-online-corpus", "builtin-ic-gpt"])
+@pytest.mark.parametrize("kind", ["wrapper-gpt", "wrapper-online-ic", "wrapper-online-corpus", "builtin-ic-gpt"])
 def test_batch_vs_incremental_write_exact_equivalence_and_sliding_window(kind):
     vocab = 64
     corpus_toks = _synthetic_corpus(vocab=vocab)
@@ -1515,6 +1560,11 @@ def test_batch_vs_incremental_write_exact_equivalence_and_sliding_window(kind):
     if kind == "wrapper-gpt":
         base = _hybrid_base_gpt(vocab=vocab)
         tbl = GateTable(max_order=8, max_weight=0.50, gates={"1,0,2": 0.12, "2,0,2": 0.35, "3,0,2": 0.48, "2,1,2": 0.40})
+        predictor = InContextCachePredictor(base, bos=BOS, gate_table=tbl, max_context=64)
+        uses_following = True
+    elif kind == "wrapper-online-ic":
+        base = _hybrid_base_gpt(vocab=vocab)
+        tbl = GateTable(max_order=8, max_weight=0.45, rate=2.0, init_bias=-1.0)
         predictor = InContextCachePredictor(base, bos=BOS, gate_table=tbl, max_context=64)
         uses_following = True
     elif kind == "wrapper-online-corpus":
@@ -1646,6 +1696,13 @@ def test_score_text_bpb_improves_and_cli_validation_and_cache_hashes(tmp_path, m
     monkeypatch.setattr(
         sys,
         "argv",
+        ["score.py", str(point), "--selection", "sel", "--in-context-cache", "--in-context-cache-order", "10",
+         "--in-context-cache-max-weight", "0.45", "--in-context-cache-rate", "0"],
+    )
+    score.main()
+    monkeypatch.setattr(
+        sys,
+        "argv",
         ["score.py", str(point), "--selection", "sel", "--in-context-cache-gates", str(gates_a)],
     )
     score.main()
@@ -1656,23 +1713,30 @@ def test_score_text_bpb_improves_and_cli_validation_and_cache_hashes(tmp_path, m
     )
     score.main()
 
-    # Different gates.json contents with the exact same filename, max_order, and max_weight get distinct score files.
-    assert len(set(seen_score_files)) == 4
+    # Online vs static defaults and different gates.json contents all get distinct score files and fingerprints.
+    assert len(set(seen_score_files)) == 5
     assert seen_score_files[0].endswith("sel-model-alone.jsonl")
-    assert tbl_a.fingerprint() in seen_score_files[2]
-    assert tbl_b.fingerprint() in seen_score_files[3]
-    assert seen_score_files[2] != seen_score_files[3]
+    assert tbl_a.fingerprint() in seen_score_files[3]
+    assert tbl_b.fingerprint() in seen_score_files[4]
+    assert seen_score_files[1] != seen_score_files[2]
+    assert seen_score_files[3] != seen_score_files[4]
 
     records = [json.loads(line) for line in (point / "scores.jsonl").read_text().splitlines()]
-    assert len(records) == 4
+    assert len(records) == 5
     assert "in_context_cache" not in records[0]
-    assert records[2]["in_context_cache_hash"] == tbl_a.fingerprint()
-    assert records[3]["in_context_cache_hash"] == tbl_b.fingerprint()
+    assert records[1]["in_context_cache_rate"] == DEFAULT_ONLINE_RATE
+    assert records[1]["in_context_cache_bias"] == DEFAULT_INIT_BIAS
+    assert records[2]["in_context_cache_rate"] == 0.0
+    assert records[2]["in_context_cache_bias"] == 0.0
+    assert records[3]["in_context_cache_hash"] == tbl_a.fingerprint()
+    assert records[4]["in_context_cache_hash"] == tbl_b.fingerprint()
 
     # Sub-flags without enabling --in-context-cache / --in-context-cache-gates are rejected via parser.error (exit 2).
     for bad_argv in (
         ["score.py", str(point), "--in-context-cache-order", "8"],
         ["score.py", str(point), "--in-context-cache-max-weight", "0.3"],
+        ["score.py", str(point), "--in-context-cache-rate", "1.0"],
+        ["score.py", str(point), "--in-context-cache-bias", "-0.5"],
     ):
         monkeypatch.setattr(sys, "argv", bad_argv)
         with pytest.raises(SystemExit) as exc:
@@ -1682,6 +1746,8 @@ def test_score_text_bpb_improves_and_cli_validation_and_cache_hashes(tmp_path, m
     for bad_argv in (
         ["write.py", str(point), "hello", "--in-context-cache-order", "8"],
         ["write.py", str(point), "hello", "--in-context-cache-max-weight", "0.3"],
+        ["write.py", str(point), "hello", "--in-context-cache-rate", "1.0"],
+        ["write.py", str(point), "hello", "--in-context-cache-bias", "-0.5"],
     ):
         monkeypatch.setattr(sys, "argv", bad_argv)
         with pytest.raises(SystemExit) as exc:
@@ -1698,8 +1764,13 @@ def test_score_text_bpb_improves_and_cli_validation_and_cache_hashes(tmp_path, m
             learn.main()
         assert exc.value.code == 2
 
-    with pytest.raises(ValueError):
-        score.predictor_of(point, in_context_cache_order=8)
+    for bad_kw in (
+        dict(in_context_cache_order=8),
+        dict(in_context_cache_rate=1.0),
+        dict(in_context_cache_bias=-0.5),
+    ):
+        with pytest.raises(ValueError):
+            score.predictor_of(point, **bad_kw)
 
 
 def test_cpu_normalization_and_non_degenerate_sampling():
@@ -1778,3 +1849,152 @@ def test_posthoc_wrapper_matches_target_and_full_under_cpu_bf16():
     gathered = -full.gather(-1, y.clamp_min(0).unsqueeze(-1)).squeeze(-1)
     assert torch.allclose(nll[valid].float(), gathered[valid].float(), atol=1e-5)
     assert float(torch.logsumexp(full.double(), dim=-1).abs().max().item()) < 1e-5
+
+
+def test_mix_target_logprob_matches_mix_vector_logprobs_and_validates():
+    torch.manual_seed(11)
+    vocab = 16
+    base = F.log_softmax(torch.randn(vocab), dim=-1)
+    counts = {2: 3, 7: 1, 11: 2}
+    total = 6
+    for lam in (0.0, 0.15, 0.55, 1.0, 1.5):
+        vec = mix_vector_logprobs(base, lam, counts, total)
+        for tgt in range(vocab):
+            got = mix_target_logprob(float(base[tgt].item()), lam, counts, total, tgt)
+            assert math.isclose(got, float(vec[tgt].item()), abs_tol=1e-6), (lam, tgt)
+
+    assert mix_target_logprob(-2.5, 0.4, {}, 0, 3) == -2.5
+    assert mix_target_logprob(-2.5, 0.0, counts, total, 2) == -2.5
+    assert mix_target_logprob(-math.inf, 0.5, counts, total, 1) == -math.inf
+    assert math.isclose(
+        mix_target_logprob(-math.inf, 0.5, counts, total, 2),
+        math.log(0.5) + math.log(3.0 / 6.0),
+        abs_tol=1e-12,
+    )
+
+    for args in [
+        (True, 0.3, counts, total, 2),
+        (-1.0, True, counts, total, 2),
+        (-1.0, 0.3, counts, total, True),
+        (-1.0, 0.3, counts, total, -1),
+        (math.nan, 0.3, counts, total, 2),
+        (math.inf, 0.3, counts, total, 2),
+        (-1.0, math.nan, counts, total, 2),
+        (-1.0, 0.3, {2: -1}, 1, 2),
+    ]:
+        with pytest.raises(ValueError):
+            mix_target_logprob(*args)
+
+
+def test_online_ic_hedge_bos_reset_following_freeze_and_stacking_parity(tmp_path):
+    from alpha_table import AlphaGateConfig, AlphaMemoryPredictor
+    from alpha_table import build_from_tokens as build_alpha
+
+    vocab = 64
+    base = _small_gpt(vocab=vocab)
+    gate_table = GateTable(max_order=8, max_weight=0.45, rate=2.0, init_bias=-1.0)
+    predictor = InContextCachePredictor(base, bos=BOS, gate_table=gate_table, max_context=64).eval()
+
+    # 1. BOS isolation: prior document that drives online bias positive or negative must not leak across BOS.
+    doc_rep = [BOS, 5, 6, 7, 5, 6, 7, 5, 6, 7, 5, 6, 7]
+    doc_mis = [BOS, 5, 6, 8, 5, 6, 9, 5, 6, 10, 5, 6, 11]
+    doc_tail = [BOS, 12, 13, 14, 12, 13, 14, 12, 13]
+    x_a = torch.tensor([doc_rep + doc_tail], dtype=torch.long)
+    x_b = torch.tensor([doc_mis + doc_tail], dtype=torch.long)
+    with torch.no_grad():
+        base_a = base(x_a)
+        base_b = base(x_b)
+        lp_a = predictor(x_a)
+        lp_b = predictor(x_b)
+    # Using native context_cache_online_lambda directly on identical tail base_logp proves BOS resets bias.
+    tail_start = len(doc_rep)
+    order_a, total_a, top_a, _, prob_a, _, _ = context_cache_scan_targets(
+        x_a, BOS, max_order=8, y=torch.roll(x_a, shifts=-1, dims=1)
+    )
+    order_b, total_b, top_b, _, prob_b, _, _ = context_cache_scan_targets(
+        x_b, BOS, max_order=8, y=torch.roll(x_b, shifts=-1, dims=1)
+    )
+    lam_prior_a = gate_table.weights_tensor(order_a, total_a, top_a)
+    lam_prior_b = gate_table.weights_tensor(order_b, total_b, top_b)
+    flw_a = torch.full_like(x_a, -1)
+    flw_a[:, :-1] = x_a[:, 1:]
+    flw_b = torch.full_like(x_b, -1)
+    flw_b[:, :-1] = x_b[:, 1:]
+    base_flw_a = base_a.gather(-1, flw_a.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+    base_flw_b = base_b.gather(-1, flw_b.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+    # Force identical base_flw on the tail so any difference could only come from leaked bias across BOS.
+    base_flw_b[:, tail_start:] = base_flw_a[:, tail_start:]
+    lam_a = context_cache_online_lambda(x_a, flw_a, base_flw_a, lam_prior_a, prob_a, BOS, 0.45, 2.0, -1.0, 4.0)
+    lam_b = context_cache_online_lambda(x_b, flw_b, base_flw_b, lam_prior_b, prob_b, BOS, 0.45, 2.0, -1.0, 4.0)
+    assert not torch.allclose(lam_a[:, :tail_start], lam_b[:, :tail_start])
+    assert torch.equal(lam_a[:, tail_start:], lam_b[:, tail_start:])
+    assert torch.isfinite(lp_a).all() and torch.isfinite(lp_b).all()
+
+    # 2. following < 0 freezes online bias updates as well as suffix learning.
+    x_f = torch.tensor([[BOS, 5, 6, 7, 5, 6, 7, 5, 6, 7, 5, 6]], dtype=torch.long)
+    flw_frozen = torch.tensor([[5, 6, 7, 5, 6, 7, -1, -1, -1, -1, -1, -1]], dtype=torch.long)
+    state = IncrementalInContextState(gate_table, BOS)
+    with torch.no_grad():
+        base_f = base(x_f)[0]
+    bias_after_prompt = None
+    for t in range(x_f.shape[1]):
+        ft = int(flw_frozen[0, t].item())
+        state.step_mix(int(x_f[0, t].item()), ft, base_f[t], need_logits=False)
+        if t == 5:
+            bias_after_prompt = state.bias
+        elif t >= 6:
+            assert state.bias == bias_after_prompt
+
+    # 3. Target-only NLL parity on OLMES-style masked prefix, target != following fallback, and OnlineMixture.
+    x = torch.tensor(
+        [
+            [BOS, 5, 6, 7, 5, 6, 7, 8, 5, 6, 7, 8],
+            [BOS, 9, 10, 9, 10, 9, 11, 9, 10, 9, 10, 9],
+        ],
+        dtype=torch.long,
+    )
+    y_masked = torch.roll(x, shifts=-1, dims=1)
+    y_masked[:, :5] = -1
+    y_masked[0, -1] = -1
+    y_alt = y_masked.clone()
+    y_alt[0, 7] = 17  # differs from x[0, 8] when explicit following=flw_x is supplied
+    flw_x = torch.full_like(x, -1)
+    flw_x[:, :-1] = x[:, 1:]
+    with torch.no_grad():
+        full = predictor(x)
+        nll_masked = predictor(x, y_masked, reduction="none").view_as(y_masked)
+        full_flw = predictor(x, following=flw_x)
+        nll_fallback = predictor(x, y_alt, reduction="none", following=flw_x).view_as(y_alt)
+    valid_m = y_masked >= 0
+    exp_m = torch.where(valid_m, -full.gather(-1, y_masked.clamp(min=0)[..., None])[..., 0], torch.zeros_like(nll_masked))
+    assert torch.allclose(nll_masked, exp_m, atol=1e-5)
+    valid_a = y_alt >= 0
+    exp_a = torch.where(valid_a, -full_flw.gather(-1, y_alt.clamp(min=0)[..., None])[..., 0], torch.zeros_like(nll_fallback))
+    assert torch.allclose(nll_fallback, exp_a, atol=1e-5)
+
+    # 4. Stacked AlphaMemoryPredictor(InContextCachePredictor(gpt)) exact full vs target-only NLL parity.
+    tok_pieces = [b""] + [f"id{i}".encode("ascii") if i % 2 else f" id{i}".encode("ascii") for i in range(1, vocab)]
+    piece_map = {p: i for i, p in enumerate(tok_pieces) if p}
+    fake_tok = types.SimpleNamespace(
+        vocab=vocab,
+        bos=BOS,
+        encoding=types.SimpleNamespace(
+            _special_tokens={"<bos>": BOS},
+            decode_single_token_bytes=lambda tid: tok_pieces[tid],
+            encode_ordinary=lambda s: [piece_map[s.encode("ascii")]] if s.encode("ascii") in piece_map else [],
+        ),
+    )
+    corpus_arr = np.array([BOS, 5, 6, 7, 8] * 80 + [BOS, 9, 10, 11] * 80, dtype=np.int64)
+    alpha_dir = tmp_path / "alpha"
+    alpha_tbl = build_alpha(alpha_dir, corpus_arr, fake_tok, budget_mib=1.0, min_count=2)
+    stacked = AlphaMemoryPredictor(
+        predictor,
+        alpha_tbl,
+        fake_tok,
+        gate=AlphaGateConfig(prior=0.12, rate=2.0),
+    ).eval()
+    with torch.no_grad():
+        s_full = stacked(x)
+        s_nll = stacked(x, y_masked, reduction="none").view_as(y_masked)
+    exp_s = torch.where(valid_m, -s_full.gather(-1, y_masked.clamp(min=0)[..., None])[..., 0], torch.zeros_like(s_nll))
+    assert torch.allclose(s_nll, exp_s, atol=1e-5)
