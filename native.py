@@ -1163,3 +1163,533 @@ def hierarchical_full_logprobs(x, router_logits, tail_weights, slope=None, num_t
     del tails
     _check_ops_status(status)
     return out
+
+
+_ALPHA_ORDERS = 5
+_ALPHA_CHANNELS = 7
+_ALPHA_TABLE_K = 8
+_ALPHA_MTF_CAP = 16
+_ALPHA_MAX_VOCAB = 65535 - (2 * _ALPHA_MTF_CAP + 2)
+
+_size_t = ctypes.c_size_t
+_int32 = ctypes.c_int32
+_uint32 = ctypes.c_uint32
+_double = ctypes.c_double
+
+_ALPHA_VOCAB_ARGTYPES = [
+    _pointer, _pointer, _pointer, _pointer,
+    _pointer, _pointer, _pointer, _pointer,
+    _int32, _int32,
+]
+_ALPHA_TABLE_ARGTYPES = [_pointer, _pointer, _pointer, _size_t] * _ALPHA_ORDERS
+
+
+@cache
+def _alpha_memory_kernels():
+    try:
+        canonicalize = _native.alpha_canonicalize_i64
+        extract = _native.alpha_extract_ngram_pairs
+        pack = _native.alpha_pack_top8_rows
+        scan = _native.alpha_scan_targets
+        mix_lp = _native.alpha_mix_logprobs
+        mix_nll = _native.alpha_mix_target_nll
+        stream_sizeof = _native.alpha_stream_sizeof
+        stream_init = _native.alpha_stream_init
+        stream_step = _native.alpha_stream_step_mix
+    except (AttributeError, OSError) as error:
+        raise RuntimeError(
+            "alpha memory requires rebuilding the native kernels with native/build.sh"
+        ) from error
+
+    canonicalize.argtypes = [_pointer, _size_t, *_ALPHA_VOCAB_ARGTYPES, _pointer, _size_t, _pointer]
+    canonicalize.restype = _int
+
+    extract.argtypes = [_pointer, _size_t, _int32, _int, _pointer]
+    extract.restype = _size_t
+
+    pack.argtypes = [_pointer, _pointer, _size_t, _uint32, _pointer, _pointer, _pointer, _pointer, _pointer]
+    pack.restype = _size_t
+
+    scan.argtypes = [_pointer, _pointer, _int, _int, *_ALPHA_VOCAB_ARGTYPES, *_ALPHA_TABLE_ARGTYPES, _pointer, _pointer]
+    scan.restype = _int
+
+    mix_lp.argtypes = [
+        _pointer, _pointer, _pointer, _int, _int,
+        *_ALPHA_VOCAB_ARGTYPES, *_ALPHA_TABLE_ARGTYPES,
+        _pointer, _double, _double, _double, _pointer,
+    ]
+    mix_lp.restype = _int
+
+    mix_nll.argtypes = [
+        _pointer, _pointer, _pointer, _pointer, _int, _int,
+        *_ALPHA_VOCAB_ARGTYPES, *_ALPHA_TABLE_ARGTYPES,
+        _pointer, _double, _double, _double, _pointer,
+    ]
+    mix_nll.restype = _int
+
+    stream_sizeof.argtypes = []
+    stream_sizeof.restype = _size_t
+
+    stream_init.argtypes = [_pointer, _size_t, _double, _double, _double]
+    stream_init.restype = _int
+
+    stream_step.argtypes = [
+        _pointer, _size_t, _int64, _int64, _pointer,
+        *_ALPHA_VOCAB_ARGTYPES, *_ALPHA_TABLE_ARGTYPES,
+        _pointer, _pointer,
+    ]
+    stream_step.restype = _int
+
+    return (
+        canonicalize, extract, pack, scan, mix_lp, mix_nll,
+        stream_sizeof, stream_init, stream_step,
+    )
+
+
+def has_alpha_memory():
+    """Whether native/alpha_memory.c kernels are compiled into libcpulm.so."""
+    try:
+        _alpha_memory_kernels()
+    except RuntimeError:
+        return False
+    return True
+
+
+def _check_alpha_status(status):
+    if status == 0:
+        return
+    if status == 1:
+        raise ValueError("invalid arguments to native alpha memory kernel")
+    if status == 2:
+        raise OverflowError("native alpha memory size overflow")
+    if status == 3:
+        raise MemoryError("native alpha memory failed to allocate scratch memory")
+    if status == 4:
+        raise ValueError("token id out of range for vocabulary size")
+    raise RuntimeError(f"native alpha memory failed with status {status}")
+
+
+def _alpha_validate_int(value, name, lo=None, hi=None):
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an int, got {value!r}")
+    if lo is not None and value < lo:
+        raise ValueError(f"{name} must be >= {lo}, got {value}")
+    if hi is not None and value > hi:
+        raise ValueError(f"{name} must be <= {hi}, got {value}")
+    return value
+
+
+def _alpha_require_np(arr, name, dtype, ndim=None, shape=None):
+    import numpy as np
+
+    if not isinstance(arr, np.ndarray):
+        raise TypeError(f"{name} must be a numpy ndarray, got {type(arr).__name__}")
+    dt = np.dtype(dtype)
+    if arr.dtype != dt:
+        raise ValueError(f"{name} must have dtype {dt}, got {arr.dtype}")
+    if not arr.flags.c_contiguous:
+        raise ValueError(f"{name} must be C-contiguous")
+    if ndim is not None and arr.ndim != ndim:
+        raise ValueError(f"{name} must be {ndim}D, got shape {arr.shape}")
+    if shape is not None and arr.shape != shape:
+        raise ValueError(f"{name} must have shape {shape}, got {arr.shape}")
+    ptr = arr.ctypes.data if arr.size > 0 else 0
+    if dt.itemsize > 1 and arr.size > 0 and (ptr % dt.itemsize) != 0:
+        raise ValueError(f"{name} buffer is not {dt.itemsize}-byte aligned")
+    return ptr, arr
+
+
+def _alpha_vocab_c_args(vocab_arrays):
+    import numpy as np
+
+    get = vocab_arrays.__getitem__ if isinstance(vocab_arrays, dict) else lambda k: getattr(vocab_arrays, k)
+    vocab = _alpha_validate_int(get("vocab"), "vocab", lo=1, hi=_ALPHA_MAX_VOCAB)
+    bos = _alpha_validate_int(get("bos"), "bos", lo=0, hi=vocab - 1)
+
+    p_pieces, pieces = _alpha_require_np(get("pieces"), "pieces", np.uint8, ndim=1)
+    p_offsets, offsets = _alpha_require_np(get("offsets"), "offsets", np.uint32, shape=(vocab + 1,))
+    if int(offsets[vocab]) > len(pieces):
+        raise ValueError(f"offsets[{vocab}]={int(offsets[vocab])} exceeds len(pieces)={len(pieces)}")
+    p_cls, tok_class = _alpha_require_np(get("tok_class"), "tok_class", np.uint8, shape=(vocab,))
+    p_sid, tok_starts_id = _alpha_require_np(get("tok_starts_id"), "tok_starts_id", np.uint8, shape=(vocab,))
+    p_sse, strip_space_exact = _alpha_require_np(get("strip_space_exact"), "strip_space_exact", np.int32, shape=(vocab,))
+    p_bfb, bare_first_fb = _alpha_require_np(get("bare_first_fb"), "bare_first_fb", np.int32, shape=(vocab,))
+    p_ase, add_space_exact = _alpha_require_np(get("add_space_exact"), "add_space_exact", np.int32, shape=(vocab,))
+    p_sfb, space_first_fb = _alpha_require_np(get("space_first_fb"), "space_first_fb", np.int32, shape=(vocab,))
+
+    keepalive = (
+        pieces, offsets, tok_class, tok_starts_id,
+        strip_space_exact, bare_first_fb, add_space_exact, space_first_fb,
+    )
+    c_args = (p_pieces, p_offsets, p_cls, p_sid, p_sse, p_bfb, p_ase, p_sfb, vocab, bos)
+    return c_args, vocab, bos, keepalive
+
+
+def _alpha_table_c_args(table_arrays):
+    import numpy as np
+
+    if hasattr(table_arrays, "table_arrays"):
+        table_arrays = table_arrays.table_arrays
+    if isinstance(table_arrays, dict):
+        keys_seq = table_arrays["keys"]
+        toks_seq = table_arrays["toks"]
+        scores_seq = table_arrays["scores"]
+        if not (len(keys_seq) == len(toks_seq) == len(scores_seq) == _ALPHA_ORDERS):
+            raise ValueError(f"alpha table must have {_ALPHA_ORDERS} orders")
+        triples = list(zip(keys_seq, toks_seq, scores_seq))
+    else:
+        triples = list(table_arrays)
+        if len(triples) != _ALPHA_ORDERS:
+            raise ValueError(f"alpha table must have {_ALPHA_ORDERS} orders, got {len(triples)}")
+
+    c_args = []
+    keepalive = []
+    for o, (keys, toks, scores) in enumerate(triples):
+        pk, k_arr = _alpha_require_np(keys, f"keys[{o}]", np.uint64, ndim=1)
+        nrows = len(k_arr)
+        pt, t_arr = _alpha_require_np(toks, f"toks[{o}]", np.uint16, shape=(nrows, _ALPHA_TABLE_K))
+        ps, s_arr = _alpha_require_np(scores, f"scores[{o}]", np.uint8, shape=(nrows, _ALPHA_TABLE_K))
+        c_args.extend((pk if nrows else 0, pt if nrows else 0, ps if nrows else 0, nrows))
+        keepalive.extend((k_arr, t_arr, s_arr))
+    return tuple(c_args), tuple(keepalive)
+
+
+def _alpha_weights_c_arg(weights):
+    import math
+    import numpy as np
+
+    arr = np.asarray(weights, dtype=np.float64)
+    if arr.ndim != 1 or len(arr) != _ALPHA_CHANNELS:
+        raise ValueError(f"alpha weights must have length {_ALPHA_CHANNELS}, got shape {arr.shape}")
+    arr = np.ascontiguousarray(arr, dtype=np.float64)
+    total = 0.0
+    for i, w in enumerate(arr.tolist()):
+        if not math.isfinite(w) or w < 0.0:
+            raise ValueError(f"alpha weight[{i}] must be finite and >= 0, got {w!r}")
+        total += w
+    if not (total < 1.0):
+        raise ValueError(f"sum of alpha weights must be < 1.0, got {total!r}")
+    return arr
+
+
+def _alpha_validate_gate(prior, rate, logit_bound):
+    import math
+
+    if isinstance(prior, bool) or isinstance(rate, bool) or isinstance(logit_bound, bool):
+        raise ValueError("alpha gate parameters must be real floats, not bool")
+    prior_f = float(prior)
+    rate_f = float(rate)
+    bound_f = float(logit_bound)
+    if not math.isfinite(rate_f) or rate_f < 0.0:
+        raise ValueError(f"alpha rate must be finite and >= 0, got {rate!r}")
+    if not math.isfinite(bound_f) or bound_f <= 0.0:
+        raise ValueError(f"alpha logit_bound must be finite and > 0, got {logit_bound!r}")
+    if not math.isfinite(prior_f) or prior_f <= 0.0 or prior_f > 1.0:
+        raise ValueError(f"alpha prior must be finite and in (0, 1], got {prior!r}")
+    if rate_f > 0.0 and not (prior_f < 1.0):
+        raise ValueError(f"alpha prior must be in (0, 1) when rate > 0, got {prior!r}")
+    return prior_f, rate_f, bound_f
+
+
+def _alpha_stream_ptr(state_buf):
+    req = alpha_stream_sizeof()
+    if isinstance(state_buf, ctypes.Array):
+        ptr = ctypes.addressof(state_buf)
+        nbytes = ctypes.sizeof(state_buf)
+    else:
+        raise TypeError(f"state_buf must be a ctypes Array buffer, got {type(state_buf).__name__}")
+    if nbytes < req:
+        raise ValueError(f"state_buf too small: need at least {req} bytes, got {nbytes}")
+    return ptr, nbytes
+
+
+def alpha_canonicalize(tokens, vocab_arrays):
+    """Byte-level MTF alpha-canonicalize a 1D int64 token sequence into uint16 alpha symbols (native/alpha_memory.c)."""
+    import numpy as np
+
+    if isinstance(tokens, torch.Tensor):
+        if tokens.device.type != "cpu":
+            raise ValueError("tokens must be a CPU tensor")
+        tok_np = np.ascontiguousarray(tokens.detach().numpy(), dtype=np.int64)
+    else:
+        tok_np = np.ascontiguousarray(np.asarray(tokens, dtype=np.int64))
+    if tok_np.ndim != 1:
+        raise ValueError(f"tokens must be 1D, got shape {tok_np.shape}")
+
+    vocab_args, _, _, v_keep = _alpha_vocab_c_args(vocab_arrays)
+    n = len(tok_np)
+    out = np.empty(n, dtype=np.uint16)
+    out_len = _size_t(0)
+    fn = _alpha_memory_kernels()[0]
+    status = fn(
+        tok_np.ctypes.data if n else 0, n,
+        *vocab_args,
+        out.ctypes.data if n else 0, n, ctypes.byref(out_len),
+    )
+    del v_keep
+    _check_alpha_status(status)
+    return out[: out_len.value].copy() if out_len.value < n else out
+
+
+def alpha_extract_ngram_pairs(syms, bos, order):
+    """Extract packed 64-bit `(context_hash_48 | target_sym_16)` pairs for one order 1..5 (native/alpha_memory.c)."""
+    import numpy as np
+
+    _alpha_validate_int(order, "order", lo=1, hi=_ALPHA_ORDERS)
+    _alpha_validate_int(bos, "bos", lo=0, hi=65535)
+    if isinstance(syms, torch.Tensor):
+        if syms.device.type != "cpu":
+            raise ValueError("syms must be a CPU tensor")
+        sym_np = syms.detach().numpy()
+    else:
+        sym_np = syms
+    p_sym, sym_arr = _alpha_require_np(sym_np, "syms", np.uint16, ndim=1)
+    n = len(sym_arr)
+    if n < 2:
+        return np.empty(0, dtype=np.uint64)
+    out = np.empty(n - 1, dtype=np.uint64)
+    fn = _alpha_memory_kernels()[1]
+    filled = fn(p_sym, n, bos, order, out.ctypes.data)
+    return out[:filled]
+
+
+def alpha_pack_top8_rows(keys, counts, min_count=2):
+    """Pack sorted unique `(pair_key, count)` arrays into 32-byte top-8 quantized rows (native/alpha_memory.c).
+
+    Returns `(out_keys: uint64[R], out_toks: uint16[R, 8], out_scores: uint8[R, 8],
+    out_row_counts: uint32[R], stats: tuple[float, float, float])` where `stats` is
+    `(kept_occ, entropy_bits, total_occ)`.
+    """
+    import numpy as np
+
+    _alpha_validate_int(min_count, "min_count", lo=1, hi=0xFFFFFFFF)
+    p_keys, k_arr = _alpha_require_np(keys, "keys", np.uint64, ndim=1)
+    p_counts, c_arr = _alpha_require_np(counts, "counts", np.uint32, shape=(len(k_arr),))
+    n = len(k_arr)
+    stats = np.zeros(3, dtype=np.float64)
+    if n == 0:
+        return (
+            np.empty(0, dtype=np.uint64),
+            np.empty((0, _ALPHA_TABLE_K), dtype=np.uint16),
+            np.empty((0, _ALPHA_TABLE_K), dtype=np.uint8),
+            np.empty(0, dtype=np.uint32),
+            (0.0, 0.0, 0.0),
+        )
+
+    fn = _alpha_memory_kernels()[2]
+    nrows = fn(p_keys, p_counts, n, min_count, None, None, None, None, stats.ctypes.data)
+    out_keys = np.empty(nrows, dtype=np.uint64)
+    out_toks = np.empty((nrows, _ALPHA_TABLE_K), dtype=np.uint16)
+    out_scores = np.empty((nrows, _ALPHA_TABLE_K), dtype=np.uint8)
+    out_row_counts = np.empty(nrows, dtype=np.uint32)
+    if nrows > 0:
+        fn(
+            p_keys, p_counts, n, min_count,
+            out_keys.ctypes.data, out_toks.ctypes.data, out_scores.ctypes.data,
+            out_row_counts.ctypes.data, stats.ctypes.data,
+        )
+    return out_keys, out_toks, out_scores, out_row_counts, (float(stats[0]), float(stats[1]), float(stats[2]))
+
+
+def alpha_scan_targets(idx, vocab_arrays, table_arrays, y=None):
+    """Scan causal alpha-memory + prefix-trie channel probabilities and mapped masses for idx (B, T).
+
+    Returns `(p_ch, s_ch)`, both CPU float64 tensors of shape `(B, T, 7)`.
+    """
+    if idx.device.type != "cpu":
+        raise ValueError("idx must be a CPU tensor")
+    idx = _tokens(idx)
+    if idx.ndim != 2:
+        raise ValueError(f"idx must be 2D (B, T), got shape {tuple(idx.shape)}")
+    B, T = idx.shape
+    if B > _INT32_MAX or T > _INT32_MAX:
+        raise OverflowError("alpha scan dimensions exceed 32-bit C int bounds")
+
+    vocab_args, _, _, v_keep = _alpha_vocab_c_args(vocab_arrays)
+    table_args, t_keep = _alpha_table_c_args(table_arrays)
+
+    y_ptr = None
+    y_grid = None
+    if y is not None:
+        if y.device.type != "cpu":
+            raise ValueError("y must be a CPU tensor")
+        y_grid = _tokens(y)
+        if y_grid.numel() != B * T:
+            raise ValueError(f"y must have {B * T} elements, got shape {tuple(y_grid.shape)}")
+        y_grid = y_grid.reshape(B, T)
+        y_ptr = y_grid.data_ptr() if (B and T) else None
+
+    p_ch = torch.empty((B, T, _ALPHA_CHANNELS), dtype=torch.float64)
+    s_ch = torch.empty((B, T, _ALPHA_CHANNELS), dtype=torch.float64)
+    fn = _alpha_memory_kernels()[3]
+    status = fn(
+        idx.data_ptr() if (B and T) else None, y_ptr, B, T,
+        *vocab_args, *table_args,
+        p_ch.data_ptr() if (B and T) else None,
+        s_ch.data_ptr() if (B and T) else None,
+    )
+    del y_grid, v_keep, t_keep
+    _check_alpha_status(status)
+    return p_ch, s_ch
+
+
+def alpha_mix_logprobs(
+    idx, base_logp, vocab_arrays, table_arrays, weights, prior, rate, logit_bound=6.0, following=None
+):
+    """Mix full-vocab base log-probs (B, T, V) with causal alpha memory + online log-odds gate (native/alpha_memory.c).
+
+    Returns a fresh CPU float32 tensor of shape `(B, T, V)`.
+    """
+    if idx.device.type != "cpu" or base_logp.device.type != "cpu":
+        raise ValueError("alpha_mix_logprobs requires CPU tensors")
+    idx = _tokens(idx)
+    if idx.ndim != 2:
+        raise ValueError(f"idx must be 2D (B, T), got shape {tuple(idx.shape)}")
+    B, T = idx.shape
+    if B > _INT32_MAX or T > _INT32_MAX:
+        raise OverflowError("alpha mix dimensions exceed 32-bit C int bounds")
+
+    vocab_args, vocab, _, v_keep = _alpha_vocab_c_args(vocab_arrays)
+    table_args, t_keep = _alpha_table_c_args(table_arrays)
+    w_arr = _alpha_weights_c_arg(weights)
+    prior_f, rate_f, bound_f = _alpha_validate_gate(prior, rate, logit_bound)
+
+    base_logp = base_logp.detach().contiguous().to(torch.float32)
+    if base_logp.shape != (B, T, vocab):
+        raise ValueError(f"base_logp must have shape {(B, T, vocab)}, got {tuple(base_logp.shape)}")
+
+    flw_grid = None
+    flw_ptr = None
+    if following is not None:
+        if following.device.type != "cpu":
+            raise ValueError("following must be a CPU tensor")
+        flw_grid = _tokens(following)
+        if flw_grid.shape != (B, T):
+            raise ValueError(f"following must have shape {(B, T)}, got {tuple(flw_grid.shape)}")
+        flw_ptr = flw_grid.data_ptr() if (B and T) else None
+
+    out = torch.empty_like(base_logp)
+    fn = _alpha_memory_kernels()[4]
+    status = fn(
+        idx.data_ptr() if (B and T) else None,
+        base_logp.data_ptr() if (B and T) else None,
+        flw_ptr, B, T,
+        *vocab_args, *table_args,
+        w_arr.ctypes.data, prior_f, rate_f, bound_f,
+        out.data_ptr() if (B and T) else None,
+    )
+    del flw_grid, w_arr, v_keep, t_keep
+    _check_alpha_status(status)
+    return out
+
+
+def alpha_mix_target_nll(
+    idx, targets, base_nll, vocab_arrays, table_arrays, weights, prior, rate, logit_bound=6.0, following=None
+):
+    """Compute exact per-position mixed target NLL (B, T) sharing the native online-gate step helper."""
+    if idx.device.type != "cpu" or targets.device.type != "cpu" or base_nll.device.type != "cpu":
+        raise ValueError("alpha_mix_target_nll requires CPU tensors")
+    idx = _tokens(idx)
+    if idx.ndim != 2:
+        raise ValueError(f"idx must be 2D (B, T), got shape {tuple(idx.shape)}")
+    B, T = idx.shape
+    if B > _INT32_MAX or T > _INT32_MAX:
+        raise OverflowError("alpha mix dimensions exceed 32-bit C int bounds")
+
+    vocab_args, _, _, v_keep = _alpha_vocab_c_args(vocab_arrays)
+    table_args, t_keep = _alpha_table_c_args(table_arrays)
+    w_arr = _alpha_weights_c_arg(weights)
+    prior_f, rate_f, bound_f = _alpha_validate_gate(prior, rate, logit_bound)
+
+    tgt_grid = _tokens(targets)
+    if tgt_grid.numel() != B * T:
+        raise ValueError(f"targets must have {B * T} elements, got shape {tuple(tgt_grid.shape)}")
+    tgt_grid = tgt_grid.reshape(B, T)
+
+    base_nll = base_nll.detach().contiguous().to(torch.float32)
+    if base_nll.numel() != B * T:
+        raise ValueError(f"base_nll must have {B * T} elements, got shape {tuple(base_nll.shape)}")
+    base_nll = base_nll.reshape(B, T)
+
+    flw_grid = None
+    flw_ptr = None
+    if following is not None:
+        if following.device.type != "cpu":
+            raise ValueError("following must be a CPU tensor")
+        flw_grid = _tokens(following)
+        if flw_grid.shape != (B, T):
+            raise ValueError(f"following must have shape {(B, T)}, got {tuple(flw_grid.shape)}")
+        flw_ptr = flw_grid.data_ptr() if (B and T) else None
+
+    out = torch.empty((B, T), dtype=torch.float32)
+    fn = _alpha_memory_kernels()[5]
+    status = fn(
+        idx.data_ptr() if (B and T) else None,
+        tgt_grid.data_ptr() if (B and T) else None,
+        flw_ptr,
+        base_nll.data_ptr() if (B and T) else None,
+        B, T,
+        *vocab_args, *table_args,
+        w_arr.ctypes.data, prior_f, rate_f, bound_f,
+        out.data_ptr() if (B and T) else None,
+    )
+    del tgt_grid, flw_grid, w_arr, v_keep, t_keep
+    _check_alpha_status(status)
+    return out
+
+
+def alpha_stream_sizeof():
+    """Size in bytes of C `AlphaStreamState` for incremental streaming decode."""
+    return int(_alpha_memory_kernels()[6]())
+
+
+def alpha_stream_init(state_buf, prior, rate, logit_bound=6.0):
+    """Initialize an aligned `AlphaStreamState` buffer for incremental streaming decode."""
+    ptr, nbytes = _alpha_stream_ptr(state_buf)
+    prior_f, rate_f, bound_f = _alpha_validate_gate(prior, rate, logit_bound)
+    status = _alpha_memory_kernels()[7](ptr, nbytes, prior_f, rate_f, bound_f)
+    _check_alpha_status(status)
+
+
+def alpha_stream_alloc(prior, rate, logit_bound=6.0):
+    """Allocate and initialize an 8-byte-aligned `AlphaStreamState` buffer."""
+    nbytes = alpha_stream_sizeof()
+    buf = (ctypes.c_uint64 * ((nbytes + 7) // 8))()
+    alpha_stream_init(buf, prior, rate, logit_bound)
+    return buf
+
+
+def alpha_stream_step_mix(
+    state_buf, token, following, base_logp, vocab_arrays, table_arrays, weights, need_logits=True
+):
+    """Advance incremental `AlphaStreamState` by one token, optionally mixing `base_logp` (vocab,) and updating hedge.
+
+    Returns a fresh CPU float32 tensor of shape `(vocab,)` when `need_logits=True`, or `None` when `need_logits=False`.
+    """
+    ptr, nbytes = _alpha_stream_ptr(state_buf)
+    tok = _alpha_validate_int(token, "token")
+    flw = _alpha_validate_int(following, "following")
+    vocab_args, vocab, _, v_keep = _alpha_vocab_c_args(vocab_arrays)
+    table_args, t_keep = _alpha_table_c_args(table_arrays)
+    w_arr = _alpha_weights_c_arg(weights)
+
+    base_ptr = None
+    base_f32 = None
+    if base_logp is not None:
+        if base_logp.device.type != "cpu":
+            raise ValueError("base_logp must be a CPU tensor")
+        base_f32 = base_logp.detach().contiguous().to(torch.float32)
+        if base_f32.shape != (vocab,):
+            raise ValueError(f"base_logp must have shape ({vocab},), got {tuple(base_f32.shape)}")
+        base_ptr = base_f32.data_ptr()
+
+    out = torch.empty((vocab,), dtype=torch.float32) if need_logits else None
+    out_ptr = out.data_ptr() if out is not None else None
+    status = _alpha_memory_kernels()[8](
+        ptr, nbytes, tok, flw, base_ptr,
+        *vocab_args, *table_args,
+        w_arr.ctypes.data, out_ptr,
+    )
+    del base_f32, w_arr, v_keep, t_keep
+    _check_alpha_status(status)
+    return out
