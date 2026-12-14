@@ -18,7 +18,7 @@ CLI entry points:
 python alpha_table.py build data-v2x16k --sources common-pile --tokens 52000000 --max-mb 128 --out runs/alpha-128m
 python alpha_table.py info runs/alpha-128m
 python score.py runs/<run>/points/<pt> --data data-v2x16k --model-alone --alpha-table runs/alpha-128m
-python write.py runs/<run>/points/<pt> --data data-v2x16k --alpha-table runs/alpha-128m --prompt "..."
+python write.py runs/<run>/points/<pt> --data data-v2x16k --alpha-table runs/alpha-128m "..."
 ```
 
 ## 2. Zero-training 10-arm equal-RAM benchmark (2026-12-13)
@@ -75,7 +75,7 @@ Alpha memory was integrated into `native/alpha_memory.c`, `native/build.sh`, `na
 
 ### Full 4-suite `score.py` on frozen 16h checkpoints (default online hedge `prior=0.1, rate=2.0`)
 
-Both checkpoints were scored end-to-end with `score.py <point> --data data-v2x16k --model-alone --alpha-table alpha_128m` across all 109 tasks (`selection-05cd62cea5a690b1`, `context=2048`):
+Three frozen 16-hour checkpoints were scored end-to-end with `score.py <point> --data data-v2x16k --model-alone --alpha-table alpha_128m` across all 109 tasks (`selection-05cd62cea5a690b1`, `context=2048`):
 
 | Checkpoint | Mode | `qa_bpb` | `math_bpb` | `code_bpb` | `val_bpb` | Worst task of 109 |
 |---|---|---:|---:|---:|---:|---|
@@ -83,8 +83,12 @@ Both checkpoints were scored end-to-end with `score.py <point> --data data-v2x16
 | `scale-16h-base-native` | `+ alpha_128m` | `1.866334` (`-0.010%`) | `1.123504` (`+0.019%`) | **`1.290903`** (**`-2.433%`**) | `1.236872` (`+0.015%`) | `basic_skills_arithmetic` (`+0.135%`) |
 | `scale-16h-count-out-decoupled` | Baseline | `1.811187` | `1.099519` | `1.268881` | `1.208107` | - |
 | `scale-16h-count-out-decoupled` | `+ alpha_128m` | `1.811131` (`-0.003%`) | `1.099667` (`+0.013%`) | **`1.245701`** (**`-1.827%`**) | `1.208319` (`+0.017%`) | `basic_skills_arithmetic` (`+0.147%`) |
+| `scale-16h-r2-count3b-f6-compact` | Baseline | `1.786095` | `1.078934` | `1.207901` | `1.157469` | - |
+| `scale-16h-r2-count3b-f6-compact` | `+ alpha_128m` | `1.786208` (`+0.006%`) | `1.079065` (`+0.012%`) | **`1.191469`** (**`-1.360%`**) | `1.157701` (`+0.020%`) | `basic_skills_arithmetic` (`+0.145%`) |
 
 Per-task highlights on `count-out-decoupled` (`base-native` in parentheses): `mt_mbpp_v2fix:bash` `-7.157%` (`-7.742%`), `rust` `-5.577%` (`-7.333%`), `swift` `-3.701%` (`-5.021%`), `ruby` `-3.240%` (`-3.883%`), `typescript` `-2.983%` (`-3.361%`), `codex_humaneval:3shot` `-2.654%` (`-3.575%`), `go` `-2.489%` (`-3.230%`), `cpp` `-2.370%` (`-3.805%`), `basic_skills_coding` `-2.282%` (`-3.206%`), `javascript` `-2.080%`.
+
+On the stronger 16-hour `3B-f6` checkpoint (`scale-16h-r2-count3b-f6-compact`), `+ alpha_128m` still cut `code_bpb` by `-1.360%` at `+3.0%` eval time (`704.9 s` to `726.0 s`) and `+2 MiB` `write.py` peak RSS (`1,642 MiB` to `1,644 MiB`). Top code gains were `mt_mbpp_v2fix:bash` `-5.023%`, `rust` `-3.851%`, `typescript` `-2.415%`, `ruby` `-2.370%`, `codex_humaneval:3shot` `-2.072%`, `swift` `-2.031%`, `cpp` `-1.829%`, `basic_skills_coding` `-1.392%`, and `go` `-1.383%`. On canonical `knowledge-en-part-2` via `mixing.predict_again` (`21.9 s` for all `9,647,714` positions, matching `score.py` to `<= 1.21e-9` BPB), `+ alpha_128m` added `+0.13%` alone and `+0.10%` own-cached over `3B-f6`. That narrowed the gap to 128-hour `w384l10` to `-0.55%` alone, `-0.54%` own-cached, and `-0.38%` paired with `w384l10`'s caches, where `code_bpb` reached `1.1843` versus `1.1993` (`-1.25%`; full tables in [count-table.md](count-table.md)).
 
 Compared with static code weights in Section 2, the causal online log-odds hedge retained `92.6%` (`base-native`) and `95.4%` (`count-out-decoupled`) of the full `code_bpb` gain while cutting `math_bpb` regression by `65x` (`+1.27% -> +0.019%`) and `74x` (`+1.00% -> +0.013%`). No task out of 109 regressed by more than `+0.15%`.
 
@@ -108,7 +112,7 @@ Building from 200,000 raw tokens of `data-v2x16k/common-pile` (171 interleaved m
 
 During E2 corpus inspection, we found that `sources.py` defined `"common-pile"` (`common-pile/stackv2_edu_filtered`) without listing `"common-pile"` in `COMMON_PILE_TEXT`. Because `select()` only spreads shard selection evenly for sources in `COMMON_PILE_TEXT`, it selected files sequentially starting from `stack-edu-0000.json.gz`. In `stackv2_edu_filtered`, shards `0000` through `0017` are entirely Markdown, while code languages begin at `0018`.
 
-Inspecting the manifest of the existing 200M `COUNT` table (`count-v2x16k-200m`) confirmed that all `52,173,914` tokens allocated to `common-pile` (`26.1%` of the table) came from Markdown shards, with `0` real programming code tokens.
+Inspecting the manifest of the existing 200M `COUNT` table (`count-v2x16k-200m`) confirmed that all `52,173,914` tokens allocated to `common-pile` (`26.1%` of the table) came from Markdown shards, with `0` real programming code tokens. Inspecting the 4-vCPU training server's `data-v2x16k/common-pile` directory (`stack-edu-0000.json.gz` through `stack-edu-0002.json.gz`) also confirmed `2,000/2,000` sampled documents in each shard were Markdown, so `count-v2x16k-3b-f6-compact` (`593.2M` `common-pile` tokens) and the 16-hour `3B-f6` training run likewise saw zero real programming code from `common-pile`.
 
 Commit `6e2ec9b` added failing reproduction tests for shard selection and interleaving, and commit `e3e24c3` added `"common-pile"` to `COMMON_PILE_TEXT` in `sources.py` (20 tests passing). Any future `common-pile` download and `COUNT` rebuild will draw evenly across languages and interleave shards round-robin.
 

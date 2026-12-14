@@ -440,3 +440,78 @@ Both arms reported `zero_prob_targets = 0`, `non_finite_steps = 0`, and
 - **Full 4-hour `compact-v2` memory savings and zero-swap 3B headroom verified.** Full 4-hour training peak RSS on `1B-f6` dropped `-816 MiB` versus `flat-v1` (`6,023 -> 5,207 MiB`, median `4,727 MiB`), confirming the 8-update smoke check (`-865.6 MiB`). With `3B-f6` (`2.29 GiB` mapped), full 4-hour training peaked at `6,652 MiB` (median `6,333 MiB`, `0 B` swap, `644 MiB` below the `7,296 MiB` cgroup limit) with no throughput penalty (`3,422` vs `3,420` median tok/s). Evaluation overhead stayed modest: `score.py` `+2.4%`, batch `generation_check.py` `69.4 -> 63.2 tok/s` (`+810 MiB` RSS), and single-prompt `write.py` `92.1–100.9 -> 89.6–92.3 tok/s` (`+122 MiB` RSS, `1.6 s` load).
 - **Clean closed-loop generation.** `3B-f6` reduced open-loop `human_bpb` by `-1.54%` (`1.4455 -> 1.4233`), moved `zlib_ratio` closer to `1.0` (`1.1061 -> 1.0757`, min `0.917`, no repetition loops), and reduced late-sequence drift (`self_bpb_late_ratio 1.0483 -> 1.0126`), with `self_vs_human_bpb` slightly higher (`1.0619 -> 1.0893`).
 - **Next step.** Run a 16-hour scaling check with `count-v2x16k-3b-f6-compact` under the same `7,296 MiB` ceiling to test whether the `+0.95%` 4-hour gain persists at `~195M` tokens and narrows or closes the `-1.20%` KE2 gap between 16-hour R2 `1B-f6` and 128-hour `w384l10`.
+
+## 16-hour 3B-f6 compact-v2 scaling and alpha-memory overlay (`scale-16h-r2-count3b-f6-compact`)
+
+Run on 2026-12-13 and 2026-12-14 (training at commit `a68dc3e`, zero-training `--alpha-table` overlay at commit `d07092c`). Tests whether the 4-hour `+0.95%` canonical `knowledge-en-part-2` gain from scaling the `compact-v2` COUNT table 3x (`1B-f6` to `3B-f6`) holds at 16 hours under the `7,296 MiB` RAM ceiling, and measures the zero-training overlay of the `128 MiB` alpha-normalized code table (`alpha-v2x16k-128m`, see [alpha-memory.md](alpha-memory.md)) on the frozen 16-hour `3B-f6` checkpoint.
+
+### Setup
+
+Training ran on the same 4-vCPU, `7,751 MiB` RAM, zero-swap Linux server (`OMP_NUM_THREADS=4`, `--workers 1`, systemd `MemoryMax=7296M`, commit `a68dc3e`) with the same 16-hour recipe as `scale-16h-r2-count1b-f6-mmap`: `hybrid-pairs`, width 384, 10 layers, `v2x16k`, 24-part nine-source mix, `--rate 0.25 --decay-over 16 --until 16 --eval-at 4 8 16 --average 0.998 --count-table-mmap --count-output`, and `runs/count-v2x16k-3b-f6-compact` (`2,349.2 MiB` array bytes, `152,618,304` rows).
+
+Training finished step `11,165` at `16.001h` after reading `182,927,360` tokens (`182.93M`). Intermediate points saved at `4.000h` (`step 2,614`, `42.83M` tokens, peak RSS `6,721 MiB`) and `8.001h` (`step 5,528`, `90.57M` tokens, peak RSS `6,721 MiB`). The `16.001h` checkpoint was evaluated on `selection-05cd62cea5a690b1` (`knowledge-en-part-2`, context 2048) with `score.py` (plain, post-hoc `--in-context-cache`, and `--alpha-table runs/alpha-v2x16k-128m` using the default causal online log-odds hedge `prior=0.1, rate=2.0`), `mixing.py` (solo own-cache and paired against R2 16-hour `1B-f6` and 128-hour `w384l10`), `generation_check.py` (`T=1.0`, 20 Paloma prefixes, 256 tokens), and `write.py` (`T=0.8`, 160 tokens, 3 prompts). For canonical KE2 with `--alpha-table`, `mixing.predict_again` scored all `9,647,714` OLMES and Paloma positions in `21.9 s` and matched `score.py --model-alone --alpha-table` to `<= 1.21e-9` BPB (`qa_bpb` diff `1.21e-9`, `math_bpb` diff `1.34e-10`, `code_bpb` diff `4.99e-11`).
+
+### Results (`score.py`, throughput, memory, and learned gates)
+
+The measure is bits per UTF-8 byte (lower is better). RSS figures are process `ru_maxrss / 1024` (MiB).
+
+| Metric | R2 16h `1B-f6` mmap (`170c7e8`) | **R2 16h `3B-f6` compact (`a68dc3e`)** | **R2 16h `3B-f6` + `alpha_128m` (`d07092c`)** | `3B-f6` vs `1B-f6` | `3B-f6` + `alpha` vs `3B-f6` |
+|---|---:|---:|---:|---:|---:|
+| `qa_bpb` (plain) | 1.7844 | 1.7861 | 1.7862 | +0.10% | +0.006% |
+| `math_bpb` (plain) | 1.0792 | **1.0789** | 1.0791 | -0.03% | +0.012% |
+| `code_bpb` (plain) | 1.2282 | **1.2079** | **1.1915** | **-1.65% (better)** | **-1.360% (better)** |
+| `val_bpb` (plain) | 1.1798 | **1.1575** | 1.1577 | **-1.90% (better)** | +0.020% |
+| `qa_bpb` (+ post-hoc IC) | 1.7744 (-0.56%) | 1.7772 (-0.50%) | - | +0.16% | - |
+| `math_bpb` (+ post-hoc IC) | 1.0828 (+0.34%) | 1.0818 (+0.26%) | - | -0.10% | - |
+| `code_bpb` (+ post-hoc IC) | 1.2326 (+0.36%) | 1.2120 (+0.34%) | - | -1.67% | - |
+| `val_bpb` (+ post-hoc IC) | 1.1789 (-0.08%) | 1.1566 (-0.08%) | - | -1.90% | - |
+| Training steps / tokens (16h) | 11,685 / 191.45M | 11,165 / 182.93M | same checkpoint | -4.45% tokens | 0 extra training |
+| Train throughput (avg / median, range tok/s) | 3,326 / 3,359 (3,003 to 3,521) | 3,184 / 3,210 (2,786 to 3,425) | same checkpoint | -4.44% median | - |
+| Train peak RSS (MiB) | 6,041 (median 5,601, max 5,975) | 6,721 (median 5,982, max 6,599) | same checkpoint | +680 MiB (0 B swap) | - |
+| `score.py` plain / + IC wall time (s) | 648.1 / 659.5 | 704.9 / 730.3 | 726.0 / - | +8.8% / +10.7% | +3.0% (+21.1 s) |
+| `write.py` speed (`T=0.8`, 3 prompts, tok/s) | 94.1 to 100.0 (1.3 to 1.4 s load) | 82.0 to 92.2 (1.6 to 1.9 s load) | 64.0 to 71.0 (1.8 to 2.4 s load) | slower decode | online prefill overhead |
+| `write.py` peak RSS (MiB) | 1,447 | 1,641 to 1,642 | 1,643 to 1,644 | +195 MiB | **+2 MiB** |
+| Learned `count_gates` | `[0.851, 0.199, 0.070]` | **`[0.8990, 0.2797, 0.0856]`** | same checkpoint | +5.6%, +40.6%, +22.3% | - |
+| `count_out_gate` `feat_mean_abs` / `hidden` / `bias[0]` | `0.4967` / `0.0446` / `3.6263` | `0.4920` / `0.0447` / `3.5683` | same checkpoint | similar output mix | - |
+
+### Canonical `knowledge-en-part-2` (`mixing.py`, all 5 OLMES + 6 Paloma domains)
+
+`evaluation.improvement` (positive is better) comparing the 16-hour arms alone, with each model's own continuous caches (`solo mixing.py models`), and as 2-model ensembles against 16-hour `1B-f6` and 128-hour `w384l10` (`whole-128h-r025-w384l10-v2x16k`, `1,225M` tokens):
+
+| Model | `stem_qa` | `nonstem_qa` | `gen_qa` | `math` | `code` | Paloma `text` | KE2 vs 16h `1B-f6` | KE2 vs 128h `w384l10` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| R2 16h `1B-f6` mmap (alone) | 1.9400 | 1.7450 | 1.4643 | 1.0792 | 1.2282 | 1.3440 | +0.00% | -1.20% |
+| **R2 16h `3B-f6` compact (alone)** | **1.9394** | 1.7475 | 1.4713 | **1.0789** | **1.2079** | **1.3332** | **+0.51%** | **-0.68%** |
+| **R2 16h `3B-f6` + `alpha_128m` (alone)** | 1.9396 | 1.7475 | 1.4711 | 1.0791 | **1.1915** | 1.3334 | **+0.64%** (+0.13% vs `3B-f6`) | **-0.55%** |
+| 128h `w384l10` (alone) | 1.9819 | 1.7593 | 1.4330 | 1.0467 | 1.2086 | 1.3229 | - | +0.00% |
+| R2 16h `1B-f6` mmap (+ own caches) | 1.9313 | 1.7379 | 1.4449 | 1.0781 | 1.2174 | 1.3381 | +0.00% | -1.18% |
+| **R2 16h `3B-f6` compact (+ own caches)** | **1.9311** | 1.7407 | 1.4478 | **1.0775** | **1.1997** | **1.3270** | **+0.53%** | **-0.64%** |
+| **R2 16h `3B-f6` + `alpha_128m` (+ own caches)** | 1.9314 | 1.7408 | 1.4476 | 1.0776 | **1.1860** | 1.3273 | **+0.63%** (+0.10% vs `3B-f6`) | **-0.54%** |
+| 128h `w384l10` (+ own caches) | 1.9706 | 1.7509 | 1.4176 | 1.0460 | 1.1993 | 1.3170 | - | +0.00% |
+| 16h `1B-f6` + 16h `3B-f6` ensemble (+ caches) | 1.8982 | 1.7101 | 1.4217 | 1.0546 | 1.1769 | 1.3119 | **+2.02%** | - |
+| 16h `1B-f6` + 16h `3B-f6` `alpha_128m` ensemble (+ caches) | 1.8983 | 1.7101 | 1.4214 | 1.0547 | 1.1664 | 1.3120 | **+2.10%** | - |
+| 128h `w384l10` + 16h `3B-f6` ensemble (+ caches) | 1.8851 | 1.6858 | 1.3948 | 1.0182 | 1.1383 | 1.2846 | - | **+2.97%** |
+| 128h `w384l10` + 16h `3B-f6` `alpha_128m` ensemble (+ caches) | 1.8853 | 1.6859 | 1.3947 | 1.0183 | 1.1319 | 1.2848 | - | **+3.02%** |
+
+Compared with 16-hour `1B-f6`, 16-hour `3B-f6` improved every Paloma domain both alone and with own caches: `encyclopedia` (`1.5589` to `1.5219`, `-2.37%` alone / `-2.31%` own-cached), `books` (`1.3859` to `1.3725`, `-0.97%` / `-0.96%`), `web` (`1.3601` to `1.3475`, `-0.93%` / `-0.94%`), `news` (`1.5417` to `1.5290`, `-0.82%` / `-0.76%`), `posts` (`1.7795` to `1.7658`, `-0.77%` / `-0.75%`), and `papers` (`1.1947` to `1.1878`, `-0.58%` / `-0.63%`), lowering aggregate Paloma `text` by `-0.80%` alone (`-0.83%` own-cached). On OLMES, `code` dropped `-1.65%` alone (`-1.45%` own-cached), `stem_qa` (`-0.03%` / `-0.01%`) and `math` (`-0.03%` / `-0.06%`) stayed flat, and `nonstem_qa` (`+0.14%` / `+0.16%`) and `gen_qa` (`+0.48%` / `+0.20%`) rose slightly. Against its own 4-hour checkpoint (`ab-4h-r2-count3b-f6-compact`), 16 hours gained `+6.57%` alone and `+5.95%` with own caches.
+
+Paired with `1B-f6`'s continuous caches in `mixing.py models`, `3B-f6` scored `qa_bpb 1.7742`, `math_bpb 1.0771`, `code_bpb 1.1965`, and `text 1.3267` (`+0.58%` over `1B-f6`), while `3B-f6 + alpha_128m` scored `qa_bpb 1.7743`, `math_bpb 1.0773`, `code_bpb 1.1834`, and `text 1.3269` (`+0.67%` over `1B-f6`). Even without continuous caches, `3B-f6 + alpha_128m` alone beat `1B-f6` with continuous caches by `+0.10%`. Paired with 128-hour `w384l10`'s caches, `3B-f6` scored `qa_bpb 1.7698`, `math_bpb 1.0764`, `code_bpb 1.1972`, `encyclopedia 1.4984`, and `text 1.3250` (`-0.48%` against 128-hour `w384l10`), and `3B-f6 + alpha_128m` scored `qa_bpb 1.7700`, `math_bpb 1.0766`, `code_bpb 1.1843` (`-1.25%` better than 128-hour `w384l10`), `encyclopedia 1.4986`, and `text 1.3253` (`-0.38%` against 128-hour `w384l10`).
+
+### Closed-loop generation soundness (`generation_check.py`, `T=1.0`, 20 Paloma prefixes, 256 tokens)
+
+| Arm (16h R2) | `human_bpb` | `zlib_ratio` | `zlib_ratio` min to max | `self_bpb` | `self_vs_human_bpb` | `self_bpb_late_ratio` | `eos_rate` | `tok/s` | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `1B-f6` mmap (plain, ref) | 1.3672 | 1.0701 | **0.520** to 1.239 | 1.4546 | 1.0639 | 0.9703 | 0.05 | 69.1 | 2,803 MiB |
+| `1B-f6` mmap (+ post-hoc IC, ref) | 1.3658 | 1.0748 | **0.520** to 1.227 | 1.4682 | 1.0749 | 0.9941 | 0.05 | 68.7 | 2,805 MiB |
+| **`3B-f6` compact (plain)** | **1.3455** | 1.0834 | **0.936** to 1.309 | 1.4948 | 1.1110 | 1.0665 | 0.05 | 63.6 | 3,092 MiB |
+| **`3B-f6` compact (+ post-hoc IC)** | **1.3444** | 1.0890 | **0.933** to 1.309 | 1.5113 | 1.1239 | 1.0530 | 0.10 | 65.6 | 3,093 MiB |
+
+Both `3B-f6` runs reported `zero_prob_targets = 0`, `non_finite_steps = 0`, and `max_logprob_norm_err = 7.82e-7`.
+
+### Findings (16-hour `3B-f6` scaling and alpha overlay)
+
+- **3x COUNT scaling holds at 16 hours despite fewer training tokens.** `3B-f6` read `-4.45%` fewer tokens than 16-hour `1B-f6` (`182.93M` versus `191.45M`) because median throughput was `4.44%` lower (`3,210` versus `3,359 tok/s`). Even with fewer tokens, `3B-f6` beat `1B-f6` by `+0.51%` alone, `+0.53%` own-cached, and `+0.58%` paired on canonical KE2. It lowered `code_bpb` by `-1.65%`, `val_bpb` by `-1.90%`, and all six Paloma domains by `-0.58%` to `-2.37%`. Learned residual gates remained higher than on `1B-f6` at every site (`count_gates = [0.8990, 0.2797, 0.0856]` versus `[0.851, 0.199, 0.070]`).
+- **The gap to 128-hour `w384l10` shrinks by more than half.** Compared with `whole-128h-r025-w384l10-v2x16k` (8x wall time, `1,225M` tokens), `3B-f6` cut the canonical KE2 gap from `-1.20%` (`1B-f6`) to `-0.68%` alone (`-0.64%` own-cached, `-0.48%` paired with `w384l10`'s caches). Adding the zero-training `128 MiB` `alpha-v2x16k-128m` overlay reduced the gap further to `-0.55%` alone, `-0.54%` own-cached, and `-0.38%` paired. Alone, `3B-f6 + alpha_128m` beat the 128-hour model on `qa_bpb` (`1.7862` versus `1.8052`, `-1.05%`), `code_bpb` (`1.1915` versus `1.2086`, `-1.41%`), `encyclopedia` (`1.5220` versus `1.5417`, `-1.28%`), and `news` (`1.5292` versus `1.5407`, `-0.75%`). With own caches, it beat the 128-hour model on `code_bpb` (`1.1860` versus `1.1993`, `-1.11%`).
+- **Alpha memory stays orthogonal to the 3B COUNT table at `+2 MiB` `write.py` RSS.** Across all 109 `score.py` tasks, `--alpha-table runs/alpha-v2x16k-128m` lowered `code_bpb` by `-1.360%` (`1.2079` to `1.1915`), adding `+0.13%` alone and `+0.10%` own-cached on canonical KE2 at `+3.0%` eval time (`704.9 s` to `726.0 s`). Non-code drift stayed tiny (`qa_bpb +0.006%`, `math_bpb +0.012%`, `val_bpb +0.020%`), and the worst single task out of 109 was `basic_skills_arithmetic` at `+0.145%`.
+- **Closed-loop generation is loop-free, and `write.py` confirmed the `common-pile` Markdown confounder.** `3B-f6` cut open-loop `human_bpb` on the 20 Paloma prefixes by `-1.59%` (`1.3672` to `1.3455`) and removed the `1B-f6` repetition loop (`zlib_ratio` minimum `0.936` plain and `0.933` with post-hoc IC, versus `0.520` on `1B-f6`). In `write.py` at `T=0.8`, however, `def merge_sorted(a, b):` continued as math prose (`a, b ∈ Z ... Biogeosciences`) both plain and with `--alpha-table`. Inspecting the 4-vCPU server's `data-v2x16k/common-pile` shards (`stack-edu-0000.json.gz` through `stack-edu-0002.json.gz`) showed `2,000/2,000` sampled documents in every shard were Markdown (the `sources.py` selector bug fixed in `e3e24c3`). Both `count-v2x16k-3b-f6-compact` (`593.2M` `common-pile` tokens) and the 16-hour training run (`25%` mix share) therefore received zero real programming code from `common-pile`.
+- **Zero-swap headroom and next step.** Full 16-hour training peaked at `6,721 MiB` process RSS (logged median `5,982 MiB`, max `6,599 MiB`) with `0 B` swap under `MemoryMax=7296M`. Next step: re-download balanced real-code `common-pile` shards using the fixed `sources.py` selector, rebuild a real-code COUNT table, and run a paired 4-hour A/B test to measure real-code `COUNT` training and `--alpha-table` synergy.
