@@ -4,13 +4,12 @@ Each source hands out its documents in file order, again from the start when it 
 handed out, so that a restarted run skips them. The documents that overlap the evaluation are not among them: those
 that hold a question of OLMES's or text of Paloma's, as language-model-evaluation's overlap test tells them from the
 artifact that the line's evaluation names (evaluation.OVERLAP). Nothing that learns from a source or looks it up
-reads them. The sources of the kinds of text that
-Paloma reads (sources.COMMON_PILE_TEXT) hand out a long document in pieces of at most PIECE characters, each a
-document of its own: a book or a paper that holds one line of the evaluation's then loses that piece and not the
-whole of it. Their files hold one site or one stretch of years after another, so their documents are taken from all
-of a source's files in turn. FineWeb-Edu's
-rows are packed best-fit and start at a document, as in cpu-language-model-autoresearch's prepare.py; the other
-sources are packed as one continuous stream of tokens.
+reads them. All of the Common Pile's filtered sets (sources.COMMON_PILE_TEXT, including common-pile's educational
+code) hand out a long document in pieces of at most PIECE characters, each a document of its own: a book, paper, or
+code file that holds one line of the evaluation's then loses that piece and not the whole of it. Their files hold one
+language, site, or stretch of years after another, so their documents are taken from all of a source's files in turn.
+FineWeb-Edu's rows are packed best-fit and start at a document, as in cpu-language-model-autoresearch's prepare.py;
+the other sources are packed as one continuous stream of tokens.
 
     python stream.py count SOURCE [--documents N]   # how many of a source's first documents overlap the evaluation
 """
@@ -171,12 +170,12 @@ def source_paths(data, name):
 
 def source(data, name, skip=0, whole=False, workers=0, keep=None):
     """A training source's documents: fineweb-edu (without its held-out shard), tinystories, the Common Pile's sets
-    (JSON_LINES: common-pile is its educational code; of wikipedia the articles alone; its sets of text in pieces,
-    from all their files in turn), or
-    any of the sources kept as parquet files with a text column (finemath-4plus, finemath-3plus, infiwebmath-4plus,
-    cosmopedia-v2). Those that overlap the evaluation are left out, as the data directory's artifact tells them
-    (evaluation.OVERLAP), unless the source is asked for `whole`; with `workers`, so many processes tell them, for a
-    reader that takes documents faster than one process tells them. Optional `keep` filters non-overlapping documents."""
+    (JSON_LINES, including common-pile's educational code; of wikipedia the articles alone; all of them in pieces,
+    from all their files in turn), or any of the sources kept as parquet files with a text column (finemath-4plus,
+    finemath-3plus, infiwebmath-4plus, cosmopedia-v2). Those that overlap the evaluation are left out, as the data
+    directory's artifact tells them (evaluation.OVERLAP), unless the source is asked for `whole`; with `workers`, so
+    many processes tell them, for a reader that takes documents faster than one process tells them. Optional `keep`
+    filters non-overlapping documents."""
     paths = source_paths(data, name)
     found = None if whole else overlap.load(Path(data) / evaluation.OVERLAP)
     leave_out = None if whole else found.among(workers) if workers else found.holds

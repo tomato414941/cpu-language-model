@@ -11,8 +11,9 @@ wikimedia_filtered that hold Wikipedia), papers (peS2o), Stack Exchange's questi
 books, news under Creative Commons licenses, and web pages under them (cccc). The rest of the Common Pile's filtered
 sets are allowed too (MORE_COMMON_PILE: papers' abstracts and full texts from arXiv and PubMed, case law, patents,
 government publications and regulations, books of libraries and open publishers, transcripts, wikis, chats, code's
-web pages and more), each document under its own open license or in the public domain. Their files hold the
-documents in the order of where they come from (a site after another, a book's number, a crawl's date), so the files
+web pages and more), each document under its own open license or in the public domain. All of the Common Pile's
+filtered sets (including common-pile's educational code, whose shards are ordered by language) hold their documents in
+the order of where they come from (a language or site after another, a book's number, a crawl's date), so the files
 that --files asks for are taken at even steps through a set, not from its start.
 
     python sources.py fineweb-edu --files 20      # the first 20 shards, and the held-out one
@@ -121,7 +122,8 @@ MORE_COMMON_PILE = {
 }
 SOURCES.update({name: dict(COMMON_PILE, repository=f"common-pile/{dataset}", revision=revision, pattern=pattern)
                 for name, (dataset, revision, pattern) in MORE_COMMON_PILE.items()})
-COMMON_PILE_TEXT = ("wikipedia", "pes2o", "stackexchange", "project-gutenberg", "news", "cccc", *MORE_COMMON_PILE)
+COMMON_PILE_TEXT = ("common-pile", "wikipedia", "pes2o", "stackexchange", "project-gutenberg", "news", "cccc",
+                    *MORE_COMMON_PILE)
 HELD_OUT = {"fineweb-edu": "shard_01822.parquet"}  # never trained on, the tokenizer included
 
 
@@ -187,8 +189,9 @@ def manifest(name, directory):
 
 def select(name, files, count=None):
     """The first `count` training files in path order (all of them when count is None), then the held-out file. Of
-    the Common Pile's sets of text, whose files follow where the documents come from, `count` files at even steps
-    through the set, so that a few files hold many sites, years and kinds."""
+    all the Common Pile's filtered sets (COMMON_PILE_TEXT, including common-pile's educational code whose shards are
+    ordered by language), whose files follow where the documents come from, `count` files at even steps through the
+    set, so that a few files hold many languages, sites, years and kinds."""
     held_out = [entry for entry in files if Path(entry["path"]).name == HELD_OUT.get(name)]
     training = [entry for entry in files if entry not in held_out]
     if count is not None and name in COMMON_PILE_TEXT:
