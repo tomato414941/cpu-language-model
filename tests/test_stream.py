@@ -136,6 +136,23 @@ def test_documents_in_turn_come_one_of_each_stream_round_and_round():
         ["x1", "y1", "x2", "y2", "x1"]  # again from the start when all have run out
 
 
+def test_common_pile_interleaves_shards_and_pieces_long_files(tmp_path, monkeypatch):
+    (tmp_path / "common-pile").mkdir()
+    long_code = "".join(f"def fn_{number}(x):\n    return x + {number}\n" for number in range(PIECE // 20))
+    with gzip.open(tmp_path / "common-pile" / "stack-edu-0000.json.gz", "wt", encoding="utf-8") as file:
+        for text in ("# markdown doc 1\n", "# markdown doc 2\n"):
+            file.write(json.dumps({"text": text}) + "\n")
+    with gzip.open(tmp_path / "common-pile" / "stack-edu-0073.json.gz", "wt", encoding="utf-8") as file:
+        for text in (long_code, "def short_py():\n    return 1\n"):
+            file.write(json.dumps({"text": text}) + "\n")
+    told(tmp_path, monkeypatch)
+    taken = source(tmp_path, "common-pile").take(4)
+    assert taken[0] == "# markdown doc 1\n"
+    assert taken[1].startswith("def fn_0(x):\n") and len(taken[1]) <= PIECE
+    assert taken[2] == "# markdown doc 2\n"
+    assert len(taken[3]) <= PIECE and taken[3].startswith("def fn_")
+
+
 def test_a_source_hands_out_its_documents_without_those_that_overlap_the_evaluation(tmp_path, monkeypatch):
     texts = ["one", f"copied: {QUESTION}", "two", f"quoted\n{PARAGRAPH}", "three"]
     (tmp_path / "finemath-4plus").mkdir()

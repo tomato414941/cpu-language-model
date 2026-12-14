@@ -41,6 +41,13 @@ def test_a_set_whose_files_follow_where_its_documents_come_from_gives_files_at_e
     assert select("news", files[:1], 3) == files[:1]
 
 
+def test_common_pile_selects_files_at_even_steps_across_language_shards():
+    files = [dict(path=f"stack-edu-{index:04d}.json.gz") for index in range(95)]
+    chosen = [int(entry["path"][-12:-8]) for entry in select("common-pile", files, 4)]
+    assert chosen == [0, 23, 47, 71]
+    assert select("common-pile", files, 200) == files and select("common-pile", files) == files
+
+
 def test_a_source_without_a_held_out_file_selects_only_training_files():
     files = [dict(path=f"finemath-4plus/train-{index:05d}-of-00064.parquet") for index in range(3)]
     assert select("finemath-4plus", files, 1) == files[:1]
