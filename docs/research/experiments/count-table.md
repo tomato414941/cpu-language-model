@@ -543,3 +543,52 @@ We then ran a controlled paired 4-hour A/B on the exact same real-code training 
 - **Matching the COUNT table to the real-code stream also unlocks a `-1.76%` QA jump.** At identical wall time and token budget (`42.81M` vs `42.84M` tokens), `rc_count3b_newcode` beat `rc_count3b_oldmd` by `+0.34%` alone and `+0.24%` own-cached on canonical KE2, driven by a `-1.76%` drop in standalone `qa_bpb` (`1.9079` to `1.8744`, including `stem_qa -2.23%`) and `-0.40%` on `code_bpb` (`1.2616` to `1.2565`), even though the real-code 3B COUNT table allocated `19%` fewer tokens to `fineweb-edu` (`822.3M` vs `1,011.7M`). Learned residual gates also stayed higher (`count_gates = [0.9592, 0.9815, 0.0999]` vs `[0.9468, 0.9089, 0.0971]`), indicating that eliminating the train/COUNT domain mismatch prevented gate interference. Despite reading `12.7%` fewer tokens in 4 hours than `prev_4h_md_stream` (`42.81M` vs `49.04M`), `rc_count3b_newcode` beat it overall by `+0.34%` alone (`+0.24%` own-cached).
 - **Real-code alpha memory remains orthogonal on top of a real-code 3B COUNT model.** Adding `alpha-v2x16k-128m-realcode` to `rc_count3b_newcode` lowered `code_bpb` by `-1.11%` alone (`1.2565` to `1.2426`, `+0.13%` KE2) and `-0.85%` own-cached (`1.2408` to `1.2302`, `+0.08%` KE2) with `<= 0.01%` drift on `qa_bpb`, `math_bpb`, `val_bpb`, and Paloma `text`. On the frozen 16-hour `3B-f6` checkpoint, `alpha-v2x16k-128m-realcode` closely matched the earlier 13-language alpha table (`code_bpb 1.1920` vs `1.1915` alone; `1.1865` vs `1.1860` own-cached).
 - **Closed-loop generation stays sound on both arms.** On `generation_check.py` (`T=1.0`, 20 Paloma prefixes, 256 tokens), `rc_count3b_newcode` scored `human_bpb 1.4511`, `zlib_ratio 1.1169` (`min 0.9845`, `max 1.2512`), `zero_prob_targets = 0`, `non_finite_steps = 0`, and `max_logprob_norm_err = 7.22e-7` (vs `oldmd` `human_bpb 1.4528`, `zlib_ratio 1.1094`, `min 0.9384`).
+
+## 8-vCPU 16-hour 8B real-code `compact-v2` flagship (`2026-12-15`)
+
+Scaling up to an 8-vCPU `22 GiB` RAM AVX2 Linux host (`Intel Core Processor (Haswell, no TSX)`, `torch 2.9.1+cpu`), we combined three ingredients: (1) 16 evenly spaced `stack-edu` shards for `common-pile` (`0000`, `0005`, `0011`, `0017` Markdown; `0023` C++; `0029` C#; `0035` Go; `0041`, `0047` Java; `0053`, `0059` JavaScript; `0065`, `0071` PHP; `0077`, `0083` Python; `0089` Swift), (2) an 8B-token `compact-v2` COUNT table (`count-v2x16k-8b-f6-rc16-compact`, `f=6`, `k=8`, orders `1..5`), and (3) a 16-hour `w384-l10` `hybrid-pairs` training run (`scale-16h-8vcpu-rc16-count8b-f6-compact`, `--rate 0.25 --decay-over 16 --until 16 --eval-at 4 8 16 --average 0.998 --count-table-mmap --count-output --workers 1`).
+
+### Build and training summary
+
+- **8B `compact-v2` COUNT table (`count-v2x16k-8b-f6-rc16-compact`)**: `8.0B` tokens (`2.087B` `common-pile`, `2.087B` `fineweb-edu`, `1.043B` `finemath-4plus`, `1.043B` `infiwebmath-4plus`, `347.8M` each of `wikipedia`, `pes2o`, `stackexchange`, `project-gutenberg`, and `cccc`), `396,110,998` rows (`16,366` / `19,282,855` / `103,636,966` / `146,266,687` / `126,908,124` for orders `1..5`), `6,203.4 MB` (`6,203,400,456` bytes) on disk, built in `8,935.8 s` (`3,929.9 s` tokenization + `5,005.9 s` counting).
+- **Matched 128 MiB alpha table (`alpha-v2x16k-128m-rc16`)**: `80.0M` `common-pile` tokens (`70.17M` alpha symbols, `70,849` documents, `4,194,304` rows, `128.0 MiB`).
+- **16-hour 8-vCPU training (`scale-16h-8vcpu-rc16-count8b-f6-compact`)**: `24,073` steps, `394,412,032` tokens (`~6,847 tok/s` average, `6,966 tok/s` at step `24,000`), peak RSS `11,460 MiB` (`0 B` swap). Learned gates: `count_gates = [0.7218, 0.5177, 0.0427]`, `count_out_gate` `feat_mean_abs = 0.5114`, `hidden_mean_abs = 0.0575`, `bias[0] = 3.789`.
+
+### `score.py` summary (`selection-05cd62cea5a690b1`, `context = 2048`)
+
+| Eval configuration | `qa_bpb` | `math_bpb` | `code_bpb` | `val_bpb` | Wall time (s) |
+|---|---:|---:|---:|---:|---:|
+| Plain | 1.7745 | 1.0391 | 1.0385 | 1.1269 | 319.9 |
+| + post-hoc in-context cache | **1.7596** | **1.0383** | 1.0389 | **1.1258** | 321.9 |
+| + `alpha-v2x16k-128m-rc16` | 1.7746 | 1.0392 | **1.0370** | 1.1271 | 333.1 |
+| + post-hoc IC + `alpha-v2x16k-128m-rc16` | 1.7598 | 1.0383 | 1.0374 | 1.1260 | 330.6 |
+
+### Canonical `knowledge-en-part-2` (`mixing.py models`, `evaluation.improvement`)
+
+| Model | `stem_qa` | `nonstem_qa` | `gen_qa` | `math` | `code` | Paloma `text` | KE2 vs 16h `3B-f6` | KE2 vs 128h `w384l10` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| R2 16h `3B-f6` compact (4 vCPU, alone, ref) | 1.9394 | 1.7475 | 1.4713 | 1.0789 | 1.2079 | 1.3332 | +0.00% | -0.68% |
+| 128h `w384l10` (`1,225M` tok, alone, ref) | 1.9819 | 1.7593 | 1.4330 | 1.0467 | 1.2086 | 1.3229 | - | +0.00% |
+| **16h 8-vCPU `8B-f6` real-code (alone)** | **1.9483** | **1.7223** | **1.4313** | **1.0391** | **1.0385** | **1.3125** | **+2.92%** | **+2.26%** |
+| **16h 8-vCPU `8B-f6` + `alpha_rc16` (alone)** | 1.9484 | **1.7221** | 1.4320 | 1.0392 | **1.0370** | **1.3123** | **+2.93%** | **+2.28%** |
+| R2 16h `3B-f6` compact (+ own caches, ref) | 1.9311 | 1.7407 | 1.4478 | 1.0775 | 1.1997 | 1.3270 | +0.00% | -0.64% |
+| 128h `w384l10` (+ own caches, ref) | 1.9706 | 1.7509 | 1.4176 | 1.0460 | 1.1993 | 1.3170 | - | +0.00% |
+| **16h 8-vCPU `8B-f6` real-code (+ own caches)** | **1.9383** | **1.7157** | **1.4110** | **1.0387** | **1.0302** | **1.3076** | **+2.86%** | **+2.25%** |
+| **16h 8-vCPU `8B-f6` + `alpha_rc16` (+ own caches)** | 1.9385 | **1.7155** | 1.4116 | 1.0388 | **1.0291** | **1.3076** | **+2.87%** | **+2.25%** |
+
+Paloma domain breakdown for `scale-16h-8vcpu-rc16-count8b-f6-compact` plain: `web 1.3233` (`1.3194` own-cached), `encyclopedia 1.4563` (`1.4422`), `papers 1.1683` (`1.1516`), `posts 1.7536` (`1.7702`), `books 1.3471` (`1.3445`), and `news 1.5210` (`1.4816`).
+
+### Closed-loop generation (`generation_check.py`, `T=1.0`, 20 Paloma prefixes, 256 tokens)
+
+| Configuration | `human_bpb` | `zlib_ratio` | `zlib_ratio` min to max | `self_bpb` | `self_vs_human_bpb` | `self_bpb_late_ratio` | `eos_rate` | `tok/s` | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **16h 8-vCPU `8B-f6` (plain)** | **1.3007** | 1.0805 | **0.583** to 1.307 | 1.4012 | 1.0773 | 1.0098 | 0.05 | 121.2 | 4,336 MiB |
+| 16h 8-vCPU `8B-f6` (+ `alpha_rc16`) | 1.3013 | 1.0753 | **0.583** to 1.318 | 1.4346 | 1.1021 | 1.0311 | 0.05 | 114.6 | 4,449 MiB |
+
+Both runs reported `zero_prob_targets = 0`, `non_finite_steps = 0`, and `max_logprob_norm_err = 1e-6`. The `zlib_ratio_min = 0.583` occurred on 1 of 4 `web` prompts (`encyclopedia >= 1.011`, `papers >= 1.025`, `posts >= 0.958`, `books >= 1.064`, `news = 1.169`). Interactive `write.py` (`T=0.8`, 3 prompts, 160 tokens) ran at `139.1` to `155.2 tok/s` plain (`1,937` to `1,938 MiB` RSS) and `147.1` to `149.0 tok/s` with `+ alpha_rc16` (`1,937` to `1,938 MiB` RSS).
+
+### Findings (8-vCPU 16-hour 8B flagship)
+
+- **Beats the 128-hour `w384l10` baseline on all 6/6 canonical KE2 categories in 1/8 the wall time and 1/3 the training tokens.** At `16h` (`394.41M` tokens), `scale-16h-8vcpu-rc16-count8b-f6-compact` beat `whole-128h-r025-w384l10-v2x16k` (`1,225M` tokens) by **`+2.26%` alone** (`+2.25%` with own caches): `stem_qa -1.69%` (`-1.64%` cached), `nonstem_qa -2.10%` (`-2.01%`), `gen_qa -0.12%` (`-0.47%`), `math -0.72%` (`-0.70%`), `code -14.07%` (`-14.10%`), and Paloma `text -0.78%` (`-0.71%`). Against the 4-vCPU 16-hour `3B-f6` run (`182.93M` tokens), it gained **`+2.92%` alone** (`+2.86%` with own caches).
+- **Alpha overlay saturates once the COUNT table reaches 8B real-code tokens.** With `2.087B` real-code `common-pile` tokens already indexed in `count-v2x16k-8b-f6-rc16-compact`, adding the `128 MiB` `alpha-v2x16k-128m-rc16` table (`80M` `common-pile` tokens) lowered `code_bpb` by `-0.14%` alone (`1.0385` to `1.0370`) and `-0.11%` own-cached (`1.0302` to `1.0291`), adding `+0.02%` alone and `+0.01%` own-cached on canonical KE2 (down from `-1.11%` `code_bpb` on top of 3B COUNT at 4 hours).
+- **Memory headroom and next step.** Peak RSS during 16-hour training with the `6.2 GB` `mmap` COUNT table stayed at `11,460 MiB` (`52%` of `22 GiB` RAM, zero swap), leaving ample headroom for a matched-dollar 24-hour (`~$0.90`) official rematch against the 1-hour RTX 5090 baseline once the 4-hour GPU reverse-imports isolation A/B finishes.
