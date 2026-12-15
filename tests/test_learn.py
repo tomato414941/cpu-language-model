@@ -1,19 +1,24 @@
 import argparse
 import copy
 import dataclasses
+import gc
+import json
 import math
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import torch
 import torch.nn.functional as F
 
 from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
+from helpers import told
 from learn import (FINDING_GROUPS, MODEL_FINDINGS, Lookahead, RowAdagrad, SourceProjection, batch_losses, build,
                    chosen_findings, cooling_scale, keep, load_scored, next_point, parse_mix, planned_scale, save_scored,
-                   set_rates, spread)
+                   set_rates, skyladder_window, spread)
 from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, mix, part_outputs
 from score import point_parts
@@ -611,4 +616,183 @@ def test_spread_matches_sequential_gradients_with_stem_pair_signs_and_xsa():
                      "transformer.h.1.attn.exclusive_shares", "transformer.h.3.attn.exclusive_shares"):
         assert required in gradients and gradients[required].abs().max().item() > 0
     assert all(torch.allclose(gradients[name], expected[name], atol=1e-6) for name in expected)
+
+
+def test_skyladder_window_schedule_and_validation():
+    assert skyladder_window(0.0, 64, 256, 0.6) == 64
+    assert skyladder_window(0.3, 64, 256, 0.6) == 160
+    assert skyladder_window(0.6, 64, 256, 0.6) == 256
+    assert skyladder_window(1.0, 64, 256, 0.6) == 256
+    assert skyladder_window(-0.5, 64, 256, 0.6) == 64
+    assert skyladder_window(2.0, 64, 256, 0.6) == 256
+    assert skyladder_window(0.2, 0, 256, 0.6) == 256
+    assert skyladder_window(0.2, 256, 256, 0.6) == 256
+    assert skyladder_window(0.2, 512, 256, 0.6) == 256
+    for bad in (0.0, -0.1, 1.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="full_fraction"):
+            skyladder_window(0.2, 64, 256, bad)
+
+
+@pytest.mark.parametrize("flags", [
+    ["--model", "original", "--doc-mask"],
+    ["--model", "original", "--skyladder-start", "64", "--decay-over", "1.0"],
+    ["--skyladder-start", "-1", "--decay-over", "1.0"],
+    ["--skyladder-start", "64", "--skyladder-full", "0.0", "--decay-over", "1.0"],
+    ["--skyladder-start", "64", "--skyladder-full", "-0.2", "--decay-over", "1.0"],
+    ["--skyladder-start", "64", "--skyladder-full", "1.5", "--decay-over", "1.0"],
+    ["--skyladder-start", "64", "--skyladder-full", "nan", "--decay-over", "1.0"],
+    ["--skyladder-start", "64", "--skyladder-full", "inf", "--decay-over", "1.0"],
+    ["--skyladder-start", "64"],
+    ["--model", "ours", "--skyladder-start", "257", "--decay-over", "1.0"],
+    ["--model", "ours", "--length", "64", "--skyladder-start", "65", "--decay-over", "1.0"],
+])
+def test_doc_mask_and_skyladder_cli_validation(flags, monkeypatch):
+    import learn
+    monkeypatch.setattr(sys, "argv", ["learn.py", *flags])
+    monkeypatch.setattr(learn.os, "makedirs", refuse_to_run)
+    with pytest.raises(SystemExit):
+        learn.main()
+
+
+def test_build_wires_doc_mask_and_rejects_original():
+    with pytest.raises(ValueError, match="GPT recipe"):
+        build("original", 512, argparse.Namespace(depth=4, doc_mask=True))
+    settings = dict(width=64, layers=2, window_pattern=None, long_window=0, ngram_orders=[], ngram_rows=0,
+                    ngram_width=0, match_table=0, state_heads=0, state_keys=256, state_dims=16, doc_mask=True)
+    model = build("ours", 512, argparse.Namespace(**settings), bos=7)
+    assert model.config.doc_mask is True and model.config.doc_bos == 7
+
+
+class _SimpleByteTokenizer:
+    vocab = 512
+    bos = 0
+    token_bytes = [0] + [1] * 511
+
+    def encode(self, texts, bos=False):
+        return [([0] if bos else []) + [(b % 511) + 1 for b in text.encode("utf-8")] for text in texts]
+
+
+def test_learn_end_to_end_doc_mask_pack_tails_skyladder_and_resume(tmp_path, monkeypatch):
+    import learn
+
+    data_dir = tmp_path / "data"
+    out_dir = tmp_path / "run"
+    source_dir = data_dir / "fineweb-edu"
+    source_dir.mkdir(parents=True)
+    docs = [
+        "short doc one",
+        "a much longer training document " * 8,
+        "another short doc",
+        "second long document with plenty of tokens " * 6,
+    ]
+    pq.write_table(pa.table({"text": docs}), source_dir / "train-0.parquet")
+    told(data_dir, monkeypatch)
+
+    tiny_recipe = {
+        **learn.RECIPES["ours"],
+        "batch": 1,
+        "length": 16,
+        "accumulation": 2,
+    }
+    monkeypatch.setitem(learn.RECIPES, "ours", tiny_recipe)
+    monkeypatch.setattr(learn.Tokenizer, "load", lambda path: _SimpleByteTokenizer())
+    monkeypatch.setattr(learn.olmes_measure, "check", lambda selection: None)
+
+    step_seconds = 0.25 * 3600
+    clock = {"now": 1_000.0}
+    real_set_rates = learn.set_rates
+
+    def step_advancing_set_rates(*args, **kwargs):
+        real_set_rates(*args, **kwargs)
+        clock["now"] += step_seconds
+
+    monkeypatch.setattr(learn.time, "time", lambda: clock["now"])
+    monkeypatch.setattr(learn, "set_rates", step_advancing_set_rates)
+
+    packers_used = []
+    real_pack_tails = learn.pack_tails_rows
+
+    def tracked_pack_tails(*args, **kwargs):
+        packers_used.append("pack_tails")
+        return real_pack_tails(*args, **kwargs)
+
+    def forbid_other(*args, **kwargs):
+        raise AssertionError("expected --pack-tails to use pack_tails_rows")
+
+    monkeypatch.setattr(learn, "pack_tails_rows", tracked_pack_tails)
+    monkeypatch.setattr(learn, "best_fit_rows", forbid_other)
+    monkeypatch.setattr(learn, "packed_rows", forbid_other)
+
+    built_models = []
+    real_build = learn.build
+
+    def tracked_build(*args, **kwargs):
+        m = real_build(*args, **kwargs)
+        built_models.append(m)
+        return m
+
+    monkeypatch.setattr(learn, "build", tracked_build)
+
+    eval_observations = []
+
+    def fake_score(predictor, tokenizer, data, selection, path):
+        eval_observations.append((
+            predictor.training,
+            predictor.attention_window,
+            [predictor._effective_window(i) for i in range(len(predictor.windows))],
+            list(predictor.windows),
+        ))
+        return {"held_out_bpb": 1.0}
+
+    monkeypatch.setattr(learn, "score", fake_score)
+
+    base_argv = [
+        "learn.py",
+        "--out", str(out_dir),
+        "--data", str(data_dir),
+        "--model", "ours",
+        "--layers", "2",
+        "--width", "32",
+        "--length", "16",
+        "--mix", "fineweb-edu:1",
+        "--doc-mask",
+        "--pack-tails",
+        "--skyladder-start", "4",
+        "--skyladder-full", "0.5",
+        "--decay-over", "2.0",
+        "--log-steps", "1",
+        "--checkpoint-minutes", "100000",
+    ]
+
+    # Phase 1: train to 0.75h, evaluate while SkyLadder is still capped (< 16)
+    monkeypatch.setattr(sys, "argv", [*base_argv, "--eval-at", "0.75", "--until", "0.75"])
+    try:
+        learn.main()
+    finally:
+        gc.unfreeze()
+        gc.enable()
+
+    assert packers_used == ["pack_tails"]
+    assert len(built_models) == 1
+    assert built_models[0].config.doc_mask is True and built_models[0].config.doc_bos == 0
+    assert len(eval_observations) == 1
+    is_training, raw_cap, eff_windows, full_windows = eval_observations[0]
+    assert is_training is False
+    assert raw_cap == 10  # still capped at the 0.50h training step's window
+    assert eff_windows == full_windows  # eval() always uses full layer windows
+
+    # Phase 2: resume from checkpoint to 1.50h and confirm SkyLadder resumes smoothly and reaches full window
+    monkeypatch.setattr(sys, "argv", [*base_argv, "--eval-at", "100", "--until", "1.5"])
+    try:
+        learn.main()
+    finally:
+        gc.unfreeze()
+        gc.enable()
+
+    assert packers_used == ["pack_tails", "pack_tails"]
+    assert built_models[-1].attention_window is None  # uncapped once full_window (16) is reached
+
+    events = [json.loads(line) for line in (out_dir / "log.jsonl").read_text().splitlines()]
+    train_events = [e for e in events if e["event"] == "train"]
+    assert [e["attn_window"] for e in train_events] == [4, 7, 10, 13, 16, 16]
 

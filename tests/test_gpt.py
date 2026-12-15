@@ -3,8 +3,8 @@ import torch
 import torch.nn.functional as F
 
 from gpt import (GPT, MLP, CausalGatedConv, CausalSelfAttention, GatedState, GPTConfig, HashedMLP, ProductKeyMemory,
-                 SIGN_ROWS, current_names, has_stem, has_ve, muon_step_fused, norm, pair_rows, pair_sign_rows,
-                 sign_table)
+                 SIGN_ROWS, current_names, doc_starts, has_stem, has_ve, muon_step_fused, norm, pair_rows,
+                 pair_sign_rows, sign_table)
 
 HYBRID = dict(n_layer=4, attention_dim=24, mixers="CACA", mlp="swiglu")
 PAIRS = dict(HYBRID, mlp_hidden=16, conv_hidden=16, shared_decays=True, pair_buckets=(61, 67))
@@ -783,3 +783,209 @@ def test_stem_mlp_requires_stem_embeddings():
     mlp = MLP(GPTConfig(n_embd=16, mlp="swiglu", mlp_hidden=8), stem=True)
     with pytest.raises(ValueError, match="stem"):
         mlp(torch.randn(1, 4, 16))
+
+
+def test_doc_mask_rejects_invalid_doc_bos():
+    for bad in (-1, 64, 100, True):
+        with pytest.raises(ValueError, match="doc_bos"):
+            GPT(GPTConfig(sequence_len=64, vocab_size=64, n_layer=2, n_embd=32, short_window=8, train_length=16,
+                          head_group=16, doc_mask=True, doc_bos=bad))
+
+
+def test_doc_starts_computes_last_document_boundary():
+    empty = doc_starts(torch.empty((2, 0), dtype=torch.long), bos=0)
+    assert empty.shape == (2, 0) and empty.dtype == torch.int64
+
+    idx = torch.tensor([
+        [0, 5, 6, 0, 7, 0, 0, 8],
+        [4, 5, 6, 7, 8, 9, 10, 0],
+    ], dtype=torch.long)
+    expected = torch.tensor([
+        [0, 0, 0, 3, 3, 5, 6, 6],
+        [0, 0, 0, 0, 0, 0, 0, 7],
+    ], dtype=torch.int64)
+    got = doc_starts(idx, bos=0)
+    assert got.dtype == torch.int64 and torch.equal(got, expected)
+
+
+@pytest.mark.parametrize("T,split", [(32, 15), (144, 73)])
+def test_doc_mask_prevents_cross_document_leakage_in_forward_and_backward(T, split):
+    base_cfg = dict(sequence_len=256, vocab_size=64, n_layer=3, n_head=2, n_kv_head=1, n_embd=32,
+                    mixers="AAA", window_pattern="L", long_window=256, short_window=256, train_length=256,
+                    head_group=16, attention_local=False, mlp_shift=False, pair_buckets=())
+    masked = tiny(**base_cfg, doc_mask=True, doc_bos=0)
+    unmasked = tiny(**base_cfg, doc_mask=False, doc_bos=0)
+    unmasked.load_state_dict(masked.state_dict())
+
+    torch.manual_seed(11)
+    idx1 = torch.randint(1, 64, (2, T))
+    idx1[:, 0] = 0
+    idx1[:, split] = 0
+    if T > 130:
+        idx1[:, 129] = 0
+    idx2 = idx1.clone()
+    idx2[:, 1:split] = (idx2[:, 1:split] % 62) + 1  # mutate strictly pre-BOS tokens without adding BOS
+
+    with torch.no_grad():
+        out1 = masked(idx1)
+        out2 = masked(idx2)
+        assert torch.allclose(out2[:, split:], out1[:, split:], atol=1e-6)
+        assert torch.equal(out2[:, split:], out1[:, split:])
+
+        # Sensitivity check: without doc_mask, mutating tokens before split changes post-split logits
+        u1 = unmasked(idx1)
+        u2 = unmasked(idx2)
+        assert (u2[:, split:] - u1[:, split:]).abs().max().item() > 1e-4
+
+    # Backward: loss purely on post-BOS positions sends exact zero gradient to pre-BOS embedding outputs
+    for model, expect_zero in ((masked, True), (unmasked, False)):
+        captured = []
+
+        def capture(_module, _inp, out):
+            out.retain_grad()
+            captured.append(out)
+
+        handle = model.transformer.wte.register_forward_hook(capture)
+        try:
+            logits = model(idx1)
+            logits[:, split:].square().sum().backward()
+        finally:
+            handle.remove()
+        pre_grad = captured[0].grad[:, :split].abs().max().item()
+        post_grad = captured[0].grad[:, split:].abs().max().item()
+        assert post_grad > 0.0
+        if expect_zero:
+            assert pre_grad == 0.0
+        else:
+            assert pre_grad > 1e-5
+        model.zero_grad(set_to_none=True)
+
+
+@pytest.mark.parametrize("changes", [
+    dict(n_layer=4, n_head=2, n_kv_head=1, mixers="AAAA", mlp="swiglu", mlp_hidden=16,
+         attention_local=True, attention_norm=True, mlp_norm=True, mlp_shift=True, branch_tanh=True,
+         head_slope=True, exclusive_attention=True, stem=True, doc_mask=True, doc_bos=0),
+    dict(ALL_NEW, mixers="MAMA", doc_mask=True, doc_bos=0),
+    dict(EXITS_NEW, mixers="AAAA", doc_mask=True, doc_bos=0),
+    dict(EXITS_NEW, mixers="MAMA", doc_mask=True, doc_bos=0),
+], ids=["rich-attention", "hybrid-memory", "routed-attention", "routed-memory"])
+def test_doc_mask_step_matches_forward_across_multiple_documents(changes):
+    model = tiny(**changes)
+    model.eval()
+    sequences = [
+        torch.tensor([[0, 3, 5, 0, 8, 9, 10, 0, 0, 12, 13, 14]]),
+        torch.tensor([[5, 7, 9, 0, 11, 13, 0, 0, 17, 19, 21, 0, 23, 25]]),
+    ]
+    for seq in sequences:
+        with torch.no_grad():
+            full = model(seq)
+            cache = {}
+            stepped = torch.stack([model.step(token, cache)[0] for token in seq[0].tolist()], dim=0)[None]
+        assert torch.allclose(stepped, full, atol=1e-4, rtol=1e-4)
+
+
+def test_doc_mask_routed_deep_isolation_and_step_parity_when_bos_exits_shallow():
+    # Pure-attention routed model with 2 deep loops so deep cross-doc leakage is directly observable.
+    cfg = dict(sequence_len=64, vocab_size=64, n_layer=4, n_head=2, n_kv_head=1, n_embd=32,
+               mixers="AAAA", window_pattern="L", long_window=64, short_window=64, train_length=64,
+               head_group=16, exit_layer=2, exit_share=0.5, deep_loops=2,
+               attention_local=False, mlp_shift=False, pair_buckets=(), doc_mask=True, doc_bos=0)
+    model = tiny(**cfg)
+    model.eval()
+
+    seq = torch.tensor([[0, 5, 6, 7, 0, 9, 10, 11, 0, 13, 14]])
+    # Craft exit_router/exit_bias so that BOS (index 4 and 8) exits shallow (score + bias <= 0),
+    # while tokens before and after it enter deep (score + bias > 0).
+    with torch.no_grad():
+        def shallow_hidden(tokens):
+            x = model.embed(tokens, tokens)
+            x0 = x
+            cos_sin = (model.cos[:, :tokens.size(1)], model.sin[:, :tokens.size(1)])
+            mk = doc_starts(tokens, 0)
+            for i in range(model.config.exit_layer):
+                x = model.resid_lambdas[i] * x + model.x0_lambdas[i] * x0
+                ve = model.value_embeds[str(i)](tokens) if str(i) in model.value_embeds else None
+                x = model.transformer.h[i](x, ve, cos_sin, model._effective_window(i), tokens, min_key=mk)
+            return x
+
+        h_shallow = shallow_hidden(seq)
+        bos_dir = norm(h_shallow)[0, 4]
+        bos_dir = bos_dir / (bos_dir.norm() + 1e-8)
+        model.exit_router.weight.copy_((-bos_dir)[None, :])
+        scores = model.exit_scores(h_shallow)[0]
+        bos_max = max(scores[4].item(), scores[8].item())
+        non_bos_vals = [scores[p].item() for p in (1, 2, 3, 5, 6, 7, 9, 10)]
+        if bos_max >= min(non_bos_vals) - 0.1:
+            model.transformer.wte.weight[0].add_(bos_dir * 8.0)
+            h_shallow = shallow_hidden(seq)
+            bos_dir = norm(h_shallow)[0, 4]
+            bos_dir = bos_dir / (bos_dir.norm() + 1e-8)
+            model.exit_router.weight.copy_((-bos_dir)[None, :])
+            scores = model.exit_scores(h_shallow)[0]
+            bos_max = max(scores[4].item(), scores[8].item())
+            non_bos_vals = [scores[p].item() for p in (1, 2, 3, 5, 6, 7, 9, 10)]
+        model.exit_bias.fill_(-0.5 * (bos_max + min(non_bos_vals)))
+        entered = (scores + model.exit_bias) > 0
+        assert not entered[4].item() and not entered[8].item()
+        assert entered[3].item() and entered[5].item() and entered[6].item() and entered[9].item()
+
+        # 1. Exact step() == forward() parity when BOS skips deep
+        full = model(seq)
+        cache = {}
+        stepped = torch.stack([model.step(token, cache)[0] for token in seq[0].tolist()], dim=0)[None]
+        assert torch.allclose(stepped, full, atol=1e-4, rtol=1e-4)
+
+        # 2. Zero cross-document leakage into deep doc-2 tokens even though BOS at index 4 skipped deep
+        seq_mut = seq.clone()
+        seq_mut[0, 1:4] = torch.tensor([21, 22, 23])
+        full_mut = model(seq_mut)
+        assert torch.allclose(full_mut[:, 4:], full[:, 4:], atol=1e-6)
+
+
+def test_skyladder_attention_window_caps_training_and_uses_full_window_in_eval():
+    model = tiny(sequence_len=64, vocab_size=64, n_layer=2, n_head=2, n_kv_head=1, n_embd=32,
+                 mixers="AA", window_pattern="L", long_window=32, short_window=8, train_length=64,
+                 head_group=16, attention_local=False, mlp_shift=False, pair_buckets=())
+
+    torch.manual_seed(17)
+    x = torch.randint(1, 64, (1, 24))
+    x_far = x.clone()
+    x_far[0, 2] = (x_far[0, 2] % 62) + 1  # distance 10 from position 12 (> 4, <= 32)
+    x_near = x.clone()
+    x_near[0, 10] = (x_near[0, 10] % 62) + 1  # distance 2 from position 12 (<= 4)
+
+    model.attention_window = 4
+    model.train()
+    with torch.no_grad():
+        out = model(x)
+        out_far = model(x_far)
+        out_near = model(x_near)
+        assert torch.equal(out_far[:, 12], out[:, 12])
+        assert (out_near[:, 12] - out[:, 12]).abs().max().item() > 1e-4
+
+        # step() also honors attention_window while training
+        cache1, cache2 = {}, {}
+        step1 = torch.stack([model.step(tok, cache1)[0] for tok in x[0].tolist()], dim=0)[None]
+        step2 = torch.stack([model.step(tok, cache2)[0] for tok in x_far[0].tolist()], dim=0)[None]
+        assert torch.allclose(step1, out, atol=1e-4)
+        assert torch.allclose(step2[:, 12], step1[:, 12], atol=1e-6)
+
+    # eval() MUST ignore attention_window and use full self.windows
+    model.eval()
+    with torch.no_grad():
+        eval_capped = model(x)
+        eval_far = model(x_far)
+        model.attention_window = None
+        eval_full = model(x)
+        assert torch.equal(eval_capped, eval_full)
+        assert (eval_far[:, 12] - eval_capped[:, 12]).abs().max().item() > 1e-4
+
+    # Mixed short/long window pattern: cap never widens short layers
+    mixed = tiny(sequence_len=64, vocab_size=64, n_layer=2, n_head=2, n_kv_head=1, n_embd=32,
+                 mixers="AA", window_pattern="SL", long_window=32, short_window=4, train_length=64,
+                 head_group=16, attention_local=False, mlp_shift=False, pair_buckets=())
+    mixed.attention_window = 10
+    mixed.train()
+    assert [mixed._effective_window(i) for i in range(2)] == [4, 10]
+    mixed.eval()
+    assert [mixed._effective_window(i) for i in range(2)] == [4, 32]

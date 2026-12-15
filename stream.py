@@ -14,6 +14,7 @@ the other sources are packed as one continuous stream of tokens.
     python stream.py count SOURCE [--documents N]   # how many of a source's first documents overlap the evaluation
 """
 import argparse
+from collections import deque
 import gzip
 import itertools
 import json
@@ -221,6 +222,87 @@ def best_fit_rows(documents, tokenizer, batch, length, buffer_size=1000, encode_
                     document = buffer.pop(shortest)[1][:remaining]
                 rows[row, position:position + len(document)] = torch.tensor(document)
                 position += len(document)
+        yield rows[:, :-1].clone(), rows[:, 1:].clone()
+
+
+def pack_tails_rows(documents, tokenizer, batch, length, buffer_size=1000, encode_batch=128):
+    """Tail-preserving best-fit row packer: preserves 100% of tokens and transitions of every document (including
+    long documents spanning multiple rows), places continuation segments only at position 0 so every mid-row segment
+    begins with BOS (zero cross-document leakage under doc_mask), and keeps buffered memory strictly bounded.
+    Yields (inputs, targets) of shape (batch, length)."""
+    row_len = length + 1
+    docs = []            # (seq, tokens) BOS-starting documents with len <= row_len
+    long_docs = deque()  # (seq, tokens) BOS-starting documents with len > row_len
+    tails = deque()      # continuation segments (len 2..row_len) from the active long or cropped document
+    buffered = 0
+    ingested = 0
+    started = 0
+    rows = torch.empty((batch, row_len), dtype=torch.long)
+
+    def refill():
+        nonlocal buffered, ingested
+        while (not docs and not long_docs) or (
+            len(docs) + len(long_docs) < buffer_size and buffered < buffer_size * row_len
+        ):
+            for tokens in tokenizer.encode(documents.take(encode_batch), bos=True):
+                if len(tokens) > row_len:
+                    long_docs.append((ingested, tokens))
+                else:
+                    docs.append((ingested, tokens))
+                buffered += len(tokens)
+                ingested += 1
+
+    while True:
+        for row in range(batch):
+            position = 0
+            if tails:
+                seg = tails.popleft()
+                rows[row, 0:len(seg)] = torch.tensor(seg, dtype=torch.long)
+                position = len(seg)
+            else:
+                refill()
+                if long_docs and (not docs or long_docs[0][0] <= started):
+                    _, seg = long_docs.popleft()
+                    buffered -= len(seg)
+                    started += 1
+                    rows[row, 0:row_len] = torch.tensor(seg[:row_len], dtype=torch.long)
+                    position = row_len
+                    for off in range(length, len(seg) - 1, length):
+                        tails.append(seg[off:off + row_len])
+            while position < row_len:
+                refill()
+                remaining = row_len - position
+                best, best_length = -1, 0
+                for index, (_, tokens) in enumerate(docs):
+                    size = len(tokens)
+                    if best_length < size <= remaining:
+                        best, best_length = index, size
+                if best >= 0:
+                    _, seg = docs.pop(best)
+                    buffered -= len(seg)
+                    started += 1
+                    rows[row, position:position + len(seg)] = torch.tensor(seg, dtype=torch.long)
+                    position += len(seg)
+                elif remaining == 1:
+                    if docs:
+                        shortest = min(range(len(docs)), key=lambda index: len(docs[index][1]))
+                        bos_token = docs[shortest][1][0]
+                    else:
+                        bos_token = long_docs[0][1][0]
+                    rows[row, position] = bos_token
+                    position = row_len
+                else:
+                    if docs:
+                        shortest = min(range(len(docs)), key=lambda index: len(docs[index][1]))
+                        _, seg = docs.pop(shortest)
+                    else:
+                        _, seg = long_docs.popleft()
+                    buffered -= len(seg)
+                    started += 1
+                    rows[row, position:row_len] = torch.tensor(seg[:remaining], dtype=torch.long)
+                    position = row_len
+                    for off in range(remaining - 1, len(seg) - 1, length):
+                        tails.append(seg[off:off + row_len])
         yield rows[:, :-1].clone(), rows[:, 1:].clone()
 
 

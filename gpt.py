@@ -65,6 +65,11 @@ def _is_plain_cpu_f32(t):
             and torch.autograd.forward_ad.unpack_dual(t).tangent is None)
 
 
+def _is_plain_cpu_i64(t):
+    return (isinstance(t, torch.Tensor) and t.device.type == "cpu" and t.dtype == torch.int64
+            and not _is_functorch_tensor(t))
+
+
 def _use_native_f32(*tensors):
     return _native is not None and _native.has_ops() and all(_is_plain_cpu_f32(t) for t in tensors)
 
@@ -141,6 +146,8 @@ class GPTConfig:
     exclusive_attention: bool = False  # Gated XSA: subtract a learned per-head share of projection along own value
     pair_signs: bool = False           # multiply pair-table embeddings by deterministic +/-1 per-pair sign vectors
     stem: bool = False                 # STEM FFN: replace up-projection on alternating layers with sparse token tables
+    doc_mask: bool = False             # isolate self-attention across BOS document boundaries within packed rows
+    doc_bos: int = 0                   # document boundary token for doc_mask
 
 
 class _RMSNormFn(torch.autograd.Function):
@@ -182,7 +189,19 @@ def _saved_attn_floats(bh, T, window, blk=_ATTN_BLOCK):
     return bh * total
 
 
-def _tiled_attention_fwd(q, k, v, window, save_probs):
+def doc_starts(idx, bos):
+    """For token grid `idx` of shape (B, T), return int64 (B, T) where min_key[b, t] is the largest j <= t such that
+    j == 0 or idx[b, j] == bos."""
+    B, T = idx.shape
+    if T == 0:
+        return torch.empty((B, 0), dtype=torch.int64, device=idx.device)
+    is_start = idx == bos
+    is_start[:, 0] = True
+    pos = torch.arange(T, device=idx.device, dtype=torch.int64)[None, :]
+    return torch.where(is_start, pos, 0).cummax(dim=1).values
+
+
+def _tiled_attention_fwd(q, k, v, window, save_probs, min_key=None):
     B, T, H, D = q.shape
     H_kv = k.size(2)
     g = H // H_kv
@@ -197,12 +216,14 @@ def _tiled_attention_fwd(q, k, v, window, save_probs):
     k_bh = k_t.contiguous().reshape(BH, T, D)
     v_bh = v_t.contiguous().reshape(BH, T, D)
     out_bh = q_bh.new_empty((BH, T, D))
+    min_key_c = (min_key.resolve_neg().contiguous()
+                 if (min_key is not None and (min_key.is_neg() or not min_key.is_contiguous())) else min_key)
     p_strips = [] if save_probs else None
     for q0 in range(0, T, _ATTN_BLOCK):
         q1 = min(q0 + _ATTN_BLOCK, T)
         k_min = max(0, q0 - window)
         scores = torch.bmm(q_bh[:, q0:q1], k_bh[:, k_min:q1].transpose(1, 2))
-        _native.attn_masked_softmax_inplace(scores, q0, k_min, window, scale)
+        _native.attn_masked_softmax_inplace(scores, q0, k_min, window, scale, min_key=min_key_c)
         torch.bmm(scores, v_bh[:, k_min:q1], out=out_bh[:, q0:q1])
         if save_probs:
             p_strips.append(scores)
@@ -211,28 +232,38 @@ def _tiled_attention_fwd(q, k, v, window, save_probs):
 
 class _TiledAttentionFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, window):
-        out, p_strips = _tiled_attention_fwd(q, k, v, window, save_probs=True)
+    def forward(ctx, q, k, v, window, min_key=None):
+        out, p_strips = _tiled_attention_fwd(q, k, v, window, save_probs=True, min_key=min_key)
         ctx.window = window
-        ctx.save_for_backward(q, k, v, *p_strips)
+        ctx.has_min_key = min_key is not None
+        if min_key is not None:
+            ctx.save_for_backward(q, k, v, min_key, *p_strips)
+        else:
+            ctx.save_for_backward(q, k, v, *p_strips)
         return out
 
     @staticmethod
     def backward(ctx, grad_output):
         saved = ctx.saved_tensors
         q, k, v = saved[:3]
-        p_strips = saved[3:]
+        if ctx.has_min_key:
+            min_key = saved[3]
+            p_strips = saved[4:]
+        else:
+            min_key = None
+            p_strips = saved[3:]
         window = ctx.window
         need_q, need_k, need_v = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
         if not (need_q or need_k or need_v):
-            return None, None, None, None
+            return None, None, None, None, None
         B, T, H, D = q.shape
         H_kv = k.size(2)
         g = H // H_kv
         BH = B * H
         scale = D ** -0.5
 
-        if not torch.is_grad_enabled() and _use_native_v2_f32(grad_output):
+        if (not torch.is_grad_enabled() and _use_native_v2_f32(grad_output)
+                and (min_key is None or _is_plain_cpu_i64(min_key))):
             q_bh = q.resolve_neg().transpose(1, 2).contiguous().reshape(BH, T, D)
             k_t = k.resolve_neg().transpose(1, 2)
             v_t = v.resolve_neg().transpose(1, 2)
@@ -242,6 +273,8 @@ class _TiledAttentionFn(torch.autograd.Function):
             k_bh = k_t.contiguous().reshape(BH, T, D)
             v_bh = v_t.contiguous().reshape(BH, T, D)
             go_bh = grad_output.resolve_neg().transpose(1, 2).contiguous().reshape(BH, T, D)
+            min_key_c = (min_key.resolve_neg().contiguous()
+                         if (min_key is not None and (min_key.is_neg() or not min_key.is_contiguous())) else min_key)
 
             dq_bh = q_bh.new_empty((BH, T, D)) if need_q else None
             dk_bh = k_bh.new_zeros((BH, T, D)) if need_k else None
@@ -256,7 +289,7 @@ class _TiledAttentionFn(torch.autograd.Function):
                     dv_bh[:, k_min:q1].baddbmm_(p_blk.transpose(1, 2), go_blk)
                 if need_q or need_k:
                     dp = torch.bmm(go_blk, v_bh[:, k_min:q1].transpose(1, 2))
-                    _native.attn_softmax_bwd_inplace(p_blk, dp, q0, k_min, window, scale)
+                    _native.attn_softmax_bwd_inplace(p_blk, dp, q0, k_min, window, scale, min_key=min_key_c)
                     if need_q:
                         torch.bmm(dp, k_bh[:, k_min:q1], out=dq_bh[:, q0:q1])
                     if need_k:
@@ -271,12 +304,13 @@ class _TiledAttentionFn(torch.autograd.Function):
                 dv = (dv_bh.view(B, H_kv, g, T, D).sum(dim=2) if g > 1 else dv_bh.view(B, H, T, D)).transpose(1, 2)
             else:
                 dv = None
-            return dq, dk, dv, None
+            return dq, dk, dv, None, None
 
         q_bh = q.transpose(1, 2).reshape(BH, T, D)
         k_bh = (k.transpose(1, 2).repeat_interleave(g, dim=1) if g > 1 else k.transpose(1, 2)).reshape(BH, T, D)
         v_bh = (v.transpose(1, 2).repeat_interleave(g, dim=1) if g > 1 else v.transpose(1, 2)).reshape(BH, T, D)
         go_bh = grad_output.transpose(1, 2).reshape(BH, T, D)
+        mk = None if min_key is None else min_key.to(q.device)
         dq_parts = []
         dk_bh = k_bh.new_zeros((BH, T, D))
         dv_bh = v_bh.new_zeros((BH, T, D))
@@ -285,12 +319,17 @@ class _TiledAttentionFn(torch.autograd.Function):
             k_min = max(0, q0 - window)
             qi = torch.arange(q0, q1, device=q.device)
             kj = torch.arange(k_min, q1, device=q.device)
-            mask = (kj[None, :] <= qi[:, None]) & ((qi[:, None] - kj[None, :]) <= window)
+            if mk is None:
+                mask = ((kj[None, :] <= qi[:, None]) & ((qi[:, None] - kj[None, :]) <= window))[None, :, :]
+            else:
+                left = torch.maximum(qi[None, :] - window, mk[:, q0:q1])
+                mask = ((kj[None, None, :] <= qi[None, :, None]) & (kj[None, None, :] >= left[:, :, None]))
+                mask = mask.unsqueeze(1).expand(B, H, q1 - q0, q1 - k_min).reshape(BH, q1 - q0, q1 - k_min)
             s = torch.bmm(q_bh[:, q0:q1], k_bh[:, k_min:q1].transpose(1, 2)) * scale
-            s = s.masked_fill(~mask[None, :, :], float("-inf"))
+            s = s.masked_fill(~mask, float("-inf"))
             p = torch.softmax(s, dim=-1)
             go_blk = go_bh[:, q0:q1]
-            dp = torch.bmm(go_blk, v_bh[:, k_min:q1].transpose(1, 2)).masked_fill(~mask[None, :, :], 0.0)
+            dp = torch.bmm(go_blk, v_bh[:, k_min:q1].transpose(1, 2)).masked_fill(~mask, 0.0)
             ds = p * (dp - (p * dp).sum(dim=-1, keepdim=True)) * scale
             if need_q:
                 dq_parts.append(torch.bmm(ds, k_bh[:, k_min:q1]))
@@ -305,45 +344,58 @@ class _TiledAttentionFn(torch.autograd.Function):
               if need_k else None)
         dv = ((dv_bh.view(B, H_kv, g, T, D).sum(dim=2) if g > 1 else dv_bh.view(B, H, T, D)).transpose(1, 2)
               if need_v else None)
-        return dq, dk, dv, None
+        return dq, dk, dv, None, None
 
 
-def _tiled_attention(q, k, v, window):
+def _tiled_attention(q, k, v, window, min_key=None):
     if not torch.is_grad_enabled() or not (q.requires_grad or k.requires_grad or v.requires_grad):
-        return _tiled_attention_fwd(q, k, v, window, save_probs=False)[0]
-    return _TiledAttentionFn.apply(q, k, v, window)
+        return _tiled_attention_fwd(q, k, v, window, save_probs=False, min_key=min_key)[0]
+    return _TiledAttentionFn.apply(q, k, v, window, min_key)
 
 
-def attention(q, k, v, window, chunk_above):
-    """Causal attention over (B, T, H, D) tensors, each query seeing at most `window` earlier keys. Uses block-tiled
-    BLAS + native AVX2 softmax on CPU float32 for non-trivial sequences and falls back to PyTorch SDPA otherwise."""
+def attention(q, k, v, window, chunk_above, min_key=None):
+    """Causal attention over (B, T, H, D) tensors, each query seeing at most `window` earlier keys (and none before
+    `min_key[b, t]` when provided). Uses block-tiled BLAS + native AVX2 softmax on CPU float32 for non-trivial
+    sequences and falls back to PyTorch SDPA otherwise."""
     if (_use_native_v2_f32(q, k, v) and q.ndim == 4 and k.ndim == 4 and v.ndim == 4
-            and q.shape[:2] == k.shape[:2] == v.shape[:2] and q.shape[3] == k.shape[3] == v.shape[3]
+            and q.size(0) > 0 and q.shape[:2] == k.shape[:2] == v.shape[:2] and q.shape[3] == k.shape[3] == v.shape[3]
             and q.size(3) > 0 and k.size(2) == v.size(2) and k.size(2) > 0
             and q.size(2) >= k.size(2) and q.size(2) % k.size(2) == 0
-            and window >= 0 and q.size(1) >= _ATTN_BLOCK):
+            and window >= 0 and q.size(1) >= _ATTN_BLOCK
+            and (min_key is None or (_is_plain_cpu_i64(min_key) and min_key.shape == q.shape[:2]))):
         need_grad = torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)
         if not need_grad or _saved_attn_floats(q.size(0) * q.size(2), q.size(1), window) <= _ATTN_MAX_SAVED_FLOATS:
-            return _tiled_attention(q, k, v, window)
+            return _tiled_attention(q, k, v, window, min_key=min_key)
     q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
     T = q.size(2)
     gqa = k.size(1) != q.size(1)
-    if window >= T:
+    if min_key is None and window >= T:
         y = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=gqa)
     elif T > chunk_above:
         parts = []
+        mk = None if min_key is None else min_key.to(q.device)
         for start in range(0, T, 128):
             end = min(start + 128, T)
             left = max(0, start - window)
             queries = torch.arange(start, end, device=q.device)
             keys = torch.arange(left, end, device=q.device)
-            mask = (keys[None, :] <= queries[:, None]) & (queries[:, None] - keys[None, :] <= window)
+            if mk is None:
+                mask = (keys[None, :] <= queries[:, None]) & (queries[:, None] - keys[None, :] <= window)
+            else:
+                row_left = torch.maximum(queries[None, :] - window, mk[:, start:end])
+                mask = ((keys[None, None, :] <= queries[None, :, None])
+                        & (keys[None, None, :] >= row_left[:, :, None])).unsqueeze(1)
             parts.append(F.scaled_dot_product_attention(
                 q[:, :, start:end], k[:, :, left:end], v[:, :, left:end], attn_mask=mask, enable_gqa=gqa))
         y = torch.cat(parts, dim=2)
     else:
         i = torch.arange(T, device=q.device)
-        mask = (i[None, :] <= i[:, None]) & (i[:, None] - i[None, :] <= window)
+        if min_key is None:
+            mask = (i[None, :] <= i[:, None]) & (i[:, None] - i[None, :] <= window)
+        else:
+            row_left = torch.maximum(i[None, :] - window, min_key.to(q.device))
+            mask = ((i[None, None, :] <= i[None, :, None])
+                    & (i[None, None, :] >= row_left[:, :, None])).unsqueeze(1)
         y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=gqa)
     return y.transpose(1, 2)
 
@@ -573,7 +625,7 @@ class CausalSelfAttention(nn.Module):
         along = (y * own).sum(-1, keepdim=True) / own.square().sum(-1, keepdim=True).clamp_min(1e-8)
         return y - share * along * own
 
-    def forward(self, x, ve, cos_sin, window):
+    def forward(self, x, ve, cos_sin, window, min_key=None):
         B, T, C = x.size()
         q, k, v = self.c_q(x), self.c_k(x), self.c_v(x)
         if self.qkv_temporal is not None:
@@ -586,13 +638,13 @@ class CausalSelfAttention(nn.Module):
             v = v + ve.view(B, T, self.n_kv_head, self.head_dim)
         cos, sin = cos_sin
         q, k = rope_rms_norm(q, cos, sin), rope_rms_norm(k, cos, sin)
-        y = attention(q, k, v, window, self.chunk_above)
+        y = attention(q, k, v, window, self.chunk_above, min_key=min_key)
         y = self._apply_exclusive(y, v)
         if self.output_norm:
             y = norm(y)
         return self.c_proj(y.contiguous().view(B, T, -1))
 
-    def step(self, x, ve, cos_sin, window, cache):
+    def step(self, x, ve, cos_sin, window, cache, reset=False):
         """forward's output at a row's next position for its one token, x (1, 1, C), with what the row's earlier
         positions left in `cache` (a dict that this method keeps): their keys and values, the last `window` of them
         before the new position's, as forward's mask lets a query see."""
@@ -623,6 +675,8 @@ class CausalSelfAttention(nn.Module):
         k_h, v_h = k.transpose(1, 2), v.transpose(1, 2)
         cap = window + 1
         max_buf = 2 * cap
+        if reset and "k_buf" in cache:
+            cache["kv_end"] = 0
         k_buf = cache.get("k_buf")
         if k_buf is None:
             init_len = min(max_buf, 64)
@@ -1120,16 +1174,20 @@ class Block(nn.Module):
         self.mixer_norm = DynamicTanh(config.n_embd) if config.branch_tanh else None
         self.mlp_norm = DynamicTanh(config.n_embd) if config.branch_tanh else None
 
-    def forward(self, x, ve, cos_sin, window, idx, stem=None):
+    def forward(self, x, ve, cos_sin, window, idx, stem=None, min_key=None):
         """The block's output for x (B, T, C) at the positions of the tokens idx (B, T)."""
-        x = x + self.attn(self.mixer_norm(x) if self.mixer_norm else norm(x), ve, cos_sin, window)
+        read = self.mixer_norm(x) if self.mixer_norm else norm(x)
+        if isinstance(self.attn, CausalSelfAttention):
+            x = x + self.attn(read, ve, cos_sin, window, min_key=min_key)
+        else:
+            x = x + self.attn(read, ve, cos_sin, window)
         return x + self.mlp(self.mlp_norm(x) if self.mlp_norm else norm(x), idx, stem=stem)
 
-    def step(self, x, ve, cos_sin, window, cache, idx, stem=None):
+    def step(self, x, ve, cos_sin, window, cache, idx, stem=None, reset_doc=False):
         """forward at a row's next position, x (1, 1, C), with what the earlier positions left in `cache`."""
         read = self.mixer_norm(x) if self.mixer_norm else norm(x)
         if isinstance(self.attn, CausalSelfAttention):
-            x = x + self.attn.step(read, ve, cos_sin, window, cache)
+            x = x + self.attn.step(read, ve, cos_sin, window, cache, reset=reset_doc)
         else:
             x = x + self.attn.step(read, ve, cache)
         read = self.mlp_norm(x) if self.mlp_norm else norm(x)
@@ -1323,11 +1381,15 @@ class GPT(nn.Module):
                 raise ValueError("stem requires dense swiglu MLPs (mlp='swiglu' and mlp_blocks=0)")
             if config.n_layer < 2:
                 raise ValueError("stem requires at least 2 layers")
+        if config.doc_mask and (isinstance(config.doc_bos, bool) or not isinstance(config.doc_bos, int)
+                                or not (0 <= config.doc_bos < config.vocab_size)):
+            raise ValueError(f"doc_bos must be an int in 0..{config.vocab_size - 1}, got {config.doc_bos!r}")
         long_window = min(config.sequence_len, config.long_window or config.sequence_len)
         short_window = min(config.sequence_len, config.short_window)
         pattern = config.window_pattern.upper()
         self.windows = [long_window if pattern[i % len(pattern)] == "L" else short_window
                         for i in range(config.n_layer)]
+        self.attention_window = None
         self.transformer = nn.ModuleDict({
             "wte": nn.Embedding(config.vocab_size, config.n_embd),
             "h": nn.ModuleList([Block(config, i) for i in range(config.n_layer)]),
@@ -1800,6 +1862,12 @@ class GPT(nn.Module):
         )
         return (norm(rows) * matched.reshape(-1, 1).to(rows.dtype)).view(B, T, -1)
 
+    def _effective_window(self, layer_idx):
+        window = self.windows[layer_idx]
+        if self.training and self.attention_window is not None:
+            return min(window, self.attention_window)
+        return window
+
     def _states(self, idx, targets=None):
         """Final normalized hidden states, (B, T, n_embd), and optional in-context cache scan payload."""
         B, T = idx.size()
@@ -1841,6 +1909,7 @@ class GPT(nn.Module):
             x = x + self.in_context_resid_gates[0] * ic_hint
         x0 = x
         mid = self.config.n_layer // 2
+        min_key = doc_starts(idx, self.config.doc_bos) if self.config.doc_mask else None
         for i, block in enumerate(self.transformer.h[:self.config.exit_layer or self.config.n_layer]):
             x = residual_mix(x, x0, self.resid_lambdas[i], self.x0_lambdas[i])
             if hint is not None and i == mid:
@@ -1849,7 +1918,7 @@ class GPT(nn.Module):
                 x = x + self.in_context_resid_gates[1] * ic_hint
             ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
             stem = self.stem_embeds[str(i)](idx) if str(i) in self.stem_embeds else None
-            x = block(x, ve, cos_sin, self.windows[i], idx, stem=stem)
+            x = block(x, ve, cos_sin, self._effective_window(i), idx, stem=stem, min_key=min_key)
             if self.memory is not None and i == self.config.memory_layer:
                 x = x + self.memory(norm(x))
         if self.config.exit_layer:
@@ -1896,6 +1965,17 @@ class GPT(nn.Module):
         deep_idx = idx[rows, order].masked_fill(~real, 0)
         deep_hint = hint[rows, order].masked_fill(pad, 0.0) if hint is not None else None
         deep_ic_hint = ic_hint[rows, order].masked_fill(pad, 0.0) if ic_hint is not None else None
+        if self.config.doc_mask:
+            doc_id = (idx == self.config.doc_bos).cumsum(dim=1)
+            deep_doc = doc_id[rows, order]
+            is_start = torch.zeros((B, width), dtype=torch.bool, device=idx.device)
+            is_start[:, 0] = True
+            if width > 1:
+                is_start[:, 1:] = (deep_doc[:, 1:] != deep_doc[:, :-1]) | (~real[:, 1:])
+            pos = torch.arange(width, device=idx.device, dtype=torch.int64)[None, :]
+            deep_min_key = torch.where(is_start, pos, 0).cummax(dim=1).values
+        else:
+            deep_min_key = None
         cos_sin = self.cos[:, :width], self.sin[:, :width]
         h, mid = start, self.config.n_layer // 2
         for loop in range(self.config.deep_loops):
@@ -1908,7 +1988,8 @@ class GPT(nn.Module):
                 ve = self.value_embeds[str(i)](deep_idx).masked_fill(pad, 0.0) if str(i) in self.value_embeds else None
                 stem = (self.stem_embeds[str(i)](deep_idx).masked_fill(pad, 0.0)
                         if str(i) in self.stem_embeds else None)
-                h = self.transformer.h[i](h, ve, cos_sin, self.windows[i], deep_idx, stem=stem)
+                h = self.transformer.h[i](h, ve, cos_sin, self._effective_window(i), deep_idx, stem=stem,
+                                          min_key=deep_min_key)
         out = h
         if logits is not None:  # h as it is, but the router learns how going on moved the loss
             gate = torch.sigmoid(logits[rows, order])[..., None]
@@ -2102,6 +2183,11 @@ class GPT(nn.Module):
             cache["layers"] = layers
         mid = self.config.n_layer // 2
         shallow = self.config.exit_layer or self.config.n_layer
+        doc_id = cache.get("doc_id", 0)
+        reset_doc = self.config.doc_mask and token == self.config.doc_bos
+        if reset_doc:
+            doc_id += 1
+            cache["doc_id"] = doc_id
         for i, block in enumerate(self.transformer.h[:shallow]):
             x = residual_mix(x, x0, self.resid_lambdas[i], self.x0_lambdas[i])
             if hint is not None and i == mid:
@@ -2110,7 +2196,7 @@ class GPT(nn.Module):
                 x = x + self.in_context_resid_gates[1] * ic_hint
             ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
             stem = self.stem_embeds[str(i)](idx) if str(i) in self.stem_embeds else None
-            x = block.step(x, ve, cos_sin, self.windows[i], layers[i], idx, stem=stem)
+            x = block.step(x, ve, cos_sin, self._effective_window(i), layers[i], idx, stem=stem, reset_doc=reset_doc)
         if self.config.exit_layer and (self.exit_router is None or (self.exit_scores(x) + self.exit_bias)[0, 0] > 0):
             # the next position of the row of the tokens that went on, one set of caches for each time through
             at = cache.get("deep_position", 0)
@@ -2119,6 +2205,9 @@ class GPT(nn.Module):
             if loops is None:
                 loops = [[{} for _ in range(shallow, self.config.n_layer)] for _ in range(self.config.deep_loops)]
                 cache["deep"] = loops
+            deep_reset = self.config.doc_mask and ("deep_doc_id" in cache and cache["deep_doc_id"] != doc_id)
+            if self.config.doc_mask:
+                cache["deep_doc_id"] = doc_id
             h = x
             for caches in loops:
                 for i in range(shallow, self.config.n_layer):
@@ -2129,8 +2218,8 @@ class GPT(nn.Module):
                         h = h + self.in_context_resid_gates[1] * ic_hint
                     ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
                     stem = self.stem_embeds[str(i)](idx) if str(i) in self.stem_embeds else None
-                    h = self.transformer.h[i].step(h, ve, deep_cos_sin, self.windows[i], caches[i - shallow], idx,
-                                                   stem=stem)
+                    h = self.transformer.h[i].step(h, ve, deep_cos_sin, self._effective_window(i), caches[i - shallow],
+                                                   idx, stem=stem, reset_doc=deep_reset)
             x = h
             cache["deep_position"] = at + 1
         if hint is not None:

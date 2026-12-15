@@ -1007,8 +1007,8 @@ def scalar_prelu_bwd(x, slope, grad_out, need_x=True, need_slope=True, num_threa
 @cache
 def _ops_v2_kernels():
     try:
-        sm_fwd = _native.attn_masked_softmax_inplace_f32
-        sm_bwd = _native.attn_softmax_bwd_inplace_f32
+        sm_fwd = _native.attn_masked_softmax_doc_inplace_f32
+        sm_bwd = _native.attn_softmax_bwd_doc_inplace_f32
         rm_fwd = _native.residual_mix_fwd_f32
         rm_bwd = _native.residual_mix_bwd_f32
         rn_fwd = _native.rms_norm_fwd_f32
@@ -1020,9 +1020,11 @@ def _ops_v2_kernels():
         hf_fwd = _native.hierarchical_full_logprobs_f32
     except (AttributeError, OSError):
         return None
-    sm_fwd.argtypes = [_pointer, _int64, _int64, _int64, _int64, _int64, _int64, _float, _int]
+    sm_fwd.argtypes = [_pointer, _pointer, _int64, _int64, _int64, _int64, _int64, _int64, _int64, _int64, _float, _int]
     sm_fwd.restype = None
-    sm_bwd.argtypes = [_pointer, _pointer, _int64, _int64, _int64, _int64, _int64, _int64, _float, _int]
+    sm_bwd.argtypes = [
+        _pointer, _pointer, _pointer, _int64, _int64, _int64, _int64, _int64, _int64, _int64, _int64, _float, _int
+    ]
     sm_bwd.restype = None
     rm_fwd.argtypes = [_pointer, _pointer, _float, _float, _pointer, _int64, _int]
     rm_fwd.restype = None
@@ -1058,24 +1060,51 @@ def _check_cpu_f32_inplace(tensor, name):
         raise ValueError(f"{name} must be a contiguous positive-stride CPU float32 tensor")
 
 
-def attn_masked_softmax_inplace(scores, q0, k_min, window, scale, num_threads=None):
-    """In-place causal/banded softmax on contiguous CPU float32 `scores` of shape (BH, bq, L)."""
+def _prepare_min_key(min_key, BH, q0, bq):
+    if min_key is None:
+        return None, 0, BH, 1, q0 + bq
+    if not isinstance(min_key, torch.Tensor) or min_key.device.type != "cpu" or min_key.dtype != torch.int64:
+        raise ValueError("min_key must be a CPU int64 tensor")
+    if min_key.ndim != 2:
+        raise ValueError(f"min_key must be 2D (B, T), got shape {tuple(min_key.shape)}")
+    B, T = min_key.shape
+    if B <= 0 or BH % B != 0:
+        raise ValueError(f"min_key batch size {B} must be > 0 and divide BH={BH}")
+    if q0 < 0 or q0 + bq > T:
+        raise ValueError(f"query slice [{q0}, {q0 + bq}) out of range for min_key length {T}")
+    if min_key.is_neg() or not min_key.is_contiguous():
+        min_key = min_key.resolve_neg().contiguous()
+    return min_key, min_key.data_ptr(), B, BH // B, T
+
+
+def attn_masked_softmax_inplace(scores, q0, k_min, window, scale, min_key=None, num_threads=None):
+    """In-place causal/banded/doc-isolated softmax on contiguous CPU float32 `scores` of shape (BH, bq, L)."""
     _check_cpu_f32_inplace(scores, "scores")
+    if scores.ndim != 3:
+        raise ValueError(f"scores must be 3D (BH, bq, L), got shape {tuple(scores.shape)}")
     BH, bq, L = scores.shape
+    mk_ref, mk_ptr, B, H, T = _prepare_min_key(min_key, BH, q0, bq)
     if BH and bq and L:
         nt = torch.get_num_threads() if num_threads is None else num_threads
-        _ops_v2_kernels()[0](scores.data_ptr(), BH, bq, L, q0, k_min, window, float(scale), nt)
+        _ops_v2_kernels()[0](scores.data_ptr(), mk_ptr, B, H, T, bq, L, q0, k_min, window, float(scale), nt)
+    del mk_ref
     return scores
 
 
-def attn_softmax_bwd_inplace(probs, d_buf, q0, k_min, window, scale, num_threads=None):
+def attn_softmax_bwd_inplace(probs, d_buf, q0, k_min, window, scale, min_key=None, num_threads=None):
     """In-place softmax backward: d_buf <- probs * (d_buf - rowsum(probs * d_buf)) * scale on (BH, bq, L)."""
     _check_cpu_f32_inplace(probs, "probs")
     _check_cpu_f32_inplace(d_buf, "d_buf")
+    if probs.ndim != 3 or probs.shape != d_buf.shape:
+        raise ValueError(
+            f"probs and d_buf must have identical 3D shape (BH, bq, L), got {tuple(probs.shape)} and {tuple(d_buf.shape)}"
+        )
     BH, bq, L = probs.shape
+    mk_ref, mk_ptr, B, H, T = _prepare_min_key(min_key, BH, q0, bq)
     if BH and bq and L:
         nt = torch.get_num_threads() if num_threads is None else num_threads
-        _ops_v2_kernels()[1](probs.data_ptr(), d_buf.data_ptr(), BH, bq, L, q0, k_min, window, float(scale), nt)
+        _ops_v2_kernels()[1](probs.data_ptr(), d_buf.data_ptr(), mk_ptr, B, H, T, bq, L, q0, k_min, window, float(scale), nt)
+    del mk_ref
     return d_buf
 
 

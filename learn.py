@@ -62,7 +62,7 @@ from olmes import RC_SUITES, SUITES
 from olmes import evaluate as evaluate_olmes
 from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, Mixture, mix, part_outputs
-from stream import best_fit_rows, held_out, interleaved_rows, mixture, packed_rows, source, source_paths
+from stream import best_fit_rows, held_out, interleaved_rows, mixture, pack_tails_rows, packed_rows, source, source_paths
 from tokenizer import Tokenizer
 
 EVAL_LENGTH = 2048  # the longest input read when scoring
@@ -369,6 +369,16 @@ def planned_scale(seconds, decay_over, shape="linear"):
     return 1.0 if decay_over is None else cooling_scale(seconds / (decay_over * 3600), shape)
 
 
+def skyladder_window(progress, start, full_window, full_fraction):
+    """Linearly grow the training attention window cap from `start` to `full_window` over `full_fraction` of the run."""
+    if not math.isfinite(full_fraction) or not (0.0 < full_fraction <= 1.0):
+        raise ValueError(f"full_fraction must be finite and in (0, 1], got {full_fraction!r}")
+    if start <= 0 or start >= full_window:
+        return full_window
+    done = min(1.0, max(0.0, progress / full_fraction))
+    return min(full_window, max(start, int(round(start + done * (full_window - start)))))
+
+
 def set_rates(optimizer, tables, gate_optimizer, gate_lr, rate, weight_decay):
     """Give the optimizers their learning rates at `rate` of their peak (the recipe's rates, the tables' and the
     gate's), and Muon its weight decay (and the hashed MLPs' blocks theirs, in the scale of their rate)."""
@@ -467,6 +477,7 @@ def build(name, vocab, args, bos=0):
     exclusive_attention = bool(getattr(args, "exclusive_attention", False))
     pair_signs = bool(getattr(args, "pair_signs", False))
     stem = bool(getattr(args, "stem", False))
+    doc_mask = bool(getattr(args, "doc_mask", False))
     if name != "original":
         if raw_count_out_max_weight is not None and not count_output:
             raise ValueError("--count-output-max-weight requires --count-output")
@@ -515,6 +526,8 @@ def build(name, vocab, args, bos=0):
                              exclusive_attention=exclusive_attention,
                              pair_signs=pair_signs,
                              stem=stem,
+                             doc_mask=doc_mask,
+                             doc_bos=bos,
                              **architecture))
     if raw_heads is not None:
         raise ValueError("--heads requires a GPT recipe")
@@ -526,6 +539,8 @@ def build(name, vocab, args, bos=0):
         raise ValueError("--pair-signs requires a GPT recipe")
     if stem:
         raise ValueError("--stem requires a GPT recipe")
+    if doc_mask:
+        raise ValueError("--doc-mask requires a GPT recipe")
     if getattr(args, "mlp_blocks", 0) or getattr(args, "mlp_active", 1) != 1:
         raise ValueError("--mlp-blocks requires a GPT recipe")
     if getattr(args, "code_syntax", False):
@@ -654,6 +669,14 @@ def main():
     parser.add_argument("--window-pattern", default=None,
                         help="each layer's attention window, repeated: S = the recipe's short one, L = --long-window")
     parser.add_argument("--long-window", type=int, default=0, help="the L layers' window (0: everything read)")
+    parser.add_argument("--doc-mask", action="store_true",
+                        help="isolate self-attention across BOS document boundaries within packed rows")
+    parser.add_argument("--skyladder-start", type=int, default=0,
+                        help="initial training attention window cap for SkyLadder linear growth (0: disabled)")
+    parser.add_argument("--skyladder-full", type=float, default=0.6,
+                        help="fraction of --decay-over at which SkyLadder reaches the full attention window, in (0, 1]")
+    parser.add_argument("--pack-tails", action="store_true",
+                        help="pack training rows with tail-preserving best-fit packing (stream.pack_tails_rows)")
     parser.add_argument("--mix", nargs="+", default=["fineweb-edu:2", "finemath-4plus:1", "common-pile:1"],
                         help="training sources and their weights; fineweb-edu rows are packed best-fit")
     parser.add_argument("--curate", choices=["off", *sorted(PRESETS)], default="off",
@@ -796,6 +819,10 @@ def main():
             parser.error("--pair-signs requires a GPT recipe")
         if args.stem:
             parser.error("--stem requires a GPT recipe")
+        if args.doc_mask:
+            parser.error("--doc-mask requires a GPT recipe")
+        if args.skyladder_start > 0:
+            parser.error("--skyladder-start requires a GPT recipe")
     else:
         arch_recipe = RECIPES[args.model]
         architecture = arch_recipe.get("architecture", lambda width: {})(args.width)
@@ -862,6 +889,16 @@ def main():
         parser.error("--decay-over must be finite and > 0")
     if args.final_mix is not None and args.decay_over is None:
         parser.error("--final-mix requires --decay-over")
+    if args.skyladder_start < 0:
+        parser.error("--skyladder-start must be >= 0")
+    if not math.isfinite(args.skyladder_full) or not (0.0 < args.skyladder_full <= 1.0):
+        parser.error("--skyladder-full must be finite and in (0, 1]")
+    if args.skyladder_start > 0:
+        if args.decay_over is None:
+            parser.error("--skyladder-start requires --decay-over")
+        effective_length = args.length or RECIPES[args.model]["length"]
+        if args.skyladder_start > effective_length:
+            parser.error(f"--skyladder-start ({args.skyladder_start}) must be <= row length ({effective_length})")
     try:
         schedule = MixSchedule.build(
             parse_mix(args.mix),
@@ -1003,7 +1040,10 @@ def main():
             return
         doc_filter = DocumentFilter.from_preset(args.curate) if args.curate != "off" else None
         stream = source(args.data, name, state["consumed"].get(name, 0), keep=doc_filter)
-        loader = (best_fit_rows if name == "fineweb-edu" else packed_rows)(stream, tokenizer, batch, length)
+        if args.pack_tails:
+            loader = pack_tails_rows(stream, tokenizer, batch, length)
+        else:
+            loader = (best_fit_rows if name == "fineweb-edu" else packed_rows)(stream, tokenizer, batch, length)
         if "interleaved-rows" in findings:
             loader = interleaved_rows(loader)
         loop["streams"][name] = stream
@@ -1199,6 +1239,7 @@ def main():
         stop_at = min(stop_at, args.until * 3600)
     last_save, losses, mixed_losses, tokens_since, seconds_since = time.time(), [], [], 0, 0.0
     weight_sums = torch.zeros(1 + len(parts))
+    full_window = min(length, max(model.windows))
     gc.collect()
     gc.freeze()
     gc.disable()
@@ -1216,6 +1257,12 @@ def main():
         target_phase = schedule.phase_for(run_progress(state["seconds"]))
         if target_phase != loop["phase"]:
             activate_phase(target_phase, emit=True)
+        attn_window = None
+        if args.skyladder_start > 0:
+            attn_window = skyladder_window(
+                run_progress(state["seconds"]), args.skyladder_start, full_window, args.skyladder_full
+            )
+            model.attention_window = None if attn_window >= full_window else attn_window
         scale = planned_scale(state["seconds"], args.decay_over, args.cooldown_shape)
         total, mixed_total, weights, elapsed = update(scale)
         with torch.no_grad():
@@ -1232,6 +1279,8 @@ def main():
                           rss_mb=resident_mb())
             if args.decay_over is not None:
                 record["rates"] = round(scale, 4)  # the share of the run's rates at this update
+            if attn_window is not None:
+                record["attn_window"] = attn_window
             if loop.get("deep_share") is not None:  # the share of the last update's tokens that went on
                 record["deep_share"] = round(loop["deep_share"], 4)
             if tables:
