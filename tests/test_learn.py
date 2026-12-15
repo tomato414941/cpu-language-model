@@ -469,3 +469,146 @@ def test_learning_refuses_exit_settings_that_do_nothing_or_cannot_be(flags, monk
 def refuse_to_run(*args, **kwargs):
     raise AssertionError("learn.py accepted the flags and began the run")
 
+
+def test_build_supports_heads_mlp_hidden_xsa_pair_signs_and_stem_on_hybrid_pairs():
+    settings = dict(width=64, layers=4, heads=3, mlp_hidden=48, exclusive_attention=True, pair_signs=True, stem=True,
+                    window_pattern=None, long_window=0, ngram_orders=[], ngram_rows=0, ngram_width=0, match_table=0,
+                    state_heads=0, state_keys=256, state_dims=16)
+    model = build("hybrid-pairs", 512, argparse.Namespace(**settings))
+    assert (model.config.n_head, model.config.n_kv_head, model.config.mlp_hidden) == (3, 3, 48)
+    assert model.config.exclusive_attention and model.config.pair_signs and model.config.stem
+    assert set(model.stem_embeds.keys()) == {"0", "2"}
+    assert tuple(model.stem_embeds["0"].weight.shape) == (512, 48)
+    assert model.transformer.h[0].mlp.c_fc.out_features == 48
+    assert model.transformer.h[1].mlp.c_fc.out_features == 96
+    assert tuple(model.transformer.h[1].attn.exclusive_shares.shape) == (3,)
+
+
+@pytest.mark.parametrize("flags, attr", [
+    (["--heads", "2"], dict(heads=2)),
+    (["--mlp-hidden", "64"], dict(mlp_hidden=64)),
+    (["--exclusive-attention"], dict(exclusive_attention=True)),
+    (["--pair-signs"], dict(pair_signs=True)),
+    (["--stem"], dict(stem=True)),
+])
+def test_original_model_refuses_new_architecture_flags(flags, attr, monkeypatch):
+    import learn
+    with pytest.raises(ValueError, match="GPT recipe"):
+        build("original", 512, argparse.Namespace(depth=4, **attr))
+    monkeypatch.setattr(sys, "argv", ["learn.py", "--model", "original", *flags])
+    monkeypatch.setattr(learn.os, "makedirs", refuse_to_run)
+    with pytest.raises(SystemExit):
+        learn.main()
+
+
+@pytest.mark.parametrize("recipe, attr, flags", [
+    ("ours", dict(mlp_hidden=64), ["--model", "ours", "--width", "64", "--mlp-hidden", "64"]),
+    ("ours", dict(mlp_hidden=0), ["--model", "ours", "--width", "64", "--mlp-hidden", "0"]),
+    ("ours", dict(heads=0), ["--model", "ours", "--width", "64", "--heads", "0"]),
+    ("ours", dict(heads=3), ["--model", "ours", "--width", "64", "--heads", "3"]),
+    ("ours", dict(heads=64), ["--model", "ours", "--width", "64", "--heads", "64"]),
+    ("ours", dict(pair_signs=True), ["--model", "ours", "--width", "64", "--pair-signs"]),
+    ("ours", dict(stem=True), ["--model", "ours", "--width", "64", "--stem"]),
+    ("hybrid-pairs", dict(mlp_hidden=0), ["--model", "hybrid-pairs", "--width", "64", "--mlp-hidden", "0"]),
+    ("hybrid-pairs", dict(heads=0), ["--model", "hybrid-pairs", "--width", "64", "--heads", "0"]),
+    ("hybrid-pairs", dict(heads=5), ["--model", "hybrid-pairs", "--width", "64", "--heads", "5"]),
+    ("hybrid-pairs", dict(heads=16), ["--model", "hybrid-pairs", "--width", "64", "--heads", "16"]),
+    ("hybrid-pairs", dict(stem=True, mlp_blocks=4),
+     ["--model", "hybrid-pairs", "--width", "64", "--stem", "--mlp-blocks", "4"]),
+    ("hybrid-pairs", dict(stem=True, layers=1),
+     ["--model", "hybrid-pairs", "--width", "64", "--layers", "1", "--stem"]),
+])
+def test_invalid_architecture_flags_are_rejected_by_build_and_main(recipe, attr, flags, monkeypatch):
+    import learn
+    base = dict(width=64, layers=4, window_pattern=None, long_window=0, ngram_orders=[], ngram_rows=0, ngram_width=0,
+                match_table=0, state_heads=0, state_keys=256, state_dims=16)
+    with pytest.raises(ValueError):
+        build(recipe, 512, argparse.Namespace(**{**base, **attr}))
+    monkeypatch.setattr(sys, "argv", ["learn.py", *flags])
+    monkeypatch.setattr(learn.os, "makedirs", refuse_to_run)
+    with pytest.raises(SystemExit):
+        learn.main()
+
+
+@pytest.mark.parametrize("shared", [True, False], ids=["averaged", "cooled"])
+def test_save_and_load_scored_round_trip_with_stem_pair_signs_and_xsa(tmp_path, shared, monkeypatch):
+    import types
+
+    import score
+    torch.manual_seed(0)
+    model = GPT(GPTConfig(sequence_len=64, vocab_size=64, n_layer=4, n_embd=32, attention_dim=24, mixers="MAMA",
+                          mlp="swiglu", mlp_hidden=16, conv_hidden=16, shared_decays=True, pair_buckets=(61, 67),
+                          short_window=8, train_length=16, head_group=16,
+                          exclusive_attention=True, pair_signs=True, stem=True))
+    model.init_weights()
+    with torch.no_grad():
+        model.pairs.weight.normal_()
+        for table in model.stem_embeds.values():
+            table.weight.normal_()
+        for block in model.transformer.h:
+            block.attn.c_proj.weight.normal_(0, 0.1)
+            block.mlp.c_proj.weight.normal_(0, 0.1)
+            if getattr(block.attn, "exclusive_shares", None) is not None:
+                block.attn.exclusive_shares.normal_(0, 0.3)
+    torch.save(dict(model=model.state_dict(), part_states={}), tmp_path / "checkpoint.pt")
+    with torch.no_grad():
+        for parameter in model.dense_parameters():
+            parameter.add_(0.25)
+        if not shared:
+            model.pairs.weight.add_(0.5)
+            for table in model.stem_embeds.values():
+                table.weight.add_(0.5)
+    save_scored(tmp_path, model, [], Gate(32, []), shared=shared, kind="hybrid-pairs", hours=1.0, cooldown=0.0)
+    raw = torch.load(tmp_path / "scored.pt", weights_only=False)
+    assert "pair_sign_table" not in raw["model"]
+    if shared:
+        assert not any(name.startswith(("stem_embeds.", "pairs.")) for name in raw["model"])
+    else:
+        assert "stem_embeds.0.weight" in raw["model"] and "pairs.weight" in raw["model"]
+
+    saved = load_scored(tmp_path)
+    assert saved["model"].keys() == model.state_dict().keys()
+    assert all(torch.equal(saved["model"][name], value) for name, value in model.state_dict().items())
+
+    monkeypatch.setattr(score.Tokenizer, "load", lambda path: types.SimpleNamespace(vocab=64, bos=0))
+    _, loaded, _, _, _ = score.load_point(tmp_path)
+    x = torch.randint(0, 64, (1, 24))
+    assert torch.allclose(loaded(x), model(x), atol=1e-6)
+
+
+def test_spread_matches_sequential_gradients_with_stem_pair_signs_and_xsa():
+    torch.manual_seed(0)
+    model = GPT(GPTConfig(sequence_len=64, vocab_size=64, n_layer=4, n_embd=32, attention_dim=24, mixers="MAMA",
+                          mlp="swiglu", mlp_hidden=16, conv_hidden=16, shared_decays=True, pair_buckets=(61, 67),
+                          short_window=8, train_length=16, head_group=16,
+                          exclusive_attention=True, pair_signs=True, stem=True))
+    model.init_weights()
+    with torch.no_grad():
+        # Move zero-initialized projections away from zero so stem_embeds and exclusive_shares get non-zero gradients.
+        for block in model.transformer.h:
+            block.attn.c_proj.weight.normal_(0, 0.1)
+            block.mlp.c_proj.weight.normal_(0, 0.1)
+            if getattr(block.attn, "exclusive_shares", None) is not None:
+                block.attn.exclusive_shares.normal_(0, 0.3)
+        for table in model.stem_embeds.values():
+            table.weight.normal_(0, 0.2)
+    microbatches = [(torch.randint(64, (2, 16)), torch.randint(64, (2, 16))) for _ in range(3)]
+    in_turn = 0.0
+    for x, y in microbatches:
+        loss = model(x, y) / len(microbatches)
+        loss.backward()
+        in_turn += loss.item()
+    expected = {name: weight.grad.to_dense().clone() for name, weight in model.named_parameters()
+                if weight.grad is not None}
+    model.zero_grad(set_to_none=True)
+    threads = torch.get_num_threads()
+    with ThreadPoolExecutor(3) as pool:
+        total = spread(model, microbatches, pool, 1)
+    torch.set_num_threads(threads)
+    gradients = {name: weight.grad.to_dense() for name, weight in model.named_parameters() if weight.grad is not None}
+    assert total == pytest.approx(in_turn) and gradients.keys() == expected.keys()
+    for required in ("pairs.weight", "stem_embeds.0.weight", "stem_embeds.2.weight",
+                     "transformer.h.1.attn.exclusive_shares", "transformer.h.3.attn.exclusive_shares"):
+        assert required in gradients and gradients[required].abs().max().item() > 0
+    assert all(torch.allclose(gradients[name], expected[name], atol=1e-6) for name in expected)
+

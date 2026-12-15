@@ -138,6 +138,9 @@ class GPTConfig:
     spelling_trigrams: int = 0     # rows of a table of byte trigrams whose mean over a token's spelling joins its
                                    # embedding (93f2b44; 0: none)
     output_spelling: bool = False  # the head's groups hold the tokens in the order of their bytes (d97bc55)
+    exclusive_attention: bool = False  # Gated XSA: subtract a learned per-head share of projection along own value
+    pair_signs: bool = False           # multiply pair-table embeddings by deterministic +/-1 per-pair sign vectors
+    stem: bool = False                 # STEM FFN: replace up-projection on alternating layers with sparse token tables
 
 
 class _RMSNormFn(torch.autograd.Function):
@@ -371,6 +374,24 @@ def pair_rows(idx, buckets, pad):
     return torch.stack([hashed.remainder(rows) + start for rows, start in zip(buckets, starts)], dim=-1)
 
 
+SIGN_ROWS = 8192
+
+
+def sign_table(width, rows=SIGN_ROWS):
+    """Deterministic +/-1 float32 sign table of shape (rows, width), generated purely via _hash32."""
+    idx = torch.arange(rows * width, dtype=torch.int64)
+    bits = _hash32(idx ^ 0x9E3779B1) & 1
+    return (2 * bits - 1).to(torch.float32).view(rows, width)
+
+
+def pair_sign_rows(idx, pad, rows=SIGN_ROWS):
+    """Sign-table row indices (B, T) for each adjacent token pair, hashed independently of pair_rows."""
+    prev = F.pad(idx, (1, 0), value=pad)[:, :-1].to(torch.int64)
+    curr = idx.to(torch.int64)
+    mixed = ((prev * 2_654_435_761) ^ (curr * 2_246_822_519) ^ 0x9E3779B1) & 0xFFFFFFFF
+    return (_hash32(mixed) % rows).to(torch.long)
+
+
 MATCH_LENGTHS = 8  # a match table's rows for each token: one for each range of lengths of the repeat
 
 
@@ -403,6 +424,11 @@ def suggestion_rows(predicted, length, share):
 def has_ve(layer_idx, n_layer):
     """Whether a layer has value embeddings (alternating, the last always included)."""
     return layer_idx % 2 == (n_layer - 1) % 2
+
+
+def has_stem(layer_idx, n_layer):
+    """Whether a layer has a STEM FFN table (alternating layers complementary to value embeddings)."""
+    return not has_ve(layer_idx, n_layer)
 
 
 def apply_rotary_emb(x, cos, sin):
@@ -535,7 +561,17 @@ class CausalSelfAttention(nn.Module):
         # each channel's weights for its position and the two before it, at first the position alone
         self.qkv_temporal = (nn.Parameter(torch.empty(3, (self.n_head + 2 * self.n_kv_head) * self.head_dim))
                              if config.attention_local else None)
+        self.exclusive_shares = nn.Parameter(torch.zeros(self.n_head)) if config.exclusive_attention else None
         self.output_norm = config.attention_norm
+
+    def _apply_exclusive(self, y, v):
+        if self.exclusive_shares is None:
+            return y
+        own = v.repeat_interleave(self.n_head // self.n_kv_head, dim=2) if self.n_kv_head != self.n_head else v
+        own = own.to(y.dtype)
+        share = torch.tanh(self.exclusive_shares).to(y.dtype).view(1, 1, self.n_head, 1)
+        along = (y * own).sum(-1, keepdim=True) / own.square().sum(-1, keepdim=True).clamp_min(1e-8)
+        return y - share * along * own
 
     def forward(self, x, ve, cos_sin, window):
         B, T, C = x.size()
@@ -551,6 +587,7 @@ class CausalSelfAttention(nn.Module):
         cos, sin = cos_sin
         q, k = rope_rms_norm(q, cos, sin), rope_rms_norm(k, cos, sin)
         y = attention(q, k, v, window, self.chunk_above)
+        y = self._apply_exclusive(y, v)
         if self.output_norm:
             y = norm(y)
         return self.c_proj(y.contiguous().view(B, T, -1))
@@ -628,25 +665,32 @@ class CausalSelfAttention(nn.Module):
         start = max(0, end - cap)
         y = F.scaled_dot_product_attention(q.transpose(1, 2), k_buf[:, :, start:end], v_buf[:, :, start:end],
                                            enable_gqa=self.n_kv_head != self.n_head).transpose(1, 2)
+        y = self._apply_exclusive(y, v)
         if self.output_norm:
             y = norm(y)
         return self.c_proj(y.reshape(1, 1, -1))
 
 
 class MLP(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, stem=False):
         super().__init__()
         self.gated = config.mlp == "swiglu"
+        self.stem = stem
         hidden = (config.mlp_hidden or config.n_embd) if self.gated else config.mlp_ratio * config.n_embd
-        self.c_fc = nn.Linear(config.n_embd, 2 * hidden if self.gated else hidden, bias=False)
+        self.c_fc = nn.Linear(config.n_embd, hidden if (not self.gated or self.stem) else 2 * hidden, bias=False)
         self.c_proj = nn.Linear(hidden, config.n_embd, bias=False)
         self.hidden_norm = config.mlp_norm and self.gated
         # each channel's share of the position before, at first none
         self.time_mix = nn.Parameter(torch.empty(config.n_embd)) if config.mlp_shift else None
 
-    def forward(self, x, idx=None, previous=None):
+    def forward(self, x, idx=None, previous=None, stem=None):
         if self.time_mix is not None:
             x = mix_previous(x, self.time_mix, previous)
+        if self.stem:
+            if stem is None:
+                raise ValueError("stem MLP requires stem embeddings")
+            h = F.silu(self.c_fc(x)) * (1 + stem.to(x.dtype))
+            return self.c_proj(norm(h) if self.hidden_norm else h)
         if self.gated:
             fc = self.c_fc(x)
             if self.hidden_norm:
@@ -695,7 +739,7 @@ class HashedMLP(nn.Module):
         return torch.stack([g * per + _hash32(idx ^ (0x9E3779B1 * (self.layer * self.active + g + 1) & 0xFFFFFFFF))
                             % per for g in range(self.active)], dim=-1)
 
-    def forward(self, x, idx, previous=None):
+    def forward(self, x, idx, previous=None, stem=None):
         if self.time_mix is not None:  # along the rows as they are, before their tokens are grouped by block
             x = mix_previous(x, self.time_mix, previous)
         flat = x.reshape(-1, x.size(-1))
@@ -863,15 +907,15 @@ class DynamicTanh(nn.Module):
 def small_block_weight(name):
     """Whether a weight of the blocks (its name within transformer.h) learns by Adam with the per-layer scalars rather
     than by Muon: the convolutions' decay rates, and the findings' channel weights and branch maps."""
-    return name.endswith(("decay_logits", "forget_bias", "qkv_temporal", "time_mix")) or ".mixer_norm." in name \
-        or ".mlp_norm." in name
+    return name.endswith(("decay_logits", "forget_bias", "qkv_temporal", "time_mix", "exclusive_shares")) \
+        or ".mixer_norm." in name or ".mlp_norm." in name
 
 
 # the weights with sparse gradients that learn by RowAdagrad
 TABLES = ("ngrams.", "match_rows.", "state_tables.rows.", "suggested.")
-# every weight with sparse gradients: those, and the tables of token pairs and the memory's rows, which learn by
-# Adam in the optimizer
-SPARSE = (*TABLES, "pairs.", "memory.values.")
+# every weight with sparse gradients: those, and the tables of token pairs, memory rows and STEM tables, which learn
+# by Adam in the optimizer
+SPARSE = (*TABLES, "pairs.", "memory.values.", "stem_embeds.")
 
 
 class ProductKeyMemory(nn.Module):
@@ -1071,16 +1115,17 @@ class Block(nn.Module):
         mixer = config.mixers[layer_idx % len(config.mixers)].upper()
         self.attn = {"A": CausalSelfAttention, "C": CausalGatedConv, "M": GatedMemory}[mixer](
             *((config,) if mixer == "A" else (config, layer_idx)))
-        self.mlp = HashedMLP(config, layer_idx) if config.mlp_blocks else MLP(config)
+        use_stem = config.stem and has_stem(layer_idx, config.n_layer)
+        self.mlp = HashedMLP(config, layer_idx) if config.mlp_blocks else MLP(config, stem=use_stem)
         self.mixer_norm = DynamicTanh(config.n_embd) if config.branch_tanh else None
         self.mlp_norm = DynamicTanh(config.n_embd) if config.branch_tanh else None
 
-    def forward(self, x, ve, cos_sin, window, idx):
+    def forward(self, x, ve, cos_sin, window, idx, stem=None):
         """The block's output for x (B, T, C) at the positions of the tokens idx (B, T)."""
         x = x + self.attn(self.mixer_norm(x) if self.mixer_norm else norm(x), ve, cos_sin, window)
-        return x + self.mlp(self.mlp_norm(x) if self.mlp_norm else norm(x), idx)
+        return x + self.mlp(self.mlp_norm(x) if self.mlp_norm else norm(x), idx, stem=stem)
 
-    def step(self, x, ve, cos_sin, window, cache, idx):
+    def step(self, x, ve, cos_sin, window, cache, idx, stem=None):
         """forward at a row's next position, x (1, 1, C), with what the earlier positions left in `cache`."""
         read = self.mixer_norm(x) if self.mixer_norm else norm(x)
         if isinstance(self.attn, CausalSelfAttention):
@@ -1091,7 +1136,7 @@ class Block(nn.Module):
         previous = cache.get("mlp_input")
         if self.mlp.time_mix is not None:
             cache["mlp_input"] = read
-        return x + self.mlp(read, idx, previous)
+        return x + self.mlp(read, idx, previous, stem=stem)
 
 
 class _ScalarPReLUFn(torch.autograd.Function):
@@ -1262,6 +1307,22 @@ class GPT(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.config = config
+        if config.n_head < 1 or config.n_kv_head < 1 or config.n_head % config.n_kv_head:
+            raise ValueError(
+                f"n_head ({config.n_head}) and n_kv_head ({config.n_kv_head}) must be >= 1 "
+                "with n_head divisible by n_kv_head"
+            )
+        attn_dim = config.attention_dim or config.n_embd
+        if attn_dim < 2 or attn_dim % config.n_head or (attn_dim // config.n_head) % 2:
+            raise ValueError(
+                f"attention dimension ({attn_dim}) must be divisible by n_head ({config.n_head}) "
+                "with an even head_dim >= 2"
+            )
+        if config.stem:
+            if config.mlp != "swiglu" or config.mlp_blocks:
+                raise ValueError("stem requires dense swiglu MLPs (mlp='swiglu' and mlp_blocks=0)")
+            if config.n_layer < 2:
+                raise ValueError("stem requires at least 2 layers")
         long_window = min(config.sequence_len, config.long_window or config.sequence_len)
         short_window = min(config.sequence_len, config.short_window)
         pattern = config.window_pattern.upper()
@@ -1280,6 +1341,12 @@ class GPT(nn.Module):
             raise ValueError(f"{len(config.pair_buckets)} tables of token pairs do not divide {config.n_embd}")
         self.pairs = (nn.Embedding(sum(config.pair_buckets), config.n_embd // len(config.pair_buckets), sparse=True)
                       if config.pair_buckets else None)
+        if config.pair_signs and not config.pair_buckets:
+            raise ValueError("pair_signs=True requires pair_buckets")
+        if config.pair_signs:
+            self.register_buffer("pair_sign_table", sign_table(config.n_embd), persistent=False)
+        else:
+            self.pair_sign_table = None
         # The token that each token is spelled as, for the pair tables (each its own until configure sets them), and
         # a table of byte trigrams whose mean over each token's spelling is added to its embedding: both made from
         # the tokenizer's vocabulary (configure), and saved with the weights.
@@ -1384,6 +1451,11 @@ class GPT(nn.Module):
         self.value_embeds = nn.ModuleDict({str(i): nn.Embedding(config.vocab_size,
                                                                 self.transformer.h[i].attn.c_v.out_features)
                                            for i in range(config.n_layer) if has_ve(i, config.n_layer)})
+        stem_hidden = config.mlp_hidden or config.n_embd
+        self.stem_embeds = nn.ModuleDict({
+            str(i): nn.Embedding(config.vocab_size, stem_hidden, sparse=True)
+            for i in range(config.n_layer) if config.stem and has_stem(i, config.n_layer)
+        })
         self.rotary_seq_len = config.sequence_len * 10
         cos, sin = self._rotary(self.rotary_seq_len, self.head_dim)
         self.register_buffer("cos", cos, persistent=False)
@@ -1419,6 +1491,8 @@ class GPT(nn.Module):
             if getattr(mixer, "qkv_temporal", None) is not None:
                 mixer.qkv_temporal.zero_()
                 mixer.qkv_temporal[0].fill_(1.0)
+            if getattr(mixer, "exclusive_shares", None) is not None:
+                mixer.exclusive_shares.zero_()
             if block.mlp.time_mix is not None:
                 block.mlp.time_mix.zero_()
             for branch in (block.mixer_norm, block.mlp_norm):
@@ -1460,6 +1534,8 @@ class GPT(nn.Module):
         self.x0_lambdas.fill_(0.1)
         for ve in self.value_embeds.values():
             torch.nn.init.uniform_(ve.weight, -s, s)
+        for table in self.stem_embeds.values():
+            torch.nn.init.zeros_(table.weight)
         if self.exit_router is not None:  # logits about one wide, and the bias where exit_share of them are above zero
             torch.nn.init.uniform_(self.exit_router.weight, -s, s)
             self.exit_bias.fill_(float(torch.special.ndtri(torch.tensor(self.config.exit_share, dtype=torch.float64))))
@@ -1473,6 +1549,7 @@ class GPT(nn.Module):
     def estimate_flops(self, sequence_len):
         """Estimated FLOPs per token (forward and backward), counting the head's two active parts."""
         excluded = (self.transformer.wte.weight.numel() + sum(ve.weight.numel() for ve in self.value_embeds.values())
+                    + sum(table.weight.numel() for table in self.stem_embeds.values())
                     + sum(table.weight.numel() for table in self.ngrams)
                     + (self.pairs.weight.numel() if self.pairs is not None else 0)
                     + (self.spelling.weight.numel() if self.spelling is not None else 0)
@@ -1543,6 +1620,8 @@ class GPT(nn.Module):
               if self.pairs is not None else []),
             *([dict(adam, kind="sparse_adam", params=[self.memory.values.weight], lr=embedding_lr * scale)]
               if self.memory is not None else []),
+            *([dict(adam, kind="sparse_adam", params=[table.weight for table in self.stem_embeds.values()],
+                    lr=embedding_lr * scale)] if self.stem_embeds else []),
             dict(adam, params=list(self.value_embeds.parameters()), lr=embedding_lr * scale),
             dict(adam, params=[self.resid_lambdas] + decays, lr=scalar_lr * 0.01),
             dict(adam, params=[self.x0_lambdas]
@@ -1570,7 +1649,7 @@ class GPT(nn.Module):
                                momentum=0.95, ns_steps=5, beta2=muon_beta2, weight_decay=weight_decay,
                                equilibrate=equilibrate))
         assert sum(len(group["params"]) for group in groups) == \
-            len(self.dense_parameters()) + (self.pairs is not None) + (self.memory is not None)
+            len(self.dense_parameters()) + (self.pairs is not None) + (self.memory is not None) + len(self.stem_embeds)
         optimizer = MuonAdamW(groups)
         for group in optimizer.param_groups:
             group["initial_lr"] = group["lr"]
@@ -1653,7 +1732,11 @@ class GPT(nn.Module):
         if self.pairs is not None:
             read = self.pair_ids[pairs_of] if self.config.spelling_groups else pairs_of
             rows = pair_rows(read, self.config.pair_buckets, self.config.vocab_size)[:, -idx.size(1):]
-            x = x + self.pairs(rows).flatten(-2)
+            pair_features = self.pairs(rows).flatten(-2)
+            if self.pair_sign_table is not None:
+                sign_idx = pair_sign_rows(read, self.config.vocab_size)[:, -idx.size(1):]
+                pair_features = pair_features * self.pair_sign_table[sign_idx].to(pair_features.dtype)
+            x = x + pair_features
         if self.spelling is not None:
             x = x + self._spelling_embed(idx)
         if self.syntax_embed is not None:
@@ -1765,7 +1848,8 @@ class GPT(nn.Module):
             if ic_hint is not None and i == mid:
                 x = x + self.in_context_resid_gates[1] * ic_hint
             ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
-            x = block(x, ve, cos_sin, self.windows[i], idx)
+            stem = self.stem_embeds[str(i)](idx) if str(i) in self.stem_embeds else None
+            x = block(x, ve, cos_sin, self.windows[i], idx, stem=stem)
             if self.memory is not None and i == self.config.memory_layer:
                 x = x + self.memory(norm(x))
         if self.config.exit_layer:
@@ -1822,7 +1906,9 @@ class GPT(nn.Module):
                 if deep_ic_hint is not None and i == mid and loop == 0:
                     h = h + self.in_context_resid_gates[1] * deep_ic_hint
                 ve = self.value_embeds[str(i)](deep_idx).masked_fill(pad, 0.0) if str(i) in self.value_embeds else None
-                h = self.transformer.h[i](h, ve, cos_sin, self.windows[i], deep_idx)
+                stem = (self.stem_embeds[str(i)](deep_idx).masked_fill(pad, 0.0)
+                        if str(i) in self.stem_embeds else None)
+                h = self.transformer.h[i](h, ve, cos_sin, self.windows[i], deep_idx, stem=stem)
         out = h
         if logits is not None:  # h as it is, but the router learns how going on moved the loss
             gate = torch.sigmoid(logits[rows, order])[..., None]
@@ -2023,7 +2109,8 @@ class GPT(nn.Module):
             if ic_hint is not None and i == mid:
                 x = x + self.in_context_resid_gates[1] * ic_hint
             ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
-            x = block.step(x, ve, cos_sin, self.windows[i], layers[i], idx)
+            stem = self.stem_embeds[str(i)](idx) if str(i) in self.stem_embeds else None
+            x = block.step(x, ve, cos_sin, self.windows[i], layers[i], idx, stem=stem)
         if self.config.exit_layer and (self.exit_router is None or (self.exit_scores(x) + self.exit_bias)[0, 0] > 0):
             # the next position of the row of the tokens that went on, one set of caches for each time through
             at = cache.get("deep_position", 0)
@@ -2041,7 +2128,9 @@ class GPT(nn.Module):
                     if ic_hint is not None and i == mid and caches is loops[0]:
                         h = h + self.in_context_resid_gates[1] * ic_hint
                     ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
-                    h = self.transformer.h[i].step(h, ve, deep_cos_sin, self.windows[i], caches[i - shallow], idx)
+                    stem = self.stem_embeds[str(i)](idx) if str(i) in self.stem_embeds else None
+                    h = self.transformer.h[i].step(h, ve, deep_cos_sin, self.windows[i], caches[i - shallow], idx,
+                                                   stem=stem)
             x = h
             cache["deep_position"] = at + 1
         if hint is not None:

@@ -2,8 +2,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from gpt import (GPT, MLP, CausalGatedConv, GatedState, GPTConfig, HashedMLP, ProductKeyMemory, current_names,
-                 muon_step_fused, norm, pair_rows)
+from gpt import (GPT, MLP, CausalGatedConv, CausalSelfAttention, GatedState, GPTConfig, HashedMLP, ProductKeyMemory,
+                 SIGN_ROWS, current_names, has_stem, has_ve, muon_step_fused, norm, pair_rows, pair_sign_rows,
+                 sign_table)
 
 HYBRID = dict(n_layer=4, attention_dim=24, mixers="CACA", mlp="swiglu")
 PAIRS = dict(HYBRID, mlp_hidden=16, conv_hidden=16, shared_decays=True, pair_buckets=(61, 67))
@@ -18,6 +19,11 @@ HASHED = dict(LAYERS, mlp_blocks=16, mlp_active=2)
 # hybrid-pairs as learn.py builds it (its layer findings and gated states), whose tokens may leave after two of its
 # four blocks, the others reading the last two twice (learn.py's --exit-layer 2 --deep-loops 2)
 EXITS = dict(LAYERS, mixers="MAMA", exit_layer=2, deep_loops=2)
+XSA = dict(LAYERS, exclusive_attention=True)
+PAIR_SIGNS = dict(LAYERS, pair_signs=True)
+STEM = dict(LAYERS, stem=True)
+ALL_NEW = dict(LAYERS, exclusive_attention=True, pair_signs=True, stem=True)
+EXITS_NEW = dict(EXITS, exclusive_attention=True, pair_signs=True, stem=True)
 
 
 def tiny(**changes):
@@ -34,15 +40,20 @@ def tiny(**changes):
                 block.attn.temporal.normal_(0, 0.5)
         if model.pairs is not None:
             model.pairs.weight.normal_(0, 0.5)
+        for table in model.stem_embeds.values():
+            table.weight.normal_(0, 0.5)
         for name, parameter in model.named_parameters():  # the findings' small weights away from where they start
-            if name.endswith(("qkv_temporal", "time_mix", "log_slope", "forget_bias")) or "_norm." in name:
+            if (name.endswith(("qkv_temporal", "time_mix", "log_slope", "forget_bias", "exclusive_shares"))
+                    or "_norm." in name):
                 parameter.add_(torch.randn_like(parameter) * 0.3)
     return model
 
 
-@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, LAYERS, MEMORY, HASHED, EXITS],
+@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, LAYERS, MEMORY, HASHED, EXITS,
+                                     XSA, PAIR_SIGNS, STEM, ALL_NEW, EXITS_NEW],
                          ids=["attention", "hybrid", "hybrid-pairs", "hybrid-pairs-with-layer-findings",
-                              "gated-memory", "hashed-mlps", "exits-and-loops"])
+                              "gated-memory", "hashed-mlps", "exits-and-loops",
+                              "xsa", "pair-signs", "stem", "xsa-pair-signs-stem", "exits-and-loops-with-new"])
 def test_the_head_gives_a_distribution_whose_loss_matches_the_training_loss(changes):
     model = tiny(**changes)
     x = torch.randint(0, 64, (2, 40))
@@ -53,18 +64,22 @@ def test_the_head_gives_a_distribution_whose_loss_matches_the_training_loss(chan
     assert torch.allclose(model(x, y, reduction="none").view(2, 40), picked, atol=1e-5)
 
 
-@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, LAYERS, MEMORY, HASHED, EXITS],
+@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, LAYERS, MEMORY, HASHED, EXITS,
+                                     XSA, PAIR_SIGNS, STEM, ALL_NEW, EXITS_NEW],
                          ids=["attention", "hybrid", "hybrid-pairs", "hybrid-pairs-with-layer-findings",
-                              "gated-memory", "hashed-mlps", "exits-and-loops"])
+                              "gated-memory", "hashed-mlps", "exits-and-loops",
+                              "xsa", "pair-signs", "stem", "xsa-pair-signs-stem", "exits-and-loops-with-new"])
 def test_long_inputs_read_in_chunks_give_the_same_predictions_as_short_ones(changes):
     model = tiny(**changes)
     x = torch.randint(0, 64, (1, 40))
     assert torch.allclose(model(x)[:, :16], model(x[:, :16]), atol=1e-5)
 
 
-@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, LAYERS, MEMORY, HASHED, EXITS],
+@pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, LAYERS, MEMORY, HASHED, EXITS,
+                                     XSA, PAIR_SIGNS, STEM, ALL_NEW, EXITS_NEW],
                          ids=["attention", "hybrid", "hybrid-pairs", "hybrid-pairs-with-layer-findings",
-                              "gated-memory", "hashed-mlps", "exits-and-loops"])
+                              "gated-memory", "hashed-mlps", "exits-and-loops",
+                              "xsa", "pair-signs", "stem", "xsa-pair-signs-stem", "exits-and-loops-with-new"])
 def test_each_prediction_reads_only_the_tokens_before_it(changes):
     model = tiny(**changes)
     x = torch.randint(0, 64, (2, 40))
@@ -200,11 +215,14 @@ def test_a_model_with_a_memory_at_zero_predicts_as_without_and_learns_only_the_r
 
 @pytest.mark.parametrize("changes", [{}, HYBRID, PAIRS, MEMORY, dict(PAIRS, mlp_blocks=16, mlp_active=2, mlp_norm=True),
                                      dict(MEMORY, exit_layer=2, deep_loops=2), EXITS,
-                                     dict(PAIRS, exit_layer=1, exit_share=1.0, deep_loops=3)],
+                                     dict(PAIRS, exit_layer=1, exit_share=1.0, deep_loops=3),
+                                     XSA, PAIR_SIGNS, STEM, ALL_NEW, EXITS_NEW],
                          ids=["attention", "hybrid", "hybrid-pairs", "gated-memory", "hashed-mlps", "exits-and-loops",
-                              "exits-and-loops-with-layer-findings", "loops-alone"])
+                              "exits-and-loops-with-layer-findings", "loops-alone",
+                              "xsa", "pair-signs", "stem", "xsa-pair-signs-stem", "exits-and-loops-with-new"])
 def test_a_model_reading_one_token_at_a_time_predicts_as_it_does_reading_the_row_whole(changes):
     model = tiny(**changes).eval()
+    assert model.steps()
     x = torch.randint(0, 64, (1, 60))  # longer than the windows (8) and the lags of the second layer (56)
     with torch.no_grad():
         whole, hidden = model(x, hidden=True)
@@ -518,3 +536,250 @@ def test_a_model_refuses_exit_settings_that_do_nothing_or_cannot_be(changes):
     with pytest.raises(ValueError):
         GPT(GPTConfig(sequence_len=64, vocab_size=64, n_layer=4, n_embd=32, short_window=8, train_length=16,
                       head_group=16, **changes))
+
+
+@pytest.mark.parametrize("changes", [
+    dict(n_head=0, n_kv_head=1),
+    dict(n_head=2, n_kv_head=0),
+    dict(n_head=4, n_kv_head=3),
+    dict(n_head=3, n_kv_head=3),
+    dict(n_head=32, n_kv_head=32),
+    dict(attention_dim=18, n_head=2, n_kv_head=2),
+    dict(attention_dim=24, n_head=5, n_kv_head=5),
+])
+def test_gpt_rejects_invalid_head_configurations(changes):
+    with pytest.raises(ValueError):
+        GPT(GPTConfig(sequence_len=64, vocab_size=64, n_layer=2, n_embd=32, short_window=8, train_length=16,
+                      head_group=16, **changes))
+
+
+def test_gated_xsa_starts_as_identity_and_preserves_default_rng():
+    base = dict(sequence_len=64, vocab_size=64, n_layer=2, n_embd=32, n_head=4, n_kv_head=4,
+                short_window=8, train_length=16, head_group=16)
+    torch.manual_seed(7)
+    plain = GPT(GPTConfig(**base, exclusive_attention=False))
+    plain.init_weights()
+    rng_plain = torch.get_rng_state()
+
+    torch.manual_seed(7)
+    xsa = GPT(GPTConfig(**base, exclusive_attention=True))
+    xsa.init_weights()
+    rng_xsa = torch.get_rng_state()
+
+    assert not any(name.endswith("exclusive_shares") for name, _ in plain.named_parameters())
+    assert torch.equal(rng_plain, rng_xsa)
+    assert all(torch.equal(block.attn.exclusive_shares, torch.zeros(4)) for block in xsa.transformer.h)
+    with torch.no_grad():
+        for block in plain.transformer.h:
+            block.attn.c_proj.weight.normal_(0, 0.1)
+            block.mlp.c_proj.weight.normal_(0, 0.1)
+    xsa.load_state_dict(plain.state_dict(), strict=False)
+    x = torch.randint(0, 64, (2, 16))
+    assert torch.allclose(plain(x), xsa(x), atol=1e-6)
+
+
+@pytest.mark.parametrize("n_head, n_kv_head", [(4, 4), (4, 2)], ids=["mha", "gqa"])
+def test_gated_xsa_removes_own_value_projection_and_matches_step(n_head, n_kv_head):
+    torch.manual_seed(0)
+    config = GPTConfig(sequence_len=32, vocab_size=64, n_layer=2, n_embd=32, n_head=n_head, n_kv_head=n_kv_head,
+                       short_window=8, train_length=16, head_group=16, exclusive_attention=True)
+    attn = CausalSelfAttention(config)
+    with torch.no_grad():
+        attn.exclusive_shares.fill_(20.0)  # tanh(20) == 1.0: full projection removal
+    y = torch.randn(2, 8, n_head, 8)
+    v = torch.randn(2, 8, n_kv_head, 8)
+    out = attn._apply_exclusive(y, v)
+    own = v.repeat_interleave(n_head // n_kv_head, dim=2) if n_kv_head != n_head else v
+    dot_along_own = (out * own).sum(-1)
+    assert torch.allclose(dot_along_own, torch.zeros_like(dot_along_own), atol=1e-5)
+    proj = ((y * own).sum(-1, keepdim=True) / own.square().sum(-1, keepdim=True)) * own
+    assert torch.allclose(out, y - proj, atol=1e-5)
+
+    model = tiny(n_head=n_head, n_kv_head=n_kv_head, exclusive_attention=True).eval()
+    x = torch.randint(0, 64, (1, 24))
+    with torch.no_grad():
+        whole, hidden = model(x, hidden=True)
+    cache = {}
+    for t in range(24):
+        log_probs, state = model.step(int(x[0, t]), cache)
+        assert torch.allclose(log_probs, whole[0, t], atol=1e-4), t
+        assert torch.allclose(state, hidden[0, t], atol=1e-4), t
+
+
+def test_gated_xsa_trains_with_muon_adamw_and_moves_exclusive_shares():
+    torch.manual_seed(0)
+    model = GPT(GPTConfig(sequence_len=64, vocab_size=64, n_layer=2, n_embd=32, n_head=4, n_kv_head=4,
+                          short_window=8, train_length=16, head_group=16, exclusive_attention=True))
+    model.init_weights()
+    scalar_lr = 0.5
+    optimizer = model.setup_optimizer(unembedding_lr=0.004, embedding_lr=0.3, matrix_lr=0.02, weight_decay=0.0,
+                                      adam_betas=(0.8, 0.95), scalar_lr=scalar_lr)
+    share_params = [block.attn.exclusive_shares for block in model.transformer.h]
+    share_groups = [group for group in optimizer.param_groups
+                    if any(any(p is s for s in share_params) for p in group["params"])]
+    assert len(share_groups) == 1 and share_groups[0]["kind"] == "adamw"
+    assert share_groups[0]["lr"] == pytest.approx(scalar_lr * 0.01)
+
+    x = torch.randint(0, 64, (4, 24))
+    first = model(x[:, :-1], x[:, 1:]).item()
+    for _ in range(20):
+        model(x[:, :-1], x[:, 1:]).backward()
+        optimizer.step()
+        model.zero_grad(set_to_none=True)
+    assert model(x[:, :-1], x[:, 1:]).item() < first - 0.3
+    assert all(p.detach().abs().max().item() > 0 for p in share_params)
+
+
+def test_pair_sign_table_is_deterministic_rng_free_and_not_saved_in_state_dict():
+    torch.manual_seed(123)
+    rng_before = torch.get_rng_state()
+    table1 = sign_table(32)
+    assert torch.equal(torch.get_rng_state(), rng_before)
+    assert table1.shape == (SIGN_ROWS, 32) and table1.dtype == torch.float32
+    assert set(table1.unique().tolist()) == {-1.0, 1.0}
+
+    torch.manual_seed(999)
+    table2 = sign_table(32)
+    assert torch.equal(table1, table2)
+
+    base = dict(sequence_len=64, vocab_size=64, n_embd=32, short_window=8, train_length=16, head_group=16, **PAIRS)
+    torch.manual_seed(42)
+    plain = GPT(GPTConfig(**base, pair_signs=False))
+    rng_plain = torch.get_rng_state()
+    torch.manual_seed(42)
+    signed = GPT(GPTConfig(**base, pair_signs=True))
+    rng_signed = torch.get_rng_state()
+    assert torch.equal(rng_plain, rng_signed)
+    assert signed.pair_sign_table is not None
+    assert "pair_sign_table" not in signed.state_dict()
+
+
+def test_pair_sign_rows_hashes_independently_of_pair_rows_and_respects_spelling_groups():
+    # Collect pairs that collide in pair_rows with a tiny bucket count and confirm sign rows separate them.
+    seq = torch.arange(1, 40).unsqueeze(0)
+    buckets = pair_rows(seq, (7,), 64)[0, :, 0]
+    signs = pair_sign_rows(seq, 64)[0]
+    colliding = [signs[buckets == b].unique().numel() for b in range(7) if (buckets == b).sum() >= 3]
+    assert colliding and all(count > 1 for count in colliding)
+
+    # With spelling_groups=True, tokens sharing pair_ids read identical pair_sign_rows in both forward() and step().
+    model = tiny(**PAIRS, pair_signs=True, spelling_groups=True).eval()
+    with torch.no_grad():
+        model.pair_ids[2] = model.pair_ids[1]
+    x = torch.randint(0, 64, (1, 24))
+    with torch.no_grad():
+        whole, hidden = model(x, hidden=True)
+    cache = {}
+    for t in range(24):
+        log_probs, state = model.step(int(x[0, t]), cache)
+        assert torch.allclose(log_probs, whole[0, t], atol=1e-4), t
+        assert torch.allclose(state, hidden[0, t], atol=1e-4), t
+
+
+def test_pair_signs_requires_pair_buckets_and_learns_with_muon_adamw():
+    with pytest.raises(ValueError, match="pair_buckets"):
+        GPT(GPTConfig(sequence_len=64, vocab_size=64, n_layer=2, n_embd=32, short_window=8, train_length=16,
+                      head_group=16, pair_signs=True))
+
+    torch.manual_seed(0)
+    model = GPT(GPTConfig(sequence_len=64, vocab_size=64, n_embd=32, short_window=8, train_length=16, head_group=16,
+                          **PAIRS, pair_signs=True))
+    model.init_weights()
+    optimizer = model.setup_optimizer(unembedding_lr=0.004, embedding_lr=0.3, matrix_lr=0.02, weight_decay=0.0,
+                                      adam_betas=(0.8, 0.95), scalar_lr=0.5, router_lr_scale=2.0, equilibrate=True)
+    x = torch.tensor([[1, 2, 3, 1, 2, 3, 4, 5]])
+    first = model(x[:, :-1], x[:, 1:]).item()
+    for _ in range(30):
+        model(x[:, :-1], x[:, 1:]).backward()
+        optimizer.step()
+        model.zero_grad(set_to_none=True)
+    assert model(x[:, :-1], x[:, 1:]).item() < first - 0.5
+    used = pair_rows(x[:, :-1], (61, 67), 64).unique()
+    changed = model.pairs.weight.detach().abs().sum(1).nonzero()[:, 0]
+    assert torch.equal(changed, used)
+
+
+@pytest.mark.parametrize("n_layer", [2, 3, 4, 5])
+def test_stem_places_tables_complementary_to_value_embeds_and_halves_c_fc(n_layer):
+    model = GPT(GPTConfig(sequence_len=64, vocab_size=64, n_layer=n_layer, n_embd=32, attention_dim=24,
+                          mixers="CACA", mlp="swiglu", mlp_hidden=16, short_window=8, train_length=16,
+                          head_group=16, stem=True))
+    stem_keys = set(model.stem_embeds.keys())
+    ve_keys = set(model.value_embeds.keys())
+    assert stem_keys.isdisjoint(ve_keys)
+    assert stem_keys | ve_keys == {str(i) for i in range(n_layer)}
+    for i, block in enumerate(model.transformer.h):
+        assert has_stem(i, n_layer) == (not has_ve(i, n_layer))
+        if has_stem(i, n_layer):
+            assert str(i) in model.stem_embeds
+            assert tuple(model.stem_embeds[str(i)].weight.shape) == (64, 16)
+            assert block.mlp.c_fc.out_features == 16
+        else:
+            assert str(i) not in model.stem_embeds
+            assert block.mlp.c_fc.out_features == 32
+
+
+def test_stem_zero_init_gradient_flow_and_sparse_adam_row_updates():
+    torch.manual_seed(0)
+    model = GPT(GPTConfig(sequence_len=64, vocab_size=64, n_embd=32, short_window=8, train_length=16, head_group=16,
+                          **PAIRS, stem=True))
+    model.init_weights()
+    assert all(not table.weight.any() for table in model.stem_embeds.values())
+    optimizer = model.setup_optimizer(unembedding_lr=0.004, embedding_lr=0.3, matrix_lr=0.02, weight_decay=0.0,
+                                      adam_betas=(0.8, 0.95), scalar_lr=0.5, router_lr_scale=2.0, equilibrate=True)
+    x = torch.tensor([[1, 2, 3, 4, 1, 2, 3, 5]])
+
+    # Step 1: c_proj starts at zero, so 1 + stem == 1 gives c_proj non-zero grad while stem_embeds stays at zero.
+    first = model(x[:, :-1], x[:, 1:]).item()
+    model(x[:, :-1], x[:, 1:]).backward()
+    for key, table in model.stem_embeds.items():
+        block = model.transformer.h[int(key)]
+        assert block.mlp.c_proj.weight.grad.abs().max().item() > 0
+        assert table.weight.grad.is_sparse
+        assert table.weight.grad.coalesce().values().abs().max().item() == 0.0
+    optimizer.step()
+    model.zero_grad(set_to_none=True)
+    assert all(not table.weight.any() for table in model.stem_embeds.values())
+
+    # Step 2: after c_proj moves, stem_embeds gets non-zero sparse grad and only touched token rows update.
+    model(x[:, :-1], x[:, 1:]).backward()
+    touched = x[:, :-1].unique()
+    for table in model.stem_embeds.values():
+        assert table.weight.grad.is_sparse
+        assert table.weight.grad.coalesce().values().abs().max().item() > 0.0
+    optimizer.step()
+    model.zero_grad(set_to_none=True)
+    for table in model.stem_embeds.values():
+        changed = table.weight.detach().abs().sum(1).nonzero()[:, 0]
+        assert torch.equal(changed, touched)
+
+    for _ in range(25):
+        model(x[:, :-1], x[:, 1:]).backward()
+        optimizer.step()
+        model.zero_grad(set_to_none=True)
+    assert model(x[:, :-1], x[:, 1:]).item() < first - 0.5
+
+
+def test_stem_estimate_flops_excludes_tables_and_reflects_halved_c_fc():
+    base = dict(sequence_len=64, vocab_size=64, n_embd=32, short_window=8, train_length=16, head_group=16, **PAIRS)
+    plain = GPT(GPTConfig(**base, stem=False))
+    stemmed = GPT(GPTConfig(**base, stem=True))
+    stem_layers = sum(has_stem(i, PAIRS["n_layer"]) for i in range(PAIRS["n_layer"]))
+    assert plain.estimate_flops(16) - stemmed.estimate_flops(16) == 6 * stem_layers * 32 * PAIRS["mlp_hidden"]
+
+
+@pytest.mark.parametrize("changes", [
+    dict(n_layer=4, mlp="relu2", stem=True),
+    dict(n_layer=4, mlp="swiglu", mlp_hidden=16, mlp_blocks=4, stem=True),
+    dict(n_layer=1, mlp="swiglu", mlp_hidden=16, stem=True),
+])
+def test_stem_rejects_invalid_configurations(changes):
+    with pytest.raises(ValueError, match="stem"):
+        GPT(GPTConfig(sequence_len=64, vocab_size=64, n_embd=32, short_window=8, train_length=16,
+                      head_group=16, **changes))
+
+
+def test_stem_mlp_requires_stem_embeddings():
+    mlp = MLP(GPTConfig(n_embd=16, mlp="swiglu", mlp_hidden=8), stem=True)
+    with pytest.raises(ValueError, match="stem"):
+        mlp(torch.randn(1, 4, 16))

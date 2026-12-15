@@ -462,17 +462,30 @@ def build(name, vocab, args, bos=0):
     raw_ic_max_weight = getattr(args, "in_context_max_weight", None)
     in_context_order = DEFAULT_MAX_ORDER if raw_ic_order is None else raw_ic_order
     in_context_max_weight = DEFAULT_MAX_WEIGHT if raw_ic_max_weight is None else raw_ic_max_weight
+    raw_heads = getattr(args, "heads", None)
+    raw_mlp_hidden = getattr(args, "mlp_hidden", None)
+    exclusive_attention = bool(getattr(args, "exclusive_attention", False))
+    pair_signs = bool(getattr(args, "pair_signs", False))
+    stem = bool(getattr(args, "stem", False))
     if name != "original":
         if raw_count_out_max_weight is not None and not count_output:
             raise ValueError("--count-output-max-weight requires --count-output")
         # heads of 128 dimensions of the model's width (or as wide as the recipe says), one head below that
-        heads = max(1, args.width // recipe.get("head_width", 128))
+        heads = max(1, args.width // recipe.get("head_width", 128)) if raw_heads is None else raw_heads
+        if heads < 1:
+            raise ValueError("--heads must be at least 1")
         architecture = recipe.get("architecture", lambda width: {})(args.width)
         for finding in recipe_findings(name, getattr(args, "findings", [])):
             if finding in MODEL_FINDINGS:
                 field, value = MODEL_FINDINGS[finding]
                 architecture[field] = value(architecture.get(field, getattr(GPTConfig, field))) if callable(value) \
                     else value
+        if raw_mlp_hidden is not None:
+            if raw_mlp_hidden < 1:
+                raise ValueError("--mlp-hidden must be at least 1")
+            if architecture.get("mlp", GPTConfig.mlp) != "swiglu":
+                raise ValueError("--mlp-hidden requires a SwiGLU MLP recipe")
+            architecture["mlp_hidden"] = raw_mlp_hidden
         if args.window_pattern:
             architecture.update(window_pattern=args.window_pattern, long_window=args.long_window)
         # windows shorter than a row are attended in chunks of 128 queries above the recipe's row length
@@ -499,7 +512,20 @@ def build(name, vocab, args, bos=0):
                              in_context_order=in_context_order,
                              in_context_bos=bos,
                              in_context_max_weight=in_context_max_weight,
+                             exclusive_attention=exclusive_attention,
+                             pair_signs=pair_signs,
+                             stem=stem,
                              **architecture))
+    if raw_heads is not None:
+        raise ValueError("--heads requires a GPT recipe")
+    if raw_mlp_hidden is not None:
+        raise ValueError("--mlp-hidden requires a GPT recipe")
+    if exclusive_attention:
+        raise ValueError("--exclusive-attention requires a GPT recipe")
+    if pair_signs:
+        raise ValueError("--pair-signs requires a GPT recipe")
+    if stem:
+        raise ValueError("--stem requires a GPT recipe")
     if getattr(args, "mlp_blocks", 0) or getattr(args, "mlp_active", 1) != 1:
         raise ValueError("--mlp-blocks requires a GPT recipe")
     if getattr(args, "code_syntax", False):
@@ -619,6 +645,10 @@ def main():
     parser.add_argument("--depth", type=int, default=8, help="the original model's depth, which sets its width")
     parser.add_argument("--layers", type=int, default=4, help="the line's model's layers")
     parser.add_argument("--width", type=int, default=128, help="the line's model's width")
+    parser.add_argument("--heads", type=int, default=None,
+                        help="number of attention heads (default: width // recipe head_width, at least 1)")
+    parser.add_argument("--mlp-hidden", type=int, default=None,
+                        help="SwiGLU MLP hidden width override (default: recipe's)")
     parser.add_argument("--length", type=int, default=None,
                         help="tokens per training row (default: the recipe's), with as many tokens per update")
     parser.add_argument("--window-pattern", default=None,
@@ -666,6 +696,12 @@ def main():
                              "uses --mlp-active, chosen by hashing the token (gpt.HashedMLP; 0: one dense MLP)")
     parser.add_argument("--mlp-active", type=int, default=1,
                         help="the blocks that each token uses, each the MLP's width divided by this")
+    parser.add_argument("--exclusive-attention", action="store_true",
+                        help="enable Gated XSA (subtract learned per-head projection along own value)")
+    parser.add_argument("--pair-signs", action="store_true",
+                        help="multiply pair-table embeddings by deterministic +/-1 per-pair sign vectors")
+    parser.add_argument("--stem", action="store_true",
+                        help="replace SwiGLU up-projections on alternating layers with sparse STEM token tables")
     parser.add_argument("--exit-layer", type=int, default=0,
                         help="after this many blocks, a router at each position lets the token on through the other "
                              "blocks or has it leave with what it has (gpt.GPT.deep; 0: every token reads every block)")
@@ -749,6 +785,45 @@ def main():
                                               for name, recipe in RECIPES.items() if recipe.get("findings")))
     args = parser.parse_args()
     findings = recipe_findings(args.model, args.findings)
+    if args.model == "original":
+        if args.heads is not None:
+            parser.error("--heads requires a GPT recipe")
+        if args.mlp_hidden is not None:
+            parser.error("--mlp-hidden requires a GPT recipe")
+        if args.exclusive_attention:
+            parser.error("--exclusive-attention requires a GPT recipe")
+        if args.pair_signs:
+            parser.error("--pair-signs requires a GPT recipe")
+        if args.stem:
+            parser.error("--stem requires a GPT recipe")
+    else:
+        arch_recipe = RECIPES[args.model]
+        architecture = arch_recipe.get("architecture", lambda width: {})(args.width)
+        for finding in findings:
+            if finding in MODEL_FINDINGS:
+                field, value = MODEL_FINDINGS[finding]
+                architecture[field] = value(architecture.get(field, getattr(GPTConfig, field))) if callable(value) \
+                    else value
+        heads = max(1, args.width // arch_recipe.get("head_width", 128)) if args.heads is None else args.heads
+        if heads < 1:
+            parser.error("--heads must be at least 1")
+        attn_dim = architecture.get("attention_dim") or args.width
+        if attn_dim < 2 or attn_dim % heads != 0 or (attn_dim // heads) % 2 != 0:
+            parser.error(
+                f"--heads {heads} must divide attention dimension {attn_dim} with an even head_dim >= 2"
+            )
+        if args.mlp_hidden is not None:
+            if args.mlp_hidden < 1:
+                parser.error("--mlp-hidden must be at least 1")
+            if architecture.get("mlp", GPTConfig.mlp) != "swiglu":
+                parser.error("--mlp-hidden requires a SwiGLU MLP recipe")
+        if args.pair_signs and not architecture.get("pair_buckets"):
+            parser.error("--pair-signs requires a recipe with pair_buckets")
+        if args.stem:
+            if architecture.get("mlp", GPTConfig.mlp) != "swiglu" or args.mlp_blocks:
+                parser.error("--stem requires dense SwiGLU MLPs (mlp='swiglu' and --mlp-blocks 0)")
+            if args.layers < 2:
+                parser.error("--stem requires at least 2 layers")
     if args.model == "original" and (args.mlp_blocks or args.mlp_active != 1):
         parser.error("--mlp-blocks requires a GPT recipe")
     if args.code_syntax and args.model == "original":
