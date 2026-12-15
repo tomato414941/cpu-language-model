@@ -1008,3 +1008,91 @@ def test_checkpoint_scored_roundtrip_old_compat_and_write_generation(tmp_path, m
     assert math.isfinite(bpb_zero) and math.isfinite(bpb_mix)
     assert bpb_mix < bpb_zero
 
+
+@pytest.mark.parametrize("table_format", ["flat-v1", "compact-v2"])
+def test_spread_multithreaded_count_table_mmap_parity_with_new_features(tmp_path, table_format):
+    vocab = 64
+    stream = _quantization_overshoot_stream(vocab=vocab, bos=BOS)
+    table_dir = tmp_path / f"count_{table_format}"
+    build_from_tokens(stream, table_dir, vocab=vocab, bos=BOS, floor=4, parts=2, workers=1, format=table_format)
+    table = CountTable(table_dir, mmap=True)
+    assert table.mmap is True
+
+    model = _small_count_output_gpt(
+        table,
+        vocab=vocab,
+        sequence_len=96,
+        train_length=96,
+        n_layer=4,
+        n_head=4,
+        n_kv_head=2,
+        n_embd=32,
+        mlp="swiglu",
+        mlp_hidden=24,
+        mixers="CACA",
+        conv_hidden=16,
+        short_window=32,
+        long_window=96,
+        window_pattern="SL",
+        pair_buckets=(61, 67),
+        pair_signs=True,
+        stem=True,
+        exclusive_attention=True,
+        doc_mask=True,
+        doc_bos=BOS,
+        in_context_cache=True,
+        in_context_order=8,
+        in_context_bos=BOS,
+    )
+    with torch.no_grad():
+        for emb in model.stem_embeds.values():
+            emb.weight.normal_(0, 0.2)
+    model.attention_window = 24
+    model.train()
+
+    # T=72 >= _ATTN_BLOCK(64) so native tiled doc-masked attention, mmap COUNT lookup, and in-context cache run together.
+    gen = torch.Generator().manual_seed(7)
+    pattern = torch.tensor([BOS, 10, 11, 12, 13, 20, 30, 31, BOS, 5, 6, 7, 8, 9, 5, 5, 5], dtype=torch.long)
+    microbatches = []
+    for _ in range(8):
+        seq = torch.randint(1, vocab, (2, 73), generator=gen)
+        seq[:, :len(pattern)] = pattern
+        seq[:, 23] = BOS
+        seq[:, 47] = BOS
+        seq[:, 48 : 48 + len(pattern)] = pattern
+        microbatches.append((seq[:, :-1], seq[:, 1:]))
+
+    seq_loss = 0.0
+    for mx, my in microbatches:
+        loss = model(mx, my) / len(microbatches)
+        loss.backward()
+        seq_loss += loss.item()
+    expected_grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+    model.zero_grad(set_to_none=True)
+
+    prev_threads = torch.get_num_threads()
+    try:
+        with ThreadPoolExecutor(4) as pool:
+            par_loss = spread(model, microbatches, pool, processors=2)
+    finally:
+        torch.set_num_threads(prev_threads)
+
+    got_grads = {name: p.grad for name, p in model.named_parameters() if p.grad is not None}
+    assert par_loss == pytest.approx(seq_loss, abs=1e-6)
+    assert got_grads.keys() == expected_grads.keys()
+    to_dense = lambda t: t.to_dense() if t.is_sparse else t
+    for required in (
+        "count_out_gate.weight",
+        "count_out_gate.bias",
+        "in_context_gate.weight",
+        "pairs.weight",
+        "transformer.h.1.attn.exclusive_shares",
+    ):
+        assert required in got_grads
+        g = to_dense(got_grads[required])
+        assert torch.isfinite(g).all() and g.abs().max().item() > 0.0
+    assert any(name.startswith("stem_embeds.") and to_dense(g).abs().max().item() > 0.0 for name, g in got_grads.items())
+    for name, expected in expected_grads.items():
+        assert torch.allclose(to_dense(got_grads[name]), to_dense(expected), atol=1e-5, rtol=1e-5), name
+
+
