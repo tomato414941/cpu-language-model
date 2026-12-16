@@ -1481,8 +1481,8 @@ def main():
     parser.add_argument("--floor", type=int, default=4, help="minimum occurrences for a history to enter the table")
     parser.add_argument("--parts", type=int, default=16, help="balanced token groups for counting")
     parser.add_argument("--workers", type=int, default=4, help="parallel worker processes")
-    parser.add_argument("--format", choices=(FLAT_FORMAT, COMPACT_FORMAT), default=FLAT_FORMAT,
-                        help="COUNT table storage format to build (default: flat-v1)")
+    parser.add_argument("--format", choices=(FLAT_FORMAT, COMPACT_FORMAT), default=COMPACT_FORMAT,
+                        help="COUNT table storage format to build (default: compact-v2)")
     parser.add_argument("--inventory", action="store_true",
                         help="count all available tokens after skips, including those beyond each quota")
     parser.add_argument("--fill-from-last", action="store_true",

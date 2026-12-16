@@ -54,7 +54,6 @@ import torch
 from count_table import CountTable, DEFAULT_COUNT_OUTPUT_MAX_WEIGHT
 from corpus_index import suggester
 from corpus_index_server import open_corpus_index
-from curation import PRESETS, DocumentFilter
 from gpt import GPT, GPTConfig, SPARSE, TABLES, current_names
 from in_context_cache import DEFAULT_MAX_ORDER, DEFAULT_MAX_WEIGHT, MAX_ORDER
 from evaluation import SELECTION
@@ -567,61 +566,6 @@ def parse_mix(entries):
     return mix_
 
 
-@dataclasses.dataclass(frozen=True)
-class MixSchedule:
-    """Immutable schedule of (progress_threshold, mix_spec) phases across a run."""
-
-    phases: tuple[tuple[float, tuple[tuple[str, int], ...]], ...]
-
-    def __post_init__(self):
-        if not self.phases:
-            raise ValueError("mix schedule must have at least one phase")
-        previous = -math.inf
-        for index, (threshold, mix_spec) in enumerate(self.phases):
-            if not math.isfinite(threshold) or not (0.0 <= threshold < 1.0):
-                raise ValueError("phase thresholds must be finite and in [0.0, 1.0)")
-            if index == 0 and threshold != 0.0:
-                raise ValueError("first mix phase must start at progress 0.0")
-            if threshold <= previous:
-                raise ValueError("phase thresholds must be strictly increasing")
-            if not mix_spec:
-                raise ValueError("each mix phase must list at least one source")
-            for name, weight in mix_spec:
-                if not name or isinstance(weight, bool) or not isinstance(weight, int) or weight < 1:
-                    raise ValueError(f"invalid mix entry: {(name, weight)!r}")
-            previous = threshold
-
-    @classmethod
-    def build(cls, main_mix, final_mix=None, final_mix_share=0.0):
-        main = tuple((name, weight) for name, weight in main_mix)
-        if final_mix is None:
-            if not math.isfinite(final_mix_share) or final_mix_share != 0.0:
-                raise ValueError("--final-mix-share requires --final-mix")
-            return cls(((0.0, main),))
-        if not math.isfinite(final_mix_share) or not (0.0 < final_mix_share < 1.0):
-            raise ValueError("--final-mix-share must be finite and in (0, 1)")
-        final = tuple((name, weight) for name, weight in final_mix)
-        return cls(((0.0, main), (1.0 - final_mix_share, final)))
-
-    def phase_for(self, progress):
-        phase = 0
-        for index, (threshold, _) in enumerate(self.phases):
-            if progress >= threshold:
-                phase = index
-        return phase
-
-    def mix_for(self, phase):
-        return self.phases[phase][1]
-
-    def all_sources(self):
-        seen = []
-        for _, mix_spec in self.phases:
-            for name, _ in mix_spec:
-                if name not in seen:
-                    seen.append(name)
-        return seen
-
-
 def current_commit(root="."):
     """Return the checkout's short git SHA (+ '-dirty' for tracked edits), falling back to a tarball COMMIT stamp."""
     head = subprocess.run(["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
@@ -679,13 +623,6 @@ def main():
                         help="pack training rows with tail-preserving best-fit packing (stream.pack_tails_rows)")
     parser.add_argument("--mix", nargs="+", default=["fineweb-edu:2", "finemath-4plus:1", "common-pile:1"],
                         help="training sources and their weights; fineweb-edu rows are packed best-fit")
-    parser.add_argument("--curate", choices=["off", *sorted(PRESETS)], default="off",
-                        help="per-document CPU quality filtering and bounded-memory deduplication preset")
-    parser.add_argument("--final-mix", nargs="+", default=None,
-                        help="late-stage training sources and weights (SOURCE:WEIGHT), active for --final-mix-share "
-                             "of --decay-over")
-    parser.add_argument("--final-mix-share", type=float, default=0.0,
-                        help="share of --decay-over spent on --final-mix, in (0, 1)")
     parser.add_argument("--hours", type=float, default=None,
                         help="train this many more hours, measure and stop (0: measure where the run stands)")
     parser.add_argument("--until", type=float, default=None, help="train until this many training hours, measure and stop")
@@ -887,8 +824,6 @@ def main():
         parser.error("--decay-over plans the run's own fall; --cooldown cools a copy of a run at its rates")
     if args.decay_over is not None and (not math.isfinite(args.decay_over) or args.decay_over <= 0):
         parser.error("--decay-over must be finite and > 0")
-    if args.final_mix is not None and args.decay_over is None:
-        parser.error("--final-mix requires --decay-over")
     if args.skyladder_start < 0:
         parser.error("--skyladder-start must be >= 0")
     if not math.isfinite(args.skyladder_full) or not (0.0 < args.skyladder_full <= 1.0):
@@ -899,18 +834,11 @@ def main():
         effective_length = args.length or RECIPES[args.model]["length"]
         if args.skyladder_start > effective_length:
             parser.error(f"--skyladder-start ({args.skyladder_start}) must be <= row length ({effective_length})")
-    try:
-        schedule = MixSchedule.build(
-            parse_mix(args.mix),
-            parse_mix(args.final_mix) if args.final_mix is not None else None,
-            args.final_mix_share,
-        )
-    except ValueError as error:
-        parser.error(str(error))
+    mix_spec = parse_mix(args.mix)
     os.makedirs(args.out, exist_ok=True)
     selection = args.selection or os.path.join(args.data, SELECTION)
     olmes_measure.check(selection)  # its name and every file, before hours of training lead to its scoring
-    for name in schedule.all_sources():
+    for name in dict.fromkeys(name for name, _ in mix_spec):
         if not source_paths(args.data, name):
             raise FileNotFoundError(f"source {name!r} has no files under {args.data}")
     named = os.path.basename(os.path.normpath(selection))
@@ -943,7 +871,7 @@ def main():
     gate_optimizer = torch.optim.AdamW(gate.parameters(), lr=args.gate_lr, weight_decay=0.0) if parts else None
     dense = model.dense_parameters()
     average = [parameter.detach().clone() for parameter in dense]
-    state = dict(step=0, seconds=0.0, consumed={}, last_eval=-1.0, curate=args.curate)
+    state = dict(step=0, seconds=0.0, consumed={}, last_eval=-1.0)
     checkpoint = os.path.join(args.out, "checkpoint.pt")
     log = open(os.path.join(args.out, "log.jsonl"), "a")
 
@@ -994,13 +922,6 @@ def main():
 
     if os.path.exists(checkpoint):
         added = load(checkpoint)
-        saved_curate = state.get("curate", "off")
-        if saved_curate != args.curate:
-            log.close()
-            raise RuntimeError(
-                f"checkpoint was trained with --curate {saved_curate!r}, cannot resume with --curate {args.curate!r}"
-            )
-        state["curate"] = args.curate
         print(f"resumed at step {state['step']} after {state['seconds'] / 3600:.2f} h"
               + (f", with new tables {added}" if added else ""), flush=True)
     held = held_weights(model, args.only)
@@ -1035,63 +956,22 @@ def main():
             return 0.0
         return min(1.0, max(0.0, seconds / (args.decay_over * 3600)))
 
-    def open_source(name):
-        if name in loop["streams"]:
-            return
-        doc_filter = DocumentFilter.from_preset(args.curate) if args.curate != "off" else None
-        stream = source(args.data, name, state["consumed"].get(name, 0), keep=doc_filter)
-        if args.pack_tails:
-            loader = pack_tails_rows(stream, tokenizer, batch, length)
-        else:
-            loader = (best_fit_rows if name == "fineweb-edu" else packed_rows)(stream, tokenizer, batch, length)
-        if "interleaved-rows" in findings:
-            loader = interleaved_rows(loader)
-        loop["streams"][name] = stream
-        loop["loaders"][name] = loader
-        if doc_filter is not None:
-            loop["filters"][name] = doc_filter
-
-    def activate_phase(phase, emit=False):
-        phase_mix = schedule.mix_for(phase)
-        active_names = {name for name, _ in phase_mix}
-        previous_batches = loop.pop("batches", None)
-        if hasattr(previous_batches, "close"):
-            previous_batches.close()
-        del previous_batches
-        retired = False
-        for name in list(loop["streams"]):
-            if name not in active_names:
-                retired_stream = loop["streams"].pop(name)
-                retired_loader = loop["loaders"].pop(name)
-                retired_filter = loop["filters"].pop(name, None)
-                state["consumed"][name] = retired_stream.consumed
-                if retired_filter is not None:
-                    loop["retired_curate_stats"][name] = retired_filter.summary()
-                if hasattr(retired_loader, "close"):
-                    retired_loader.close()
-                if hasattr(retired_stream, "close"):
-                    retired_stream.close()
-                del retired_stream, retired_loader, retired_filter
-                retired = True
-        if retired:
-            gc.collect()
-        for name, _ in phase_mix:
-            open_source(name)
-        loop["batches"] = mixture(*[loop["loaders"][name] for name, weight in phase_mix for _ in range(weight)])
-        loop["phase"] = phase
-        if emit:
-            write(dict(event="mix_switch", step=state["step"], hours=round(state["seconds"] / 3600, 4),
-                       phase=phase, mix=[f"{name}:{weight}" for name, weight in phase_mix]))
-
     def start_streams():
-        loop["streams"], loop["loaders"], loop["filters"], loop["retired_curate_stats"] = {}, {}, {}, {}
-        activate_phase(schedule.phase_for(run_progress(state["seconds"])), emit=False)
-
-    def curate_summary():
-        return {
-            **loop["retired_curate_stats"],
-            **{name: doc_filter.summary() for name, doc_filter in loop["filters"].items()},
-        }
+        streams, loaders = {}, {}
+        for name, _ in mix_spec:
+            if name in streams:
+                continue
+            stream = source(args.data, name, state["consumed"].get(name, 0))
+            if args.pack_tails:
+                loader = pack_tails_rows(stream, tokenizer, batch, length)
+            else:
+                loader = (best_fit_rows if name == "fineweb-edu" else packed_rows)(stream, tokenizer, batch, length)
+            if "interleaved-rows" in findings:
+                loader = interleaved_rows(loader)
+            streams[name] = stream
+            loaders[name] = loader
+        loop["streams"] = streams
+        loop["batches"] = mixture(*[loaders[name] for name, weight in mix_spec for _ in range(weight)])
 
     start_streams()
 
@@ -1209,8 +1089,6 @@ def main():
                       cooldown=args.cooldown, cooldown_seconds=round(cooled, 1), selection=named,
                       **result, seconds=round(time.time() - start, 1),
                       peak_rss_mb=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024))
-        if loop["filters"] or loop["retired_curate_stats"]:
-            record["curate_stats"] = curate_summary()
         if live is None and (args.go_on_cooled or args.decay_over is not None):
             # the cooled copy is the run from here on, at its rates again; a planned run was not changed by its scoring
             with torch.no_grad():
@@ -1248,15 +1126,9 @@ def main():
         if state["seconds"] >= min(due, stop_at):
             last_save = measure()
             if state["seconds"] >= stop_at:
-                stop_record = dict(event="stop", step=state["step"], hours=round(state["seconds"] / 3600, 4))
-                if loop["filters"] or loop["retired_curate_stats"]:
-                    stop_record["curate_stats"] = curate_summary()
-                write(stop_record)
+                write(dict(event="stop", step=state["step"], hours=round(state["seconds"] / 3600, 4)))
                 log.close()
                 return
-        target_phase = schedule.phase_for(run_progress(state["seconds"]))
-        if target_phase != loop["phase"]:
-            activate_phase(target_phase, emit=True)
         attn_window = None
         if args.skyladder_start > 0:
             attn_window = skyladder_window(
@@ -1289,8 +1161,6 @@ def main():
                 record["mixed_loss"] = round(sum(mixed_losses) / len(mixed_losses), 4)
                 record["weights"] = dict(zip(["model"] + gate.names,
                                              [round(w, 4) for w in (weight_sums / len(losses)).tolist()]))
-            if loop["filters"] or loop["retired_curate_stats"]:
-                record["curate_stats"] = curate_summary()
             write(record)
             losses, mixed_losses, tokens_since, seconds_since = [], [], 0, 0.0
             weight_sums = torch.zeros(1 + len(parts))
@@ -1298,10 +1168,7 @@ def main():
             gc.collect()
         if stop:
             checkpoint_now()
-            stop_record = dict(event="stop", step=state["step"], hours=round(state["seconds"] / 3600, 4))
-            if loop["filters"] or loop["retired_curate_stats"]:
-                stop_record["curate_stats"] = curate_summary()
-            write(stop_record)
+            write(dict(event="stop", step=state["step"], hours=round(state["seconds"] / 3600, 4)))
             log.close()
             return
         if time.time() - last_save >= args.checkpoint_minutes * 60:

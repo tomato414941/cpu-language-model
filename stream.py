@@ -105,13 +105,13 @@ def in_turn(streams):
 class Documents:
     """The documents of some files, endlessly in file order, or with `interleave` from all the files in turn,
     without those that `leave_out` tells (a function of a document's text, or with `many`, of a list of documents'
-    texts at once), and then keeping only those for which `keep` returns true; `consumed` counts those handed out."""
+    texts at once); `consumed` counts those handed out."""
 
-    def __init__(self, paths, read, skip=0, leave_out=None, many=False, interleave=False, keep=None):
+    def __init__(self, paths, read, skip=0, leave_out=None, many=False, interleave=False):
         if not paths:
             raise FileNotFoundError("a source has no files")
         self.paths, self.read, self.leave_out, self.many = list(paths), read, leave_out, many
-        self.interleave, self.keep = interleave, keep
+        self.interleave = interleave
         self.documents = self._all()
         for _ in range(skip):
             next(self.documents)
@@ -122,18 +122,12 @@ class Documents:
         texts = in_turn(self.read(path) for path in self.paths) if self.interleave else \
             (text for path in self.paths for text in self.read(path))
         if self.leave_out is None:
-            allowed = texts
+            yield from texts
         elif not self.many:
-            allowed = (text for text in texts if not self.leave_out(text))
+            yield from (text for text in texts if not self.leave_out(text))
         else:
-            def _allowed_many():
-                while chunk := list(itertools.islice(texts, 4096)):
-                    yield from (text for text, left_out in zip(chunk, self.leave_out(chunk)) if not left_out)
-            allowed = _allowed_many()
-        if self.keep is None:
-            yield from allowed
-        else:
-            yield from (text for text in allowed if self.keep(text))
+            while chunk := list(itertools.islice(texts, 4096)):
+                yield from (text for text, left_out in zip(chunk, self.leave_out(chunk)) if not left_out)
 
     def _all(self):
         while True:
@@ -143,8 +137,6 @@ class Documents:
                 yield text
             if not yielded:
                 raise RuntimeError("a source yielded no documents")
-            if self.keep is not None and hasattr(self.keep, "reset_epoch"):
-                self.keep.reset_epoch()
 
     def __next__(self):
         self.consumed += 1
@@ -169,14 +161,13 @@ def source_paths(data, name):
     return [path for path in sorted(directory.glob("*.parquet")) if path.name != HELD_OUT.get(name)]
 
 
-def source(data, name, skip=0, whole=False, workers=0, keep=None):
+def source(data, name, skip=0, whole=False, workers=0):
     """A training source's documents: fineweb-edu (without its held-out shard), tinystories, the Common Pile's sets
     (JSON_LINES, including common-pile's educational code; of wikipedia the articles alone; all of them in pieces,
     from all their files in turn), or any of the sources kept as parquet files with a text column (finemath-4plus,
     finemath-3plus, infiwebmath-4plus, cosmopedia-v2). Those that overlap the evaluation are left out, as the data
     directory's artifact tells them (evaluation.OVERLAP), unless the source is asked for `whole`; with `workers`, so
-    many processes tell them, for a reader that takes documents faster than one process tells them. Optional `keep`
-    filters non-overlapping documents."""
+    many processes tell them, for a reader that takes documents faster than one process tells them."""
     paths = source_paths(data, name)
     found = None if whole else overlap.load(Path(data) / evaluation.OVERLAP)
     leave_out = None if whole else found.among(workers) if workers else found.holds
@@ -189,7 +180,7 @@ def source(data, name, skip=0, whole=False, workers=0, keep=None):
     else:
         read = read_parquet
     return Documents(paths, read, skip, leave_out, many=bool(workers) and not whole,
-                     interleave=name in COMMON_PILE_TEXT, keep=keep)
+                     interleave=name in COMMON_PILE_TEXT)
 
 
 def held_out(data):
