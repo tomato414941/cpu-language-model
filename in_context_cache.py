@@ -10,8 +10,7 @@ import hashlib
 import inspect
 import json
 import math
-from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Sequence
 
 import torch
 import torch.nn as nn
@@ -27,7 +26,6 @@ DEFAULT_TOP_K = 8
 CACHE_FEATURES = 4
 
 ORDER_STRENGTH: tuple[float, ...] = (0.0, 0.03, 0.14, 0.30, 0.48, 0.62, 0.74, 0.84, 0.84, 0.95)
-DEFAULT_FIT_GRID: tuple[float, ...] = tuple(i / 100.0 for i in range(100))
 
 _ORDER_BUCKETS = 9
 _COUNT_BUCKETS = 4
@@ -178,15 +176,6 @@ def _parse_gate_key(raw_key: object) -> tuple[int, int, int, str]:
     return ob, cb, pb, f"{ob},{cb},{pb}"
 
 
-def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    out: dict[str, object] = {}
-    for key, val in pairs:
-        if key in out:
-            raise ValueError(f"duplicate JSON key {key!r}")
-        out[key] = val
-    return out
-
-
 def default_gate_weight(
     order: int,
     total: int,
@@ -316,60 +305,6 @@ class GateTable:
         lut = self._lookup.to(device=order.device)
         raw = lut[ob, cb, pb]
         return torch.where(valid, raw, torch.zeros_like(raw))
-
-    @classmethod
-    def load(
-        cls,
-        path: str | Path,
-        max_order: int | None = None,
-        max_weight: float | None = None,
-        rate: float | None = None,
-        init_bias: float | None = None,
-        logit_bound: float | None = None,
-    ) -> "GateTable":
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f, object_pairs_hook=_reject_duplicate_json_keys)
-        if not isinstance(data, dict):
-            raise ValueError(f"gate table JSON root must be an object, got {type(data).__name__}")
-        raw_gates = data.get("gates", None)
-        if raw_gates is not None and not isinstance(raw_gates, dict):
-            raise ValueError(f"gates must be a JSON object or null, got {type(raw_gates).__name__}")
-        resolved_order = data.get("max_order", DEFAULT_MAX_ORDER) if max_order is None else max_order
-        resolved_weight = data.get("max_weight", DEFAULT_POSTHOC_MAX_WEIGHT) if max_weight is None else max_weight
-        default_rate = 0.0 if raw_gates is not None else DEFAULT_ONLINE_RATE
-        file_rate = _validate_rate(data.get("rate", default_rate), name="rate")
-        resolved_rate = file_rate if rate is None else _validate_rate(rate, name="rate")
-        if init_bias is not None:
-            resolved_bias = init_bias
-        elif rate is not None and resolved_rate == 0.0 and file_rate != 0.0:
-            resolved_bias = 0.0
-        else:
-            default_bias = 0.0 if resolved_rate == 0.0 else DEFAULT_INIT_BIAS
-            resolved_bias = data.get("init_bias", default_bias)
-        resolved_bound = data.get("logit_bound", DEFAULT_LOGIT_BOUND) if logit_bound is None else logit_bound
-        return cls(
-            max_order=resolved_order,
-            max_weight=resolved_weight,
-            gates=raw_gates,
-            rate=resolved_rate,
-            init_bias=resolved_bias,
-            logit_bound=resolved_bound,
-        )
-
-    def save(self, path: str | Path) -> None:
-        dest = Path(path)
-        if dest.parent and str(dest.parent) != ".":
-            dest.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "max_order": self.max_order,
-            "max_weight": self.max_weight,
-            "gates": self.gates,
-            "rate": self.rate,
-            "init_bias": self.init_bias,
-            "logit_bound": self.logit_bound,
-        }
-        with open(dest, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, sort_keys=True)
 
 
 def cache_features(
@@ -978,32 +913,3 @@ class InContextCachePredictor(nn.Module):
         window = ids[-self.max_context :]
         x = torch.tensor([window], dtype=torch.long)
         return self(x)[0, -1].float()
-
-
-def fit_gates(
-    observations: Iterable[tuple[str, float, float]],
-    max_weight: float = DEFAULT_MAX_WEIGHT,
-    grid: Sequence[float] = DEFAULT_FIT_GRID,
-) -> dict[str, float]:
-    """Fit per-gate_key mixture weights minimizing NLL over (key, model_prob, cache_prob) observations."""
-    max_weight = _validate_max_weight(max_weight)
-    candidates = sorted({float(w) for w in grid if math.isfinite(w) and 0.0 <= float(w) <= max_weight and float(w) < 1.0})
-    if not candidates:
-        candidates = [0.0]
-
-    grouped: dict[str, list[tuple[float, float]]] = {}
-    for key, model_prob, cache_prob in observations:
-        _, _, _, canonical = _parse_gate_key(str(key))
-        grouped.setdefault(canonical, []).append((float(model_prob), float(cache_prob)))
-
-    ws = torch.tensor(candidates, dtype=torch.float64)[:, None]
-    fitted: dict[str, float] = {}
-    for key in sorted(grouped):
-        pairs = grouped[key]
-        mp = torch.tensor([p[0] for p in pairs], dtype=torch.float64)[None, :]
-        cp = torch.tensor([p[1] for p in pairs], dtype=torch.float64)[None, :]
-        mix_p = ((1.0 - ws) * mp + ws * cp).clamp_min(1e-300)
-        nlls = -torch.log(mix_p).sum(dim=1)
-        best_idx = int(torch.argmin(nlls).item())
-        fitted[key] = candidates[best_idx]
-    return fitted

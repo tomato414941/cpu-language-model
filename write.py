@@ -1,7 +1,7 @@
 """Write text with a measured point's model: continue a prompt one token at a time, each drawn from what score.py
 scores with the same options (score.predictor_of): the model and its parts, and with --online, --continuous-caches,
---corpus-indexes, post-hoc --in-context-cache / --in-context-cache-gates, or --alpha-table, those mixed in beside it.
-Adaptive post-hoc mixtures (parts.OnlineMixture, post-hoc InContextCachePredictor, and AlphaMemoryPredictor) learn from
+--corpus-indexes, or post-hoc --in-context-cache, those mixed in beside it.
+Adaptive post-hoc mixtures (parts.OnlineMixture and post-hoc InContextCachePredictor) learn from
 and remember the prompt alone, not the tokens they write, avoiding repetition loops; built-in GPT(in_context_cache=True)
 is part of the trained model itself and reads the full generated context just like attention and convolutions. Nothing
 is predicted beforehand: each corpus index is read here, held in this process's memory or asked of the server that keeps
@@ -25,14 +25,6 @@ import time
 
 import torch
 
-from alpha_table import (
-    ALPHA_CHANNELS,
-    AlphaMemoryPredictor,
-    DEFAULT_ALPHA_PRIOR,
-    DEFAULT_ALPHA_RATE,
-    DEFAULT_ALPHA_WEIGHTS,
-    IncrementalAlphaState,
-)
 from gpt import GPT
 from in_context_cache import (
     DEFAULT_INIT_BIAS,
@@ -48,64 +40,51 @@ from score import predictor_of
 
 
 def _uses_following(predictor):
-    return isinstance(predictor, (OnlineMixture, InContextCachePredictor, AlphaMemoryPredictor))
+    return isinstance(predictor, (OnlineMixture, InContextCachePredictor))
 
 
 class Reader:
     """A predictor that reads a row one token at a time (GPT.step), keeping what each position computed for the next,
     and gives what the predictor gives at the last position of the row read whole: a GPT that steps, a Mixture of one
     without parts, or an OnlineMixture of that with corpus indexes beside it and no continuous caches, optionally
-    wrapped in an InContextCachePredictor and/or AlphaMemoryPredictor (Reader.of gives None for any other). A corpus
+    wrapped in an InContextCachePredictor (Reader.of gives None for any other). A corpus
     index is asked about the last position alone, with the tokens it reads before it."""
 
-    def __init__(self, model, online=None, in_context=None, alpha=None):
+    def __init__(self, model, online=None, in_context=None):
         self.model, self.online, self.cache, self.read, self.bias = model, online, {}, [], None
         self.in_context = in_context
         self.ic_state = (IncrementalInContextState(in_context.gate_table, in_context.bos)
                          if in_context is not None else None)
-        self.alpha = alpha
-        self.alpha_state = (IncrementalAlphaState(alpha.alpha_vocab, alpha.table, alpha.gate)
-                            if alpha is not None else None)
 
     @classmethod
     def of(cls, predictor):
-        alpha = predictor if isinstance(predictor, AlphaMemoryPredictor) else None
-        after_alpha = alpha.base if alpha is not None else predictor
-        in_context = after_alpha if isinstance(after_alpha, InContextCachePredictor) else None
-        inner = in_context.base if in_context is not None else after_alpha
+        in_context = predictor if isinstance(predictor, InContextCachePredictor) else None
+        inner = in_context.base if in_context is not None else predictor
         online = inner if isinstance(inner, OnlineMixture) else None
         mixture = online.mixture if online is not None else inner
         model = mixture.model if isinstance(mixture, Mixture) and not mixture.parts else mixture
         if not isinstance(model, GPT) or not model.steps() or (online is not None and online.sharpness):
             return None
-        return cls(model, online, in_context, alpha)
+        return cls(model, online, in_context)
 
     def next(self, token, following=-1, need_logits=True):
         """The log-probabilities (vocab,) of the token after `token`, which is read at the row's next position;
         `following`, the token known to come next (-1 if none), teaches the online mixing as OnlineMixture and
-        AlphaMemoryPredictor learn from the tokens that they are told follow. When `need_logits=False` and no online
+        InContextCachePredictor learn from the tokens that they are told follow. When `need_logits=False` and no online
         mixture needs per-step probabilities, updates all caches without evaluating the full-vocabulary head and
         returns None."""
         self.read.append(token)
         ic_online = self.in_context is not None and self.in_context.gate_table.rate > 0.0 and following >= 0
-        alpha_online = self.alpha is not None and self.alpha.gate.rate > 0.0 and following >= 0
-        needs_step_logits = (self.online is not None) or ic_online or alpha_online
+        needs_step_logits = (self.online is not None) or ic_online
         if not needs_step_logits and not need_logits:
             self.model.step(token, self.cache, logits=False)
             if self.ic_state is not None:
                 self.ic_state.advance(token, following)
-            if self.alpha_state is not None:
-                self.alpha_state.advance(token)
             return None
-        if not need_logits and self.online is None and (ic_online or alpha_online):
+        if not need_logits and self.online is None and ic_online:
             target_lp, _ = self.model.step(token, self.cache, logits=False, target=following)
             if self.ic_state is not None:
-                target_lp = self.ic_state.step_target(token, following, target_lp)
-            if self.alpha_state is not None:
-                if alpha_online:
-                    self.alpha_state.step_target(token, following, target_lp)
-                else:
-                    self.alpha_state.advance(token)
+                self.ic_state.step_target(token, following, target_lp)
             return None
         own, hidden = self.model.step(token, self.cache)
         if self.online is None:
@@ -130,9 +109,7 @@ class Reader:
                 self.bias = self.bias + online.rate * (share - weights.exp())
             log_probs = mix(weights.float().view(1, 1, -1), [lp.view(1, 1, -1) for lp in parts_lp])[0, 0]
         if self.ic_state is not None:
-            log_probs = self.ic_state.step_mix(token, following, log_probs, need_logits=(need_logits or alpha_online))
-        if self.alpha_state is not None:
-            log_probs = self.alpha_state.step_mix(token, following, log_probs, need_logits=need_logits)
+            log_probs = self.ic_state.step_mix(token, following, log_probs, need_logits=need_logits)
         return log_probs
 
 
@@ -228,27 +205,15 @@ def main():
     parser.add_argument("--in-context-cache", action="store_true",
                         help="mix predictions with causal in-context higher-order suffix continuations")
     parser.add_argument("--in-context-cache-order", type=int, default=None,
-                        help=f"longest in-context suffix length tracked per document (default: {DEFAULT_MAX_ORDER}, "
-                             "or the gates file's value)")
+                        help=f"longest in-context suffix length tracked per document (default: {DEFAULT_MAX_ORDER})")
     parser.add_argument("--in-context-cache-max-weight", type=float, default=None,
-                        help=f"upper bound on the in-context cache mixture weight (default: {DEFAULT_POSTHOC_MAX_WEIGHT:g}, "
-                             "or the gates file's value)")
+                        help=f"upper bound on the in-context cache mixture weight (default: {DEFAULT_POSTHOC_MAX_WEIGHT:g})")
     parser.add_argument("--in-context-cache-rate", type=float, default=None,
                         help=f"online log-odds learning rate for in-context cache; 0 for static "
-                             f"(default: {DEFAULT_ONLINE_RATE:g}, or the gates file's value)")
+                             f"(default: {DEFAULT_ONLINE_RATE:g})")
     parser.add_argument("--in-context-cache-bias", type=float, default=None,
                         help=f"initial log-odds bias for in-context cache at each document start "
-                             f"(default: {DEFAULT_INIT_BIAS:g}, or the gates file's value)")
-    parser.add_argument("--in-context-cache-gates", default=None, metavar="FILE",
-                        help="JSON file of fitted in-context cache gate weights (enables --in-context-cache)")
-    parser.add_argument("--alpha-table", default=None, metavar="DIRECTORY",
-                        help="directory of a compact 5-order alpha-normalized memory table (alpha_table.py)")
-    parser.add_argument("--alpha-prior", type=float, default=None,
-                        help=f"initial alpha memory gate weight at each document start (default: {DEFAULT_ALPHA_PRIOR:g})")
-    parser.add_argument("--alpha-rate", type=float, default=None,
-                        help=f"online log-odds learning rate for alpha memory gate; 0 for static (default: {DEFAULT_ALPHA_RATE:g})")
-    parser.add_argument("--alpha-weights", type=float, nargs="+", default=None, metavar="FLOAT",
-                        help=f"{ALPHA_CHANNELS} per-channel alpha memory mixture weights (default: {list(DEFAULT_ALPHA_WEIGHTS)})")
+                             f"(default: {DEFAULT_INIT_BIAS:g})")
     parser.add_argument("--recompute", action="store_true",
                         help="read the whole row again for each token instead of keeping each position's computation")
     args = parser.parse_args()
@@ -257,15 +222,11 @@ def main():
         or args.in_context_cache_max_weight is not None
         or args.in_context_cache_rate is not None
         or args.in_context_cache_bias is not None
-    ) and not (args.in_context_cache or args.in_context_cache_gates):
+    ) and not args.in_context_cache:
         parser.error(
             "--in-context-cache-order, --in-context-cache-max-weight, --in-context-cache-rate, "
-            "and --in-context-cache-bias require --in-context-cache or --in-context-cache-gates"
+            "and --in-context-cache-bias require --in-context-cache"
         )
-    if (args.alpha_prior is not None or args.alpha_rate is not None or args.alpha_weights is not None) and not args.alpha_table:
-        parser.error("--alpha-prior, --alpha-rate, and --alpha-weights require --alpha-table")
-    if args.alpha_weights is not None and len(args.alpha_weights) != ALPHA_CHANNELS:
-        parser.error(f"--alpha-weights expects exactly {ALPHA_CHANNELS} floats, got {len(args.alpha_weights)}")
     start = time.time()
     _, predictor, _, tokenizer, _ = predictor_of(
         args.point, args.data, [] if args.model_alone else None, args.online, args.continuous_caches,
@@ -273,11 +234,8 @@ def main():
         args.corpus_index_discount, count_table=args.count_table,
         in_context_cache=args.in_context_cache, in_context_cache_order=args.in_context_cache_order,
         in_context_cache_max_weight=args.in_context_cache_max_weight,
-        in_context_cache_gates=args.in_context_cache_gates,
         in_context_cache_rate=args.in_context_cache_rate,
-        in_context_cache_bias=args.in_context_cache_bias,
-        alpha_table=args.alpha_table, alpha_prior=args.alpha_prior,
-        alpha_rate=args.alpha_rate, alpha_weights=args.alpha_weights)
+        in_context_cache_bias=args.in_context_cache_bias)
     loaded = time.time()
     written = []
     for token in write(predictor, tokenizer.encode([args.prompt], bos=True)[0], args.tokens, args.context,

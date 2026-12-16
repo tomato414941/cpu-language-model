@@ -36,13 +36,6 @@ import zlib
 import torch
 from language_model_evaluation import definition, paloma
 
-from alpha_table import (
-    ALPHA_CHANNELS,
-    AlphaMemoryPredictor,
-    DEFAULT_ALPHA_PRIOR,
-    DEFAULT_ALPHA_RATE,
-    DEFAULT_ALPHA_WEIGHTS,
-)
 import evaluation
 from in_context_cache import (
     DEFAULT_INIT_BIAS,
@@ -775,25 +768,15 @@ def main() -> None:
     parser.add_argument("--in-context-cache", action="store_true",
                         help="mix predictions with causal in-context higher-order suffix continuations")
     parser.add_argument("--in-context-cache-order", type=int, default=None,
-                        help=f"longest in-context suffix length (default: {DEFAULT_MAX_ORDER}, or gates file)")
+                        help=f"longest in-context suffix length (default: {DEFAULT_MAX_ORDER})")
     parser.add_argument("--in-context-cache-max-weight", type=float, default=None,
-                        help=f"upper bound on in-context cache weight (default: {DEFAULT_POSTHOC_MAX_WEIGHT:g}, or gates file)")
+                        help=f"upper bound on in-context cache weight (default: {DEFAULT_POSTHOC_MAX_WEIGHT:g})")
     parser.add_argument("--in-context-cache-rate", type=float, default=None,
                         help=f"online log-odds learning rate for in-context cache; 0 for static "
-                             f"(default: {DEFAULT_ONLINE_RATE:g}, or gates file)")
+                             f"(default: {DEFAULT_ONLINE_RATE:g})")
     parser.add_argument("--in-context-cache-bias", type=float, default=None,
                         help=f"initial log-odds bias for in-context cache at each document start "
-                             f"(default: {DEFAULT_INIT_BIAS:g}, or gates file)")
-    parser.add_argument("--in-context-cache-gates", default=None, metavar="FILE",
-                        help="JSON file of fitted in-context cache gate weights (enables --in-context-cache)")
-    parser.add_argument("--alpha-table", default=None, metavar="DIRECTORY",
-                        help="directory of a compact 5-order alpha-normalized memory table (alpha_table.py)")
-    parser.add_argument("--alpha-prior", type=float, default=None,
-                        help=f"initial alpha memory gate weight at each document start (default: {DEFAULT_ALPHA_PRIOR:g})")
-    parser.add_argument("--alpha-rate", type=float, default=None,
-                        help=f"online log-odds learning rate for alpha memory gate; 0 for static (default: {DEFAULT_ALPHA_RATE:g})")
-    parser.add_argument("--alpha-weights", type=float, nargs="+", default=None, metavar="FLOAT",
-                        help=f"{ALPHA_CHANNELS} per-channel alpha memory mixture weights (default: {list(DEFAULT_ALPHA_WEIGHTS)})")
+                             f"(default: {DEFAULT_INIT_BIAS:g})")
     parser.add_argument("--recompute", action="store_true",
                         help="recompute the full prefix at each step instead of KV-caching")
     parser.add_argument("--out", default=None, metavar="FILE",
@@ -815,15 +798,11 @@ def main() -> None:
         or args.in_context_cache_max_weight is not None
         or args.in_context_cache_rate is not None
         or args.in_context_cache_bias is not None
-    ) and not (args.in_context_cache or args.in_context_cache_gates):
+    ) and not args.in_context_cache:
         parser.error(
             "--in-context-cache-order, --in-context-cache-max-weight, --in-context-cache-rate, "
-            "and --in-context-cache-bias require --in-context-cache or --in-context-cache-gates"
+            "and --in-context-cache-bias require --in-context-cache"
         )
-    if (args.alpha_prior is not None or args.alpha_rate is not None or args.alpha_weights is not None) and not args.alpha_table:
-        parser.error("--alpha-prior, --alpha-rate, and --alpha-weights require --alpha-table")
-    if args.alpha_weights is not None and len(args.alpha_weights) != ALPHA_CHANNELS:
-        parser.error(f"--alpha-weights expects exactly {ALPHA_CHANNELS} floats, got {len(args.alpha_weights)}")
 
     with contextlib.redirect_stdout(sys.stderr):
         load_start = time.time()
@@ -842,13 +821,8 @@ def main() -> None:
             in_context_cache=args.in_context_cache,
             in_context_cache_order=args.in_context_cache_order,
             in_context_cache_max_weight=args.in_context_cache_max_weight,
-            in_context_cache_gates=args.in_context_cache_gates,
             in_context_cache_rate=args.in_context_cache_rate,
             in_context_cache_bias=args.in_context_cache_bias,
-            alpha_table=args.alpha_table,
-            alpha_prior=args.alpha_prior,
-            alpha_rate=args.alpha_rate,
-            alpha_weights=args.alpha_weights,
         )
         _check_full_vocab_parts(parts, beside)
         seconds_to_load = time.time() - load_start
@@ -874,9 +848,7 @@ def main() -> None:
             keep_samples=bool(args.samples_out),
         )
 
-    alpha_pred = predictor if isinstance(predictor, AlphaMemoryPredictor) else None
-    ic_candidate = alpha_pred.base if alpha_pred is not None else predictor
-    ic_pred = ic_candidate if isinstance(ic_candidate, InContextCachePredictor) else None
+    ic_pred = predictor if isinstance(predictor, InContextCachePredictor) else None
     ic_meta = {}
     if ic_pred is not None:
         gt = ic_pred.gate_table
@@ -885,14 +857,6 @@ def main() -> None:
             "in_context_cache_max_weight": gt.max_weight,
             "in_context_cache_rate": gt.rate,
             "in_context_cache_bias": gt.init_bias,
-        }
-    alpha_meta = {}
-    if alpha_pred is not None:
-        ag = alpha_pred.gate
-        alpha_meta = {
-            "alpha_table": os.path.basename(os.path.normpath(args.alpha_table)),
-            "alpha_prior": ag.prior,
-            "alpha_rate": ag.rate,
         }
 
     report["meta"] = {
@@ -904,7 +868,6 @@ def main() -> None:
         "prefix_tokens": args.prefix_tokens,
         "in_context_cache": ic_pred is not None,
         **ic_meta,
-        **alpha_meta,
         "seconds_to_load": round(seconds_to_load, 2),
     }
 

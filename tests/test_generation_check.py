@@ -479,10 +479,6 @@ def test_cli_rejects_same_out_paths_remote_corpus_index_and_zero_discount(tmp_pa
         ["generation_check.py", "pt", "--corpus-indexes", "runs/web", "--corpus-index-discount", "0"],
         ["generation_check.py", "pt", "--in-context-cache-rate", "1.0"],
         ["generation_check.py", "pt", "--in-context-cache-bias", "-0.5"],
-        ["generation_check.py", "pt", "--alpha-prior", "0.1"],
-        ["generation_check.py", "pt", "--alpha-rate", "1.0"],
-        ["generation_check.py", "pt", "--alpha-weights", "0.1", "0.2"],
-        ["generation_check.py", "pt", "--alpha-table", "runs/alpha", "--alpha-weights", "0.1", "0.2"],
     ):
         monkeypatch.setattr(sys, "argv", bad_argv)
         with pytest.raises(SystemExit) as exc:
@@ -590,25 +586,13 @@ def test_cli_outputs_valid_json_summary_report_and_samples(tmp_path, monkeypatch
     assert sample_lines[0]["human_text"] == PROSE_A[24:56]
 
 
-def test_cli_supports_online_ic_and_alpha_table(tmp_path, monkeypatch, capsys):
-    import numpy as np
-    from alpha_table import build_from_tokens as build_alpha
-
+def test_cli_supports_online_ic(tmp_path, monkeypatch, capsys):
     tok = ByteTokenizer()
-    tok.encoding = types.SimpleNamespace(
-        _special_tokens={"<bos>": tok.bos, "<sp>": tok.special},
-        decode_single_token_bytes=lambda tid: bytes([tid - 2]) if tid >= 2 else b"",
-        encode_ordinary=lambda s: [b + 2 for b in s.encode("ascii")],
-    )
     model = small_model(vocab=tok.vocab, seq_len=128)
     point = tmp_path / "point"
     point.mkdir()
     save_scored(point, model, [], Gate(32, []), shared=False, kind="ours", hours=1.0, cooldown=0.0)
     monkeypatch.setattr(score.Tokenizer, "load", lambda path: tok)
-
-    alpha_dir = tmp_path / "alpha"
-    corpus_ids = tok.encode([PROSE_A + " " + PROSE_B], bos=True)[0] * 3
-    build_alpha(alpha_dir, np.array(corpus_ids, dtype=np.int64), tok, budget_mib=1.0, min_count=2)
 
     stories = tmp_path / "stories.txt"
     stories.write_text(PROSE_A + "<|endoftext|>" + PROSE_B + "<|endoftext|>", encoding="utf-8")
@@ -634,8 +618,6 @@ def test_cli_supports_online_ic_and_alpha_table(tmp_path, monkeypatch, capsys):
             "2.0",
             "--in-context-cache-bias",
             "-1.0",
-            "--alpha-table",
-            str(alpha_dir),
         ],
     )
     generation_check.main()
@@ -647,5 +629,3 @@ def test_cli_supports_online_ic_and_alpha_table(tmp_path, monkeypatch, capsys):
     assert meta["in_context_cache"] is True
     assert meta["in_context_cache_rate"] == 2.0
     assert meta["in_context_cache_bias"] == -1.0
-    assert meta["alpha_table"] == alpha_dir.name
-    assert meta["alpha_rate"] == 2.0

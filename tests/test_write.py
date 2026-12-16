@@ -324,26 +324,8 @@ def test_step_target_logprob_matches_full_step_across_head_and_builtin_mixtures(
         m.step(row[0], {}, logits=False, target=True)
 
 
-def test_write_prefill_target_only_path_for_online_ic_and_stacked_alpha(tmp_path):
-    import types
-    import numpy as np
-    from alpha_table import AlphaGateConfig, AlphaMemoryPredictor
-    from alpha_table import build_from_tokens as build_alpha
-
+def test_write_prefill_target_only_path_for_online_ic():
     vocab = 64
-    tok_pieces = [b""] + [f"v{i}".encode("ascii") if i % 2 else f" v{i}".encode("ascii") for i in range(1, vocab)]
-    piece_map = {p: i for i, p in enumerate(tok_pieces) if p}
-    fake_tok = types.SimpleNamespace(
-        vocab=vocab,
-        bos=0,
-        encoding=types.SimpleNamespace(
-            _special_tokens={"<bos>": 0},
-            decode_single_token_bytes=lambda tid: tok_pieces[tid],
-            encode_ordinary=lambda s: [piece_map[s.encode("ascii")]] if s.encode("ascii") in piece_map else [],
-        ),
-    )
-    alpha_dir = tmp_path / "alpha"
-    alpha_tbl = build_alpha(alpha_dir, np.array(corpus()[:800], dtype=np.int64), fake_tok, budget_mib=1.0, min_count=2)
 
     # Prompt with repeated suffixes AND a mid-prompt BOS so both adaptation and BOS reset are exercised.
     prompt = [0, 5, 6, 7, 5, 6, 7, 8, 5, 6, 0, 11, 12, 13, 11, 12, 13, 11, 12]
@@ -352,12 +334,6 @@ def test_write_prefill_target_only_path_for_online_ic_and_stacked_alpha(tmp_path
     base = hybrid_model(mixers="MAMA", head_slope=True)
     ic_online = InContextCachePredictor(
         base, bos=0, gate_table=GateTable(max_order=8, max_weight=0.45, rate=2.0, init_bias=-1.0), max_context=64
-    ).eval()
-    ic_alpha_online = AlphaMemoryPredictor(
-        ic_online, alpha_tbl, fake_tok, gate=AlphaGateConfig(prior=0.12, rate=2.0)
-    ).eval()
-    ic_alpha_static = AlphaMemoryPredictor(
-        ic_online, alpha_tbl, fake_tok, gate=AlphaGateConfig(prior=0.12, rate=0.0)
     ).eval()
     online_corpus = OnlineMixture(
         Mixture(base, [], Gate(32, [])), 0.3,
@@ -369,8 +345,6 @@ def test_write_prefill_target_only_path_for_online_ic_and_stacked_alpha(tmp_path
 
     for name, predictor, expect_target_only_prefill in [
         ("online-ic", ic_online, True),
-        ("online-ic+online-alpha", ic_alpha_online, True),
-        ("online-ic+static-alpha", ic_alpha_static, True),
         ("online-ic+corpus", ic_with_corpus, False),
     ]:
         calls = []
