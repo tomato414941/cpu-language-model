@@ -2,11 +2,10 @@
 scores with the same options (score.predictor_of): the model and its parts, and with --online, --continuous-caches,
 --corpus-indexes, or post-hoc --in-context-cache, those mixed in beside it.
 Adaptive post-hoc mixtures (parts.OnlineMixture and post-hoc InContextCachePredictor) learn from
-and remember the prompt alone, not the tokens they write, avoiding repetition loops; built-in GPT(in_context_cache=True)
-is part of the trained model itself and reads the full generated context just like attention and convolutions. Nothing
+and remember the prompt alone, not the tokens they write, avoiding repetition loops. Nothing
 is predicted beforehand: each corpus index is read here, held in this process's memory or asked of the server that keeps
 it, so the time and the memory that it reports at the end are those of all that it mixes. It stops at the end of a
-document (a BOS token) or after --tokens tokens. A model that can (GPT.steps), alone or mixed with corpus indexes beside
+document (a BOS token) or after --tokens tokens. A GPT model, alone or mixed with corpus indexes beside
 it and no continuous caches, reads each token once and keeps what each position computed for the next (its attention's
 keys and values, its convolutions' running sums: a KV cache), which gives the same log-probabilities as reading the whole
 row again for each token; --recompute reads the row again, as before.
@@ -63,7 +62,7 @@ class Reader:
         online = inner if isinstance(inner, OnlineMixture) else None
         mixture = online.mixture if online is not None else inner
         model = mixture.model if isinstance(mixture, Mixture) and not mixture.parts else mixture
-        if not isinstance(model, GPT) or not model.steps() or (online is not None and online.sharpness):
+        if not isinstance(model, GPT) or (online is not None and online.sharpness):
             return None
         return cls(model, online, in_context)
 
@@ -169,8 +168,7 @@ def write(predictor, prompt, tokens, context=EVAL_LENGTH, temperature=1.0, top_k
     of the next token given at most `context` tokens before it: at `temperature` (0: always the likeliest one), and
     only among the `top_k` likeliest if that is given. Adaptive post-hoc mixtures (parts.OnlineMixture and post-hoc
     InContextCachePredictor) learn from and remember the prompt's tokens alone: taught by the tokens they drew
-    themselves, their caches and mixer would count each of their choices as right, and repeat them. Built-in
-    GPT(in_context_cache=True) reads the full generated context like attention and convolutions. With `cached`, a
+    themselves, their caches and mixer would count each of their choices as right, and repeat them. With `cached`, a
     predictor that can (Reader.of) reads each token once while the row is no longer than `context`; the rest read the
     row again for each token."""
     for token, _ in write_steps(predictor, prompt, tokens, context, temperature, top_k, generator, cached):

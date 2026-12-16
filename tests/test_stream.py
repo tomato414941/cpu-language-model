@@ -3,15 +3,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from collections import Counter
 import gzip
 import json
 
-import pytest
-
 from helpers import PARAGRAPH, QUESTION, told
 from sources import HELD_OUT
-from stream import (PIECE, Documents, best_fit_rows, count, in_turn, interleaved_rows, pack_tails_rows, packed_rows,
+from stream import (PIECE, Documents, best_fit_rows, count, in_turn, packed_rows,
                     pieces, read_parquet, source, source_paths)
 
 
@@ -66,21 +63,6 @@ def test_packed_rows_continue_the_token_stream_across_batches():
     stream = [0, *[b + 1 for b in b"abcdef"]]
     assert x1.view(-1).tolist() == stream[:4] and y1.view(-1).tolist() == stream[1:5]
     assert x2[0, 0].item() == y1[0, -1].item()
-
-
-def test_interleaved_rows_spread_each_batchs_rows_over_several_batches_and_give_every_row_once():
-    # eight batches of four rows, row r holding the token r, its target r + 100
-    batches = iter((torch.arange(4 * i, 4 * i + 4).view(4, 1), torch.arange(4 * i, 4 * i + 4).view(4, 1) + 100)
-                   for i in range(8))
-    rows = interleaved_rows(batches)
-    regrouped = [next(rows) for _ in range(8)]
-    assert regrouped[0][0].view(-1).tolist() == [0, 4, 8, 12]
-    assert sorted(row for x, _ in regrouped for row in x.view(-1).tolist()) == list(range(32))
-    assert all(torch.equal(y, x + 100) for x, y in regrouped)
-    # each batch holds rows of four batches, and the four rows of a batch go into four batches
-    assert all(len({row // 4 for row in x.view(-1).tolist()}) == 4 for x, _ in regrouped)
-    where = {row: index for index, (x, _) in enumerate(regrouped) for row in x.view(-1).tolist()}
-    assert all(len({where[row] for row in range(4 * i, 4 * i + 4)}) == 4 for i in range(8))
 
 
 def test_documents_skip_what_a_previous_run_consumed():
@@ -190,132 +172,3 @@ def test_source_paths_resolves_files_per_source_kind_and_excludes_held_out(tmp_p
     assert [path.name for path in source_paths(tmp_path, "tinystories")] == ["TinyStoriesV2-GPT4-train.txt"]
 
     assert source_paths(tmp_path, "nonexistent-source") == []
-
-
-class _UniqueDocTokenizer:
-    """Encodes 'doc_id:body_len' as [0, doc_id*1000+1, ..., doc_id*1000+body_len] so every token is uniquely tagged."""
-    bos = 0
-
-    def encode(self, texts, bos=False):
-        encoded = []
-        for text in texts:
-            doc_id, body_len = (int(part) for part in text.split(":"))
-            prefix = [0] if bos else []
-            encoded.append(prefix + [doc_id * 1000 + i for i in range(1, body_len + 1)])
-        return encoded
-
-
-@pytest.mark.parametrize("length,batch", [(1, 1), (4, 2), (7, 3)])
-def test_pack_tails_rows_preserves_every_transition_with_bos_at_every_mid_row_start(length, batch):
-    # Mix empty-body (len 1), short, exact-length, slightly-over-length, and multi-row long documents.
-    body_lens = [0, 1, 2, length - 1, length, length + 1, 2 * length, 2 * length + 2, 3 * length + 1, 1, length]
-    target_docs = [f"{doc_id}:{body_len}" for doc_id, body_len in enumerate(body_lens, start=1)]
-    expected = Counter()
-    for doc_id, body_len in enumerate(body_lens, start=1):
-        toks = [0] + [doc_id * 1000 + i for i in range(1, body_len + 1)]
-        for a, b in zip(toks, toks[1:]):
-            expected[(a, b)] += 1
-
-    # Follow target documents with distinct filler documents so every target document fully drains.
-    filler = [f"{1000 + i}:{length + 2}" for i in range(80)]
-    stream = Documents(["file"], lambda _path: iter(target_docs + filler))
-    rows = pack_tails_rows(stream, _UniqueDocTokenizer(), batch, length, buffer_size=6, encode_batch=4)
-
-    observed = Counter()
-    filler_seen = set()
-    for _ in range(120):
-        x, y = next(rows)
-        assert x.shape == (batch, length) and y.shape == (batch, length)
-        assert torch.equal(x[:, 1:], y[:, :-1])
-        for r in range(batch):
-            seq = x[r].tolist() + [y[r, -1].item()]
-            for pos in range(1, len(seq)):
-                a, b = seq[pos - 1], seq[pos]
-                if b == 0:
-                    # A new document starting at pos > 0 MUST start with BOS (0).
-                    continue
-                # Any non-BOS token at pos > 0 must be the exact next token of the same document.
-                if a == 0:
-                    assert b % 1000 == 1
-                else:
-                    assert b == a + 1 and (a // 1000) == (b // 1000)
-                doc_id = b // 1000
-                if doc_id <= len(body_lens):
-                    observed[(a, b)] += 1
-                else:
-                    filler_seen.add(doc_id)
-        if len(filler_seen) >= 20:
-            break
-
-    assert observed == expected
-
-
-def test_pack_tails_rows_handles_remaining_one_without_dropping_or_looping():
-    # length=4 -> row_len=5. A length-4 doc leaves remaining=1; all other docs have length 3 (> 1).
-    target_docs = ["1:3", "2:2", "3:2", "4:2", "5:2", "6:3", "7:2"]
-    expected = Counter()
-    for text in target_docs:
-        doc_id, body_len = (int(part) for part in text.split(":"))
-        toks = [0] + [doc_id * 1000 + i for i in range(1, body_len + 1)]
-        for a, b in zip(toks, toks[1:]):
-            expected[(a, b)] += 1
-
-    filler = [f"{1000 + i}:5" for i in range(40)]
-    stream = Documents(["file"], lambda _path: iter(target_docs + filler))
-    rows = pack_tails_rows(stream, _UniqueDocTokenizer(), 1, 4, buffer_size=4, encode_batch=4)
-
-    observed = Counter()
-    saw_remaining_one_bos = False
-    for _ in range(40):
-        x, y = next(rows)
-        assert torch.equal(x[:, 1:], y[:, :-1])
-        seq = x[0].tolist() + [y[0, -1].item()]
-        if seq[-1] == 0:
-            saw_remaining_one_bos = True
-        for a, b in zip(seq, seq[1:]):
-            if b == 0:
-                continue
-            if a == 0:
-                assert b % 1000 == 1
-            else:
-                assert b == a + 1
-            if (b // 1000) <= len(target_docs):
-                observed[(a, b)] += 1
-    assert saw_remaining_one_bos
-    assert observed == expected
-
-
-@pytest.mark.parametrize("length", [4, 9])
-def test_pack_tails_rows_bounds_memory_on_long_documents(length):
-    Counted.alive = 0
-    rows = pack_tails_rows(documents(["a"]), Long(), batch=2, length=length, buffer_size=3, encode_batch=2)
-    peak = 0
-    for _ in range(30):
-        x, y = next(rows)
-        assert x.shape == (2, length) and torch.equal(x[:, 1:], y[:, :-1])
-        peak = max(peak, Counted.alive)
-    # Bounded regardless of number of batches pulled (each Long doc is 1,001 Counted tokens).
-    assert peak <= (3 + 2 + 2) * 1001
-
-
-def test_pack_tails_rows_interleaves_short_and_long_documents_without_starvation():
-    # Alternating long (body=25) and short (body=2) documents on row length 4.
-    docs = []
-    for i in range(1, 30):
-        docs.append(f"{2 * i - 1}:25")
-        docs.append(f"{2 * i}:2")
-    stream = Documents(["file"], lambda _path: iter(docs))
-    rows = pack_tails_rows(stream, _UniqueDocTokenizer(), batch=1, length=4, buffer_size=8, encode_batch=4)
-
-    seen_long, seen_short = set(), set()
-    for _ in range(25):
-        x, y = next(rows)
-        for tok in x[0].tolist() + [y[0, -1].item()]:
-            if tok == 0:
-                continue
-            doc_id = tok // 1000
-            if doc_id % 2 == 1:
-                seen_long.add(doc_id)
-            else:
-                seen_short.add(doc_id)
-    assert len(seen_long) >= 2 and len(seen_short) >= 2

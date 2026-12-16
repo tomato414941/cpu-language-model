@@ -26,7 +26,6 @@ import olmes_measure
 import torch
 
 from count_table import CountTable
-from corpus_index import suggester
 from corpus_index_server import open_corpus_index
 from gpt import GPT, GPTConfig
 from in_context_cache import (
@@ -82,7 +81,6 @@ def load_point(point, data="data", names=None, corpus_indexes=(), count_table=No
     saved = load_scored(point)
     config = dict(saved["config"])
     if saved["kind"] != "original":
-        config["ngram_orders"] = tuple(config["ngram_orders"])
         config["pair_buckets"] = tuple(config.get("pair_buckets", ()))
         model = GPT(GPTConfig(**config))
     else:
@@ -90,10 +88,6 @@ def load_point(point, data="data", names=None, corpus_indexes=(), count_table=No
     model.load_state_dict(saved["model"])
     model.eval()
     tokenizer = Tokenizer.load(os.path.join(data, "tokenizer"))
-    if config.get("code_syntax"):
-        model.configure_syntax(tokenizer)
-    if config.get("index_suggestions"):
-        model.suggest = suggester(saved["index_suggestions"], tokenizer.vocab, tokenizer.bos)
     if config.get("count_table"):
         table_path = count_table or saved.get("count_table")
         if not table_path:
@@ -143,8 +137,6 @@ def predictor_of(point, data="data", names=None, online=0.0, continuous_caches=(
             "in_context_cache_bias require in_context_cache"
         )
     if in_context_cache:
-        if getattr(model.config, "in_context_cache", False):
-            raise ValueError("point already has built-in in_context_cache; omit --in-context-cache to avoid double-mixing")
         gate_table = GateTable(
             max_order=DEFAULT_MAX_ORDER if in_context_cache_order is None else in_context_cache_order,
             max_weight=(

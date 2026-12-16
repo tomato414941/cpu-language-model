@@ -1614,9 +1614,6 @@ void scalar_prelu_bwd_f32(
 
 typedef struct {
     float *scores;
-    const int64_t *min_key;
-    int64_t H;
-    int64_t T;
     int64_t bq;
     int64_t L;
     int64_t q0;
@@ -1629,9 +1626,6 @@ static void attn_softmax_fwd_worker(int tid, int nw, int64_t r0, int64_t r1, voi
     (void)tid;
     (void)nw;
     const AttnSoftmaxFwdArgs *a = (const AttnSoftmaxFwdArgs *)arg;
-    const int64_t *min_key = a->min_key;
-    const int64_t H = a->H;
-    const int64_t T = a->T;
     const int64_t bq = a->bq;
     const int64_t L = a->L;
     const int64_t q0 = a->q0;
@@ -1644,13 +1638,6 @@ static void attn_softmax_fwd_worker(int tid, int nw, int64_t r0, int64_t r1, voi
         int64_t r = idx % bq;
         int64_t qi = q0 + r;
         int64_t left = qi - window;
-        if (min_key != NULL) {
-            int64_t b = (idx / bq) / H;
-            int64_t mk = min_key[b * T + qi];
-            if (mk > left) {
-                left = mk;
-            }
-        }
         int64_t c_lo = left - k_min;
         if (c_lo < 0) {
             c_lo = 0;
@@ -1725,12 +1712,9 @@ static void attn_softmax_fwd_worker(int tid, int nw, int64_t r0, int64_t r1, voi
     }
 }
 
-void attn_masked_softmax_doc_inplace_f32(
+void attn_masked_softmax_inplace_f32(
     float *scores,
-    const int64_t *min_key,
-    int64_t B,
-    int64_t H,
-    int64_t T,
+    int64_t BH,
     int64_t bq,
     int64_t L,
     int64_t q0,
@@ -1739,14 +1723,11 @@ void attn_masked_softmax_doc_inplace_f32(
     float scale,
     int num_threads
 ) {
-    if (B <= 0 || H <= 0 || bq <= 0 || L <= 0) {
+    if (BH <= 0 || bq <= 0 || L <= 0) {
         return;
     }
-    if (min_key != NULL && (q0 < 0 || q0 + bq > T)) {
-        return;
-    }
-    int64_t N = B * H * bq;
-    AttnSoftmaxFwdArgs args = {scores, min_key, H, T, bq, L, q0, k_min, window, scale};
+    int64_t N = BH * bq;
+    AttnSoftmaxFwdArgs args = {scores, bq, L, q0, k_min, window, scale};
     int nw = choose_workers(N, N * L, num_threads);
     run_parallel(nw, N, attn_softmax_fwd_worker, &args);
 }
@@ -1754,9 +1735,6 @@ void attn_masked_softmax_doc_inplace_f32(
 typedef struct {
     const float *probs;
     float *d_buf;
-    const int64_t *min_key;
-    int64_t H;
-    int64_t T;
     int64_t bq;
     int64_t L;
     int64_t q0;
@@ -1769,9 +1747,6 @@ static void attn_softmax_bwd_worker(int tid, int nw, int64_t r0, int64_t r1, voi
     (void)tid;
     (void)nw;
     const AttnSoftmaxBwdArgs *a = (const AttnSoftmaxBwdArgs *)arg;
-    const int64_t *min_key = a->min_key;
-    const int64_t H = a->H;
-    const int64_t T = a->T;
     const int64_t bq = a->bq;
     const int64_t L = a->L;
     const int64_t q0 = a->q0;
@@ -1784,13 +1759,6 @@ static void attn_softmax_bwd_worker(int tid, int nw, int64_t r0, int64_t r1, voi
         int64_t r = idx % bq;
         int64_t qi = q0 + r;
         int64_t left = qi - window;
-        if (min_key != NULL) {
-            int64_t b = (idx / bq) / H;
-            int64_t mk = min_key[b * T + qi];
-            if (mk > left) {
-                left = mk;
-            }
-        }
         int64_t c_lo = left - k_min;
         if (c_lo < 0) {
             c_lo = 0;
@@ -1837,13 +1805,10 @@ static void attn_softmax_bwd_worker(int tid, int nw, int64_t r0, int64_t r1, voi
     }
 }
 
-void attn_softmax_bwd_doc_inplace_f32(
+void attn_softmax_bwd_inplace_f32(
     const float *probs,
     float *d_buf,
-    const int64_t *min_key,
-    int64_t B,
-    int64_t H,
-    int64_t T,
+    int64_t BH,
     int64_t bq,
     int64_t L,
     int64_t q0,
@@ -1852,14 +1817,11 @@ void attn_softmax_bwd_doc_inplace_f32(
     float scale,
     int num_threads
 ) {
-    if (B <= 0 || H <= 0 || bq <= 0 || L <= 0) {
+    if (BH <= 0 || bq <= 0 || L <= 0) {
         return;
     }
-    if (min_key != NULL && (q0 < 0 || q0 + bq > T)) {
-        return;
-    }
-    int64_t N = B * H * bq;
-    AttnSoftmaxBwdArgs args = {probs, d_buf, min_key, H, T, bq, L, q0, k_min, window, scale};
+    int64_t N = BH * bq;
+    AttnSoftmaxBwdArgs args = {probs, d_buf, bq, L, q0, k_min, window, scale};
     int nw = choose_workers(N, N * L, num_threads);
     run_parallel(nw, N, attn_softmax_bwd_worker, &args);
 }

@@ -7,28 +7,7 @@ import os
 import torch
 
 _native = ctypes.CDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)), "native", "libcpulm.so"))
-_native.match_predict.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int,
-                                   ctypes.c_void_p, ctypes.c_void_p]
-_native.match_predict.restype = None
-
-
-def match_predict(x, bos, minlen):
-    """For every position of the rows of x, the token that followed the earlier occurrence of the match that ends
-    there (-1 if none) and the match's length in tokens (0 if none); see native/match.c."""
-    x = x.detach().contiguous().to(torch.int64)
-    B, T = x.shape
-    predicted = torch.empty((B, T), dtype=torch.int64)
-    length = torch.empty((B, T), dtype=torch.int32)
-    _native.match_predict(x.data_ptr(), B, T, bos, minlen, predicted.data_ptr(), length.data_ptr())
-    return predicted, length
-
-BUCKET_BYTES = 32  # native/ngram.c's Bucket
 _pointer, _int, _int64, _double = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_double
-_native.ngram_update.argtypes = [_pointer, _int64, _int, _pointer, _pointer, _pointer, _int, _int, _int64]
-_native.ngram_targets.argtypes = [_pointer, _int64, _int, _pointer, _int, _pointer, _pointer, _int, _int, _int64,
-                                   _pointer, _pointer]
-_native.ngram_distributions.argtypes = [_pointer, _int64, _int, _pointer, _int, _pointer, _int, _int, _int64,
-                                         _pointer, _pointer]
 
 
 def _tokens(x):
@@ -37,41 +16,12 @@ def _tokens(x):
         x = x.resolve_neg()
     return x.contiguous().to(torch.int64)
 
-
-def ngram_update(tables, buckets, orders, unigram, x, y, bos):
-    """Count every target after the contexts that end before it (targets below zero are skipped)."""
-    x, y = _tokens(x), _tokens(y)
-    _native.ngram_update(tables.data_ptr(), buckets, orders, unigram.data_ptr(), x.data_ptr(), y.data_ptr(),
-                          x.shape[0], x.shape[1], bos)
-
-
-def ngram_targets(tables, buckets, orders, unigram, vocab, x, y, bos):
-    """The targets' interpolated log-probabilities (B, T) and the orders' features (B, T, orders)."""
-    x, y = _tokens(x), _tokens(y)
-    logp = torch.empty(x.shape, dtype=torch.float32)
-    features = torch.empty(*x.shape, orders, dtype=torch.float32)
-    _native.ngram_targets(tables.data_ptr(), buckets, orders, unigram.data_ptr(), vocab, x.data_ptr(),
-                           y.data_ptr(), x.shape[0], x.shape[1], bos, logp.data_ptr(), features.data_ptr())
-    return logp, features
-
-
-def ngram_distributions(tables, buckets, orders, unigram, vocab, x, bos):
-    """The interpolated log-probabilities of every token (B, T, vocab) and the orders' features (B, T, orders)."""
-    x = _tokens(x)
-    out = torch.empty(*x.shape, vocab, dtype=torch.float32)
-    features = torch.empty(*x.shape, orders, dtype=torch.float32)
-    _native.ngram_distributions(tables.data_ptr(), buckets, orders, unigram.data_ptr(), vocab, x.data_ptr(),
-                                 x.shape[0], x.shape[1], bos, out.data_ptr(), features.data_ptr())
-    return out, features
-
 _native.corpus_index_sort.argtypes = [_pointer, _pointer, ctypes.c_int32]
 _native.corpus_index_sort.restype = ctypes.c_int32
 _native.corpus_index_shares.argtypes = [_pointer, _pointer, _int64, _pointer, _int, _pointer, _pointer, _int, _int,
                                         _int64, _int, _int, _int, _pointer, _pointer, _pointer, _pointer, _pointer]
 _native.corpus_index_distributions.argtypes = [_pointer, _pointer, _int64, _pointer, _int, _pointer, _int, _int,
                                                _int64, _int, _int, _int, _pointer, _pointer, _pointer, _pointer]
-_native.corpus_index_suggest.argtypes = [_pointer, _pointer, _int64, _pointer, _int, _pointer, _int, _int, _int64,
-                                         _int, _int, _pointer, _pointer, _pointer]
 _native.corpus_index_exact_shares.argtypes = [_pointer, _pointer, _int64, _int64, _pointer, _int, _pointer, _pointer,
                                               _int, _int, _int64, _int, _int, _pointer, _pointer, _pointer, _pointer,
                                               _pointer]
@@ -101,19 +51,6 @@ def corpus_index_shares(text, suffixes, first, vocab, x, y, bos, orders, samples
                             lowest.data_ptr(), discounts.data_ptr(), counted.data_ptr(), passed.data_ptr(),
                             features.data_ptr())
     return counted, passed, features
-
-
-def corpus_index_suggest(text, suffixes, first, vocab, x, bos, orders, samples):
-    """What the corpus suggests at each position of x (B, T): the token that most often followed the longest context
-    that it holds (-1 if none), that context's length (0 if none) and the token's share of the occurrences counted."""
-    x = _tokens(x)
-    predicted = torch.empty(x.shape, dtype=torch.int64)
-    length = torch.empty(x.shape, dtype=torch.int32)
-    share = torch.empty(x.shape, dtype=torch.float32)
-    _native.corpus_index_suggest(text.ctypes.data, suffixes.ctypes.data, len(text), first.ctypes.data, vocab,
-                                 x.data_ptr(), x.shape[0], x.shape[1], bos, orders, samples, predicted.data_ptr(),
-                                 length.data_ptr(), share.data_ptr())
-    return predicted, length, share
 
 
 def corpus_index_exact_shares(text, suffixes, last, first, vocab, x, y, bos, orders, lowest, priors):
@@ -1007,8 +944,8 @@ def scalar_prelu_bwd(x, slope, grad_out, need_x=True, need_slope=True, num_threa
 @cache
 def _ops_v2_kernels():
     try:
-        sm_fwd = _native.attn_masked_softmax_doc_inplace_f32
-        sm_bwd = _native.attn_softmax_bwd_doc_inplace_f32
+        sm_fwd = _native.attn_masked_softmax_inplace_f32
+        sm_bwd = _native.attn_softmax_bwd_inplace_f32
         rm_fwd = _native.residual_mix_fwd_f32
         rm_bwd = _native.residual_mix_bwd_f32
         rn_fwd = _native.rms_norm_fwd_f32
@@ -1020,11 +957,9 @@ def _ops_v2_kernels():
         hf_fwd = _native.hierarchical_full_logprobs_f32
     except (AttributeError, OSError):
         return None
-    sm_fwd.argtypes = [_pointer, _pointer, _int64, _int64, _int64, _int64, _int64, _int64, _int64, _int64, _float, _int]
+    sm_fwd.argtypes = [_pointer, _int64, _int64, _int64, _int64, _int64, _int64, _float, _int]
     sm_fwd.restype = None
-    sm_bwd.argtypes = [
-        _pointer, _pointer, _pointer, _int64, _int64, _int64, _int64, _int64, _int64, _int64, _int64, _float, _int
-    ]
+    sm_bwd.argtypes = [_pointer, _pointer, _int64, _int64, _int64, _int64, _int64, _int64, _float, _int]
     sm_bwd.restype = None
     rm_fwd.argtypes = [_pointer, _pointer, _float, _float, _pointer, _int64, _int]
     rm_fwd.restype = None
@@ -1060,38 +995,19 @@ def _check_cpu_f32_inplace(tensor, name):
         raise ValueError(f"{name} must be a contiguous positive-stride CPU float32 tensor")
 
 
-def _prepare_min_key(min_key, BH, q0, bq):
-    if min_key is None:
-        return None, 0, BH, 1, q0 + bq
-    if not isinstance(min_key, torch.Tensor) or min_key.device.type != "cpu" or min_key.dtype != torch.int64:
-        raise ValueError("min_key must be a CPU int64 tensor")
-    if min_key.ndim != 2:
-        raise ValueError(f"min_key must be 2D (B, T), got shape {tuple(min_key.shape)}")
-    B, T = min_key.shape
-    if B <= 0 or BH % B != 0:
-        raise ValueError(f"min_key batch size {B} must be > 0 and divide BH={BH}")
-    if q0 < 0 or q0 + bq > T:
-        raise ValueError(f"query slice [{q0}, {q0 + bq}) out of range for min_key length {T}")
-    if min_key.is_neg() or not min_key.is_contiguous():
-        min_key = min_key.resolve_neg().contiguous()
-    return min_key, min_key.data_ptr(), B, BH // B, T
-
-
-def attn_masked_softmax_inplace(scores, q0, k_min, window, scale, min_key=None, num_threads=None):
-    """In-place causal/banded/doc-isolated softmax on contiguous CPU float32 `scores` of shape (BH, bq, L)."""
+def attn_masked_softmax_inplace(scores, q0, k_min, window, scale, num_threads=None):
+    """In-place causal/banded softmax on contiguous CPU float32 `scores` of shape (BH, bq, L)."""
     _check_cpu_f32_inplace(scores, "scores")
     if scores.ndim != 3:
         raise ValueError(f"scores must be 3D (BH, bq, L), got shape {tuple(scores.shape)}")
     BH, bq, L = scores.shape
-    mk_ref, mk_ptr, B, H, T = _prepare_min_key(min_key, BH, q0, bq)
     if BH and bq and L:
         nt = torch.get_num_threads() if num_threads is None else num_threads
-        _ops_v2_kernels()[0](scores.data_ptr(), mk_ptr, B, H, T, bq, L, q0, k_min, window, float(scale), nt)
-    del mk_ref
+        _ops_v2_kernels()[0](scores.data_ptr(), BH, bq, L, q0, k_min, window, float(scale), nt)
     return scores
 
 
-def attn_softmax_bwd_inplace(probs, d_buf, q0, k_min, window, scale, min_key=None, num_threads=None):
+def attn_softmax_bwd_inplace(probs, d_buf, q0, k_min, window, scale, num_threads=None):
     """In-place softmax backward: d_buf <- probs * (d_buf - rowsum(probs * d_buf)) * scale on (BH, bq, L)."""
     _check_cpu_f32_inplace(probs, "probs")
     _check_cpu_f32_inplace(d_buf, "d_buf")
@@ -1100,11 +1016,9 @@ def attn_softmax_bwd_inplace(probs, d_buf, q0, k_min, window, scale, min_key=Non
             f"probs and d_buf must have identical 3D shape (BH, bq, L), got {tuple(probs.shape)} and {tuple(d_buf.shape)}"
         )
     BH, bq, L = probs.shape
-    mk_ref, mk_ptr, B, H, T = _prepare_min_key(min_key, BH, q0, bq)
     if BH and bq and L:
         nt = torch.get_num_threads() if num_threads is None else num_threads
-        _ops_v2_kernels()[1](probs.data_ptr(), d_buf.data_ptr(), mk_ptr, B, H, T, bq, L, q0, k_min, window, float(scale), nt)
-    del mk_ref
+        _ops_v2_kernels()[1](probs.data_ptr(), d_buf.data_ptr(), BH, bq, L, q0, k_min, window, float(scale), nt)
     return d_buf
 
 

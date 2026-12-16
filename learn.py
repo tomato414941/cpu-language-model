@@ -24,10 +24,10 @@ that the cooling is part of its training); --cooldown-shape chooses how they fal
 share of the recipe's learning rates. Each measured point keeps its checkpoint (to branch from) and the scored
 weights (to score again on other sets with score.py) in points/; run.json records each start's settings.
 
---ngram-orders adds hashed n-gram tables to the input of the line's model; --parts adds parts that predict beside it,
-mixed by a gate (parts.py). Both can join a run that has been going without them. The model learns from its own loss,
-so that it stands without its parts; with --mixture-loss it learns, for that share, from the mixture's loss instead,
-which asks little of it where a part already predicts the token.
+--parts adds parts that predict beside the model, mixed by a gate (parts.py), and can join a run that has been
+going without them. The model learns from its own loss, so that it stands without its parts; with --mixture-loss it
+learns, for that share, from the mixture's loss instead, which asks little of it where a part already predicts the
+token.
 
     python learn.py --out runs/main --parts cache
     python learn.py --out runs/original --model original --cooldown 0.1 --hours 24
@@ -40,7 +40,6 @@ import json
 import math
 import os
 import platform
-import random
 import resource
 import shutil
 import signal
@@ -52,16 +51,14 @@ import olmes_measure
 import torch
 
 from count_table import CountTable, DEFAULT_COUNT_OUTPUT_MAX_WEIGHT
-from corpus_index import suggester
 from corpus_index_server import open_corpus_index
-from gpt import GPT, GPTConfig, SPARSE, TABLES, current_names
-from in_context_cache import DEFAULT_MAX_ORDER, DEFAULT_MAX_WEIGHT, MAX_ORDER
+from gpt import GPT, GPTConfig, SPARSE, current_names
 from evaluation import SELECTION
 from olmes import RC_SUITES, SUITES
 from olmes import evaluate as evaluate_olmes
 from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, Mixture, mix, part_outputs
-from stream import best_fit_rows, held_out, interleaved_rows, mixture, pack_tails_rows, packed_rows, source, source_paths
+from stream import best_fit_rows, held_out, mixture, packed_rows, source, source_paths
 from tokenizer import Tokenizer
 
 EVAL_LENGTH = 2048  # the longest input read when scoring
@@ -105,10 +102,6 @@ RECIPES = {
 # adopted each there. --findings takes them by name or by group; each changes the model's training here.
 FINDINGS = {
     "muon-beta2": "030f949: Muon averages its second moments over more updates, beta2 0.95 instead of 0.80",
-    "source-projection": "28fe9d0: within each mixer and MLP, the gradients of an update's microbatches, one source "
-                         "each, are projected apart where they conflict (PCGrad), before Muon takes their sum",
-    "lookahead": "668ab61: slow weights move halfway to the model's every five updates, and the model takes them "
-                 "(Lookahead); a point measures the model just after such a step",
     "attention-local": "1b14440: each query, key and value channel mixed with its two earlier positions'",
     "attention-norm": "18e5029: the attention's output normalized before its projection",
     "mlp-norm": "5010a03: a SiLU-gated MLP's hidden products normalized before its projection",
@@ -118,21 +111,17 @@ FINDINGS = {
     "spelling-groups": "55715f6: tokens spelled alike but for case, accents and spaces read the pair tables' same rows",
     "spelling-trigrams": "93f2b44: the mean of 4,096 learned rows of byte trigrams of each token's spelling joins its "
                          "embedding",
-    "output-spelling": "d97bc55: the head's groups hold the tokens in the order of their bytes, not of their ids",
-    "interleaved-rows": "4c46465: each source's batches regrouped eight at a time, so that a batch's rows go into "
-                        "several updates (stream.interleaved_rows)",
     "gated-states": "ede4d6d and d99c2e4: recurrent states that the input opens and closes through a low-rank gate "
                     "(gpt.GatedMemory) in place of the gated convolutions",
 }
-FINDING_GROUPS = {"optimizer": ["muon-beta2", "source-projection", "lookahead"],
+FINDING_GROUPS = {"optimizer": ["muon-beta2"],
                   "layers": ["attention-local", "attention-norm", "mlp-norm", "mlp-shift", "branch-tanh", "head-slope"],
-                  "inputs": ["spelling-groups", "spelling-trigrams"], "outputs": ["output-spelling"],
-                  "data": ["interleaved-rows"], "memory": ["gated-states"]}
+                  "inputs": ["spelling-groups", "spelling-trigrams"],
+                  "memory": ["gated-states"]}
 # the findings that are the model's, with the GPTConfig field that each sets and its value, or what makes the value
 # from the recipe's; the others are its training's
 MODEL_FINDINGS = {**{name: (name.replace("-", "_"), True) for name in FINDING_GROUPS["layers"]},
                   "spelling-groups": ("spelling_groups", True), "spelling-trigrams": ("spelling_trigrams", 4096),
-                  "output-spelling": ("output_spelling", True),
                   "gated-states": ("mixers", lambda mixers: mixers.replace("C", "M"))}
 
 
@@ -170,119 +159,6 @@ def spread(model, microbatches, pool, processors):
             if part is not None:
                 weight.grad = part if weight.grad is None else weight.grad + part
     return total
-
-
-class SourceProjection:
-    """The gradients of an update's microbatches, each from one source, projected apart where they conflict, within
-    each block's mixer and MLP: of the Muon weights there, each microbatch's gradient is kept (capture), and at the
-    end of the update (finish) each module's gradients are summed after PCGrad (Yu et al. 2020) has taken from each
-    the part that points against another's, the others taken in a random order. Muon then steps on that sum. The
-    other weights' gradients add up over the microbatches as before. As cpu-language-model-autoresearch's
-    ModuleGradientProjection at 28fe9d0."""
-
-    def __init__(self, model, optimizer, microbatches):
-        muon = {id(p) for group in optimizer.param_groups if group["kind"] == "muon" for p in group["params"]}
-        self.params, self.modules, offset = [], [], 0
-        for layer in range(model.config.n_layer):
-            for part in ("attn", "mlp"):
-                prefix = f"transformer.h.{layer}.{part}."
-                params = [p for name, p in model.named_parameters() if name.startswith(prefix) and id(p) in muon]
-                if params:
-                    self.modules.append((offset, offset + sum(p.numel() for p in params)))
-                    self.params += params
-                    offset = self.modules[-1][1]
-        self.microbatches, self.captured = microbatches, 0
-        self.gradients = torch.empty(microbatches, offset)
-        self.combined = torch.empty(offset)
-        self.rng = random.Random(42)
-
-    @torch.no_grad()
-    def capture(self, micro):
-        """Keep the microbatch's gradients of the projected weights, and clear them for the next."""
-        if micro != self.captured:
-            raise RuntimeError("microbatches are captured in order")
-        torch.cat([p.grad.reshape(-1) for p in self.params], out=self.gradients[micro])
-        for p in self.params:
-            p.grad = None
-        self.captured += 1
-
-    @torch.no_grad()
-    def finish(self):
-        """Give the projected weights their update's gradients: in each module, the sum after PCGrad."""
-        if self.captured != self.microbatches:
-            raise RuntimeError("every microbatch is captured before the projection")
-        orders = []
-        for i in range(self.microbatches):
-            order = [j for j in range(self.microbatches) if j != i]
-            self.rng.shuffle(order)
-            orders.append(order)
-        for start, end in self.modules:
-            values = self.gradients[:, start:end]
-            gram = (values.double() @ values.double().T).tolist()
-            weights = [0.0] * self.microbatches  # each gradient's share of the sum after the projections
-            for i, order in enumerate(orders):
-                own = [float(k == i) for k in range(self.microbatches)]
-                for j in order:
-                    inner = math.fsum(own[k] * gram[k][j] for k in range(self.microbatches))
-                    if gram[j][j] > 0 and inner < 0:
-                        own[j] -= inner / gram[j][j]
-                weights = [w + o for w, o in zip(weights, own)]
-            torch.mv(values.T, values.new_tensor(weights), out=self.combined[start:end])
-        offset = 0
-        for p in self.params:
-            p.grad = self.combined[offset:offset + p.numel()].view_as(p)
-            offset += p.numel()
-        self.captured = 0
-
-
-class Lookahead:
-    """Slow weights that move `alpha` of the way to the model's weights every `every` updates, the model then taking
-    them (Zhang et al. 2019), over all of its weights, the tables' rows that no batch read included."""
-
-    def __init__(self, parameters, every=5, alpha=0.5):
-        self.parameters = list(parameters)
-        self.slow = [p.detach().clone() for p in self.parameters]
-        self.every, self.alpha, self.pending = every, alpha, 0
-
-    @torch.no_grad()
-    def synchronize(self):
-        """Move the slow weights and give them to the model, if the model has stepped since the last time."""
-        if self.pending:
-            torch._foreach_lerp_(self.slow, self.parameters, self.alpha)
-            torch._foreach_copy_(self.parameters, self.slow)
-            self.pending = 0
-
-    def step(self):
-        self.pending += 1
-        if self.pending == self.every:
-            self.synchronize()
-
-    def state_dict(self):
-        return dict(slow=self.slow, pending=self.pending)
-
-    @torch.no_grad()
-    def load_state_dict(self, state):
-        torch._foreach_copy_(self.slow, state["slow"])
-        self.pending = state["pending"]
-
-
-class RowAdagrad:
-    """Adagrad with one accumulator per row, for a table with sparse gradients. A step reads and writes only the rows
-    that the batch used, so it costs the same whatever the table's size, and the state is one number per row."""
-
-    def __init__(self, weight, lr, eps=1e-8):
-        self.weight, self.lr, self.peak, self.eps = weight, lr, lr, eps   # peak: the rate that a schedule scales
-        self.sums = torch.zeros(weight.shape[0])
-
-    @torch.no_grad()
-    def step(self):
-        if self.weight.grad is None:  # the batch read none of the table's rows
-            return
-        grad = self.weight.grad.coalesce()
-        rows, values = grad.indices()[0], grad.values()
-        self.sums.index_add_(0, rows, values.square().mean(1))
-        self.weight.index_add_(0, rows, values * (-self.lr / (self.sums[rows].sqrt() + self.eps))[:, None])
-        self.weight.grad = None
 
 
 def batch_losses(model, gate, parts, x, y, mixture_loss=0.0):
@@ -368,25 +244,13 @@ def planned_scale(seconds, decay_over, shape="linear"):
     return 1.0 if decay_over is None else cooling_scale(seconds / (decay_over * 3600), shape)
 
 
-def skyladder_window(progress, start, full_window, full_fraction):
-    """Linearly grow the training attention window cap from `start` to `full_window` over `full_fraction` of the run."""
-    if not math.isfinite(full_fraction) or not (0.0 < full_fraction <= 1.0):
-        raise ValueError(f"full_fraction must be finite and in (0, 1], got {full_fraction!r}")
-    if start <= 0 or start >= full_window:
-        return full_window
-    done = min(1.0, max(0.0, progress / full_fraction))
-    return min(full_window, max(start, int(round(start + done * (full_window - start)))))
-
-
-def set_rates(optimizer, tables, gate_optimizer, gate_lr, rate, weight_decay):
-    """Give the optimizers their learning rates at `rate` of their peak (the recipe's rates, the tables' and the
-    gate's), and Muon its weight decay (and the hashed MLPs' blocks theirs, in the scale of their rate)."""
+def set_rates(optimizer, gate_optimizer, gate_lr, rate, weight_decay):
+    """Give the optimizers their learning rates at `rate` of their peak (the recipe's rates and the gate's), and Muon
+    its weight decay."""
     for group in optimizer.param_groups:
         group["lr"] = group["initial_lr"] * rate
-        if group["kind"] in ("muon", "block_adamw"):
-            group["weight_decay"] = weight_decay * group.get("weight_decay_scale", 1.0)
-    for table in tables.values():
-        table.lr = table.peak * rate
+        if group["kind"] == "muon":
+            group["weight_decay"] = weight_decay
     if gate_optimizer:
         for group in gate_optimizer.param_groups:
             group["lr"] = gate_lr * rate
@@ -402,22 +266,6 @@ def save_scored(point, model, parts, gate, shared, **settings):
         states = {}
     torch.save(dict(settings, config=dataclasses.asdict(model.config), model=weights, parts=[p.name for p in parts],
                     gate=gate.state_dict(), part_states=states, shared=shared), os.path.join(point, "scored.pt"))
-
-
-def with_more_rows(weights, model):
-    """Saved weights ({name: tensor}) with each n-gram table that the model has more rows of repeated to the model's
-    size, and how many times each was repeated ({name: times}). A table's row is an n-gram's hash modulo the rows,
-    so in a table of a whole multiple of the rows every n-gram finds what its old row had learned, and the model
-    predicts as before; the n-grams that shared a row can then come apart."""
-    weights, times = dict(weights), {}
-    for name, weight in model.named_parameters():
-        if name.startswith("ngrams.") and name in weights and len(weight) != len(weights[name]):
-            times[name], rest = divmod(len(weight), len(weights[name]))
-            if rest or not times[name]:
-                raise RuntimeError(f"{name}: {len(weight)} rows are not a multiple of the checkpoint's "
-                                   f"{len(weights[name])}")
-            weights[name] = weights[name].repeat(times[name], 1)
-    return weights, times
 
 
 def keep(checkpoint, path):
@@ -466,24 +314,12 @@ def build(name, vocab, args, bos=0):
     raw_count_out_max_weight = getattr(args, "count_output_max_weight", None)
     count_output_max_weight = (DEFAULT_COUNT_OUTPUT_MAX_WEIGHT if raw_count_out_max_weight is None
                                else raw_count_out_max_weight)
-    in_context_cache = bool(getattr(args, "in_context_cache", False))
-    raw_ic_order = getattr(args, "in_context_order", None)
-    raw_ic_max_weight = getattr(args, "in_context_max_weight", None)
-    in_context_order = DEFAULT_MAX_ORDER if raw_ic_order is None else raw_ic_order
-    in_context_max_weight = DEFAULT_MAX_WEIGHT if raw_ic_max_weight is None else raw_ic_max_weight
-    raw_heads = getattr(args, "heads", None)
     raw_mlp_hidden = getattr(args, "mlp_hidden", None)
-    exclusive_attention = bool(getattr(args, "exclusive_attention", False))
-    pair_signs = bool(getattr(args, "pair_signs", False))
-    stem = bool(getattr(args, "stem", False))
-    doc_mask = bool(getattr(args, "doc_mask", False))
     if name != "original":
         if raw_count_out_max_weight is not None and not count_output:
             raise ValueError("--count-output-max-weight requires --count-output")
         # heads of 128 dimensions of the model's width (or as wide as the recipe says), one head below that
-        heads = max(1, args.width // recipe.get("head_width", 128)) if raw_heads is None else raw_heads
-        if heads < 1:
-            raise ValueError("--heads must be at least 1")
+        heads = max(1, args.width // recipe.get("head_width", 128))
         architecture = recipe.get("architecture", lambda width: {})(args.width)
         for finding in recipe_findings(name, getattr(args, "findings", [])):
             if finding in MODEL_FINDINGS:
@@ -501,56 +337,14 @@ def build(name, vocab, args, bos=0):
         # windows shorter than a row are attended in chunks of 128 queries above the recipe's row length
         return GPT(GPTConfig(sequence_len=EVAL_LENGTH, vocab_size=vocab, train_length=recipe["length"],
                              n_layer=args.layers, n_embd=args.width, n_head=heads, n_kv_head=heads,
-                             ngram_orders=tuple(args.ngram_orders),
-                             ngram_rows=args.ngram_rows if args.ngram_orders else 0,
-                             ngram_width=args.ngram_width if args.ngram_orders else 0,
-                             match_table=args.match_table, match_bos=bos,
-                             state_heads=args.state_heads, state_keys=args.state_keys, state_dims=args.state_dims,
-                             memory_sub_keys=getattr(args, "memory_keys", 0),
-                             memory_key_dim=getattr(args, "memory_key_dim", 128),
-                             memory_topk=getattr(args, "memory_topk", 8),
-                             memory_layer=getattr(args, "memory_layer", 1),
-                             mlp_blocks=getattr(args, "mlp_blocks", 0), mlp_active=getattr(args, "mlp_active", 1),
-                             exit_layer=getattr(args, "exit_layer", 0), exit_share=getattr(args, "exit_share", 0.5),
-                             deep_loops=getattr(args, "deep_loops", 1),
-                             index_suggestions=bool(getattr(args, "index_suggestions", None)),
                              count_table=bool(getattr(args, "count_table", None)),
                              count_output=count_output,
                              count_output_max_weight=count_output_max_weight,
-                             code_syntax=getattr(args, "code_syntax", False),
-                             in_context_cache=in_context_cache,
-                             in_context_order=in_context_order,
-                             in_context_bos=bos,
-                             in_context_max_weight=in_context_max_weight,
-                             exclusive_attention=exclusive_attention,
-                             pair_signs=pair_signs,
-                             stem=stem,
-                             doc_mask=doc_mask,
-                             doc_bos=bos,
                              **architecture))
-    if raw_heads is not None:
-        raise ValueError("--heads requires a GPT recipe")
     if raw_mlp_hidden is not None:
         raise ValueError("--mlp-hidden requires a GPT recipe")
-    if exclusive_attention:
-        raise ValueError("--exclusive-attention requires a GPT recipe")
-    if pair_signs:
-        raise ValueError("--pair-signs requires a GPT recipe")
-    if stem:
-        raise ValueError("--stem requires a GPT recipe")
-    if doc_mask:
-        raise ValueError("--doc-mask requires a GPT recipe")
-    if getattr(args, "mlp_blocks", 0) or getattr(args, "mlp_active", 1) != 1:
-        raise ValueError("--mlp-blocks requires a GPT recipe")
-    if getattr(args, "code_syntax", False):
-        raise ValueError("--code-syntax requires a GPT recipe")
-    if (getattr(args, "exit_layer", 0) or getattr(args, "exit_share", 0.5) != 0.5
-            or getattr(args, "deep_loops", 1) != 1):
-        raise ValueError("--exit-layer, --exit-share and --deep-loops require a GPT recipe")
     if count_output or raw_count_out_max_weight is not None:
         raise ValueError("--count-output is supported only for the line's GPT models, not --model original")
-    if in_context_cache or raw_ic_order is not None or raw_ic_max_weight is not None:
-        raise ValueError("--in-context-cache is supported only for the line's GPT models, not --model original")
     # the original's own size knob: width = 64 * depth rounded up to heads of 128 (depth 8: width 512, 4 heads)
     width = -(-64 * args.depth // 128) * 128
     return OriginalGPT(OriginalConfig(sequence_len=EVAL_LENGTH, vocab_size=vocab, n_layer=args.depth,
@@ -588,14 +382,6 @@ def held_weights(model, only):
             if only and not name.startswith(SPARSE) and not name.startswith(tuple(only))]
 
 
-def balance_exits(model, learn, held):
-    """After an update, the share of its tokens that went on through the blocks after --exit-layer (gpt.GPT.deep;
-    None without a router). The router's bias moves toward letting on --exit-share of them, unless the layers do not
-    learn (--learn tables) or --only leaves the bias out."""
-    frozen = learn == "tables" or any(parameter is model.exit_bias for parameter, _ in held)
-    return model.balance_exits(update=not frozen)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", default="runs/main")
@@ -604,8 +390,6 @@ def main():
     parser.add_argument("--depth", type=int, default=8, help="the original model's depth, which sets its width")
     parser.add_argument("--layers", type=int, default=4, help="the line's model's layers")
     parser.add_argument("--width", type=int, default=128, help="the line's model's width")
-    parser.add_argument("--heads", type=int, default=None,
-                        help="number of attention heads (default: width // recipe head_width, at least 1)")
     parser.add_argument("--mlp-hidden", type=int, default=None,
                         help="SwiGLU MLP hidden width override (default: recipe's)")
     parser.add_argument("--length", type=int, default=None,
@@ -613,14 +397,6 @@ def main():
     parser.add_argument("--window-pattern", default=None,
                         help="each layer's attention window, repeated: S = the recipe's short one, L = --long-window")
     parser.add_argument("--long-window", type=int, default=0, help="the L layers' window (0: everything read)")
-    parser.add_argument("--doc-mask", action="store_true",
-                        help="isolate self-attention across BOS document boundaries within packed rows")
-    parser.add_argument("--skyladder-start", type=int, default=0,
-                        help="initial training attention window cap for SkyLadder linear growth (0: disabled)")
-    parser.add_argument("--skyladder-full", type=float, default=0.6,
-                        help="fraction of --decay-over at which SkyLadder reaches the full attention window, in (0, 1]")
-    parser.add_argument("--pack-tails", action="store_true",
-                        help="pack training rows with tail-preserving best-fit packing (stream.pack_tails_rows)")
     parser.add_argument("--mix", nargs="+", default=["fineweb-edu:2", "finemath-4plus:1", "common-pile:1"],
                         help="training sources and their weights; fineweb-edu rows are packed best-fit")
     parser.add_argument("--hours", type=float, default=None,
@@ -646,35 +422,6 @@ def main():
                              "time, and the later points' hours with it")
     parser.add_argument("--average", type=float, default=0.998, help="decay per update of the weights' moving average")
     parser.add_argument("--checkpoint-minutes", type=float, default=30)
-    parser.add_argument("--memory-keys", type=int, default=0,
-                        help="a product-key memory of this many sub-keys a half, so of its square of rows (0: none)")
-    parser.add_argument("--memory-key-dim", type=int, default=128, help="the width of the memory's query")
-    parser.add_argument("--memory-topk", type=int, default=8, help="the memory's rows that each token reads")
-    parser.add_argument("--memory-layer", type=int, default=1, help="the block after which the memory adds its rows")
-    parser.add_argument("--mlp-blocks", type=int, default=0,
-                        help="split each SiLU-gated MLP into this many blocks of hidden units, of which each token "
-                             "uses --mlp-active, chosen by hashing the token (gpt.HashedMLP; 0: one dense MLP)")
-    parser.add_argument("--mlp-active", type=int, default=1,
-                        help="the blocks that each token uses, each the MLP's width divided by this")
-    parser.add_argument("--exclusive-attention", action="store_true",
-                        help="enable Gated XSA (subtract learned per-head projection along own value)")
-    parser.add_argument("--pair-signs", action="store_true",
-                        help="multiply pair-table embeddings by deterministic +/-1 per-pair sign vectors")
-    parser.add_argument("--stem", action="store_true",
-                        help="replace SwiGLU up-projections on alternating layers with sparse STEM token tables")
-    parser.add_argument("--exit-layer", type=int, default=0,
-                        help="after this many blocks, a router at each position lets the token on through the other "
-                             "blocks or has it leave with what it has (gpt.GPT.deep; 0: every token reads every block)")
-    parser.add_argument("--exit-share", type=float, default=0.5,
-                        help="the share of the tokens that the router lets on (1: all of them, without a router)")
-    parser.add_argument("--deep-loops", type=int, default=1,
-                        help="the times that the tokens let on read the blocks after --exit-layer, with the same "
-                             "weights")
-    parser.add_argument("--index-suggestions", default=None, metavar="DIRECTORY",
-                        help="a corpus index whose suggestion at each position (the token that most often followed "
-                             "the longest context it holds, by that context's length and the token's share) the "
-                             "model reads through a table that starts at zero; it must hold none of the documents "
-                             "that the run learns from")
     parser.add_argument("--count-table", default=None, metavar="DIRECTORY",
                         help="a precomputed COUNT n-gram table (count_table.py) whose candidate hints are gated "
                              "into the residual stream; it must hold none of the documents that the run learns from")
@@ -687,34 +434,6 @@ def main():
     parser.add_argument("--count-output-max-weight", type=float, default=None,
                         help=f"upper bound on the COUNT output mixture weight "
                              f"(default: {DEFAULT_COUNT_OUTPUT_MAX_WEIGHT:g})")
-    parser.add_argument("--code-syntax", action="store_true",
-                        help="condition predictions on the brackets, strings, comments and indentation read so far")
-    parser.add_argument("--in-context-cache", action="store_true",
-                        help="enable causal in-context higher-order suffix working memory (residual hint and gated "
-                             "output mixture; in_context_cache.py)")
-    parser.add_argument("--in-context-order", type=int, default=None,
-                        help=f"longest in-context suffix length tracked per document (1..{MAX_ORDER}, "
-                             f"default: {DEFAULT_MAX_ORDER})")
-    parser.add_argument("--in-context-max-weight", type=float, default=None,
-                        help=f"upper bound on the in-context cache output mixture weight "
-                             f"(default: {DEFAULT_MAX_WEIGHT:g})")
-    parser.add_argument("--ngram-orders", type=int, nargs="*", default=[])
-    parser.add_argument("--ngram-rows", type=int, default=1 << 19)
-    parser.add_argument("--ngram-width", type=int, default=0,
-                        help="width of the n-gram tables (0: the model's width); narrower ones are projected up")
-    parser.add_argument("--ngram-lr", type=float, default=0.01)
-    parser.add_argument("--match-table", type=int, default=0, metavar="LENGTH",
-                        help="show the model what an earlier repeat of at least so many tokens was followed by, "
-                             "through a table added to its input")
-    parser.add_argument("--state-heads", type=int, default=0,
-                        help="tables read by the final hidden state (state_tables.py): how many")
-    parser.add_argument("--state-keys", type=int, default=256,
-                        help="the keys of each of a state table's two groups; it has their square in rows")
-    parser.add_argument("--state-dims", type=int, default=16, help="the directions of a state table's group")
-    parser.add_argument("--state-lr", type=float, default=0.01)
-    parser.add_argument("--learn", choices=["all", "tables", "layers"], default="all",
-                        help="which of the model's weights learn: all of them, the tables alone (the n-gram, match "
-                             "and state tables), or all but the tables; the gate learns in every case")
     parser.add_argument("--only", nargs="+", default=None, metavar="PREFIX",
                         help="of the weights that are not tables, only those whose names start with one of these "
                              "learn (as transformer.h.3. or lm_head.); the others keep their values")
@@ -746,20 +465,8 @@ def main():
     args = parser.parse_args()
     findings = recipe_findings(args.model, args.findings)
     if args.model == "original":
-        if args.heads is not None:
-            parser.error("--heads requires a GPT recipe")
         if args.mlp_hidden is not None:
             parser.error("--mlp-hidden requires a GPT recipe")
-        if args.exclusive_attention:
-            parser.error("--exclusive-attention requires a GPT recipe")
-        if args.pair_signs:
-            parser.error("--pair-signs requires a GPT recipe")
-        if args.stem:
-            parser.error("--stem requires a GPT recipe")
-        if args.doc_mask:
-            parser.error("--doc-mask requires a GPT recipe")
-        if args.skyladder_start > 0:
-            parser.error("--skyladder-start requires a GPT recipe")
     else:
         arch_recipe = RECIPES[args.model]
         architecture = arch_recipe.get("architecture", lambda width: {})(args.width)
@@ -768,36 +475,11 @@ def main():
                 field, value = MODEL_FINDINGS[finding]
                 architecture[field] = value(architecture.get(field, getattr(GPTConfig, field))) if callable(value) \
                     else value
-        heads = max(1, args.width // arch_recipe.get("head_width", 128)) if args.heads is None else args.heads
-        if heads < 1:
-            parser.error("--heads must be at least 1")
-        attn_dim = architecture.get("attention_dim") or args.width
-        if attn_dim < 2 or attn_dim % heads != 0 or (attn_dim // heads) % 2 != 0:
-            parser.error(
-                f"--heads {heads} must divide attention dimension {attn_dim} with an even head_dim >= 2"
-            )
         if args.mlp_hidden is not None:
             if args.mlp_hidden < 1:
                 parser.error("--mlp-hidden must be at least 1")
             if architecture.get("mlp", GPTConfig.mlp) != "swiglu":
                 parser.error("--mlp-hidden requires a SwiGLU MLP recipe")
-        if args.pair_signs and not architecture.get("pair_buckets"):
-            parser.error("--pair-signs requires a recipe with pair_buckets")
-        if args.stem:
-            if architecture.get("mlp", GPTConfig.mlp) != "swiglu" or args.mlp_blocks:
-                parser.error("--stem requires dense SwiGLU MLPs (mlp='swiglu' and --mlp-blocks 0)")
-            if args.layers < 2:
-                parser.error("--stem requires at least 2 layers")
-    if args.model == "original" and (args.mlp_blocks or args.mlp_active != 1):
-        parser.error("--mlp-blocks requires a GPT recipe")
-    if args.code_syntax and args.model == "original":
-        parser.error("--code-syntax requires a GPT recipe")
-    if args.model == "original" and (args.exit_layer or args.exit_share != 0.5 or args.deep_loops != 1):
-        parser.error("--exit-layer, --exit-share and --deep-loops require a GPT recipe")
-    if not 0 < args.exit_share <= 1 or args.deep_loops < 1 or args.exit_layer < 0:
-        parser.error("--exit-share is in (0, 1], --deep-loops at least 1 and --exit-layer at least 0")
-    if args.deep_loops != 1 and not args.exit_layer:
-        parser.error("--deep-loops loops the blocks after --exit-layer")
     if args.count_table_mmap and not args.count_table:
         parser.error("--count-table-mmap requires --count-table")
     if args.count_output_max_weight is not None and not args.count_output:
@@ -810,30 +492,10 @@ def main():
         not math.isfinite(args.count_output_max_weight) or not (0.0 <= args.count_output_max_weight < 1.0)
     ):
         parser.error("--count-output-max-weight must be finite and in [0.0, 1.0)")
-    if (args.in_context_order is not None or args.in_context_max_weight is not None) and not args.in_context_cache:
-        parser.error("--in-context-order and --in-context-max-weight require --in-context-cache")
-    if args.in_context_cache and args.model == "original":
-        parser.error("--in-context-cache requires a GPT recipe")
-    if args.in_context_order is not None and not (1 <= args.in_context_order <= MAX_ORDER):
-        parser.error(f"--in-context-order must be in 1..{MAX_ORDER}")
-    if args.in_context_max_weight is not None and (
-        not math.isfinite(args.in_context_max_weight) or not (0.0 <= args.in_context_max_weight < 1.0)
-    ):
-        parser.error("--in-context-max-weight must be finite and in [0.0, 1.0)")
     if args.decay_over is not None and args.cooldown:
         parser.error("--decay-over plans the run's own fall; --cooldown cools a copy of a run at its rates")
     if args.decay_over is not None and (not math.isfinite(args.decay_over) or args.decay_over <= 0):
         parser.error("--decay-over must be finite and > 0")
-    if args.skyladder_start < 0:
-        parser.error("--skyladder-start must be >= 0")
-    if not math.isfinite(args.skyladder_full) or not (0.0 < args.skyladder_full <= 1.0):
-        parser.error("--skyladder-full must be finite and in (0, 1]")
-    if args.skyladder_start > 0:
-        if args.decay_over is None:
-            parser.error("--skyladder-start requires --decay-over")
-        effective_length = args.length or RECIPES[args.model]["length"]
-        if args.skyladder_start > effective_length:
-            parser.error(f"--skyladder-start ({args.skyladder_start}) must be <= row length ({effective_length})")
     mix_spec = parse_mix(args.mix)
     os.makedirs(args.out, exist_ok=True)
     selection = args.selection or os.path.join(args.data, SELECTION)
@@ -850,8 +512,6 @@ def main():
     model.init_weights()
     if hasattr(model, "configure"):  # prepare the vocabulary features before weights are loaded
         model.configure(tokenizer)
-    if args.index_suggestions:
-        model.suggest = suggester(args.index_suggestions, tokenizer.vocab, tokenizer.bos)
     if args.count_table:
         model.count = CountTable(args.count_table, mmap=args.count_table_mmap)
         if model.count.bos != tokenizer.bos or model.count.vocab != tokenizer.vocab:
@@ -861,10 +521,6 @@ def main():
     if "muon-beta2" in findings:
         learning["muon_beta2"] = 0.95
     optimizer = model.setup_optimizer(**learning)
-    lookahead = Lookahead(model.parameters()) if "lookahead" in findings else None
-    # the tables' own optimizers, by the tables' names
-    tables = {name: RowAdagrad(weight, args.state_lr if name.startswith("state_tables.") else args.ngram_lr)
-              for name, weight in model.named_parameters() if name.startswith(TABLES)}
     parts = [PARTS[name](tokenizer.vocab, tokenizer.bos) for name in args.parts]
     parts += [open_corpus_index(entry, tokenizer.vocab, tokenizer.bos) for entry in args.corpus_indexes]
     gate = Gate(model.config.n_embd, parts)
@@ -881,49 +537,32 @@ def main():
 
     def save(path):
         torch.save(dict(model=model.state_dict(), optimizer=optimizer.state_dict(), average=average, state=state,
-                        lookahead=lookahead.state_dict() if lookahead else None,
-                        table_sums={name: table.sums for name, table in tables.items()}, gate=gate.state_dict(),
+                        gate=gate.state_dict(),
                         part_states={part.name: part.state_dict() for part in parts if hasattr(part, "state_dict")}),
                    path + ".part")
         os.replace(path + ".part", path)
 
     def load(path):
         saved = torch.load(path, weights_only=False, mmap=True)  # mapped, so a large table is not held twice
-        weights, repeated = with_more_rows(current_names(saved["model"]), model)
-        missing, unexpected = model.load_state_dict(weights, strict=False)
-        # tables new to the checkpoint start at zero; state tables bring their directions and keys with them
-        if unexpected or any(not name.startswith((*TABLES, "state_tables.")) for name in missing):
+        missing, unexpected = model.load_state_dict(current_names(saved["model"]), strict=False)
+        if missing or unexpected:
             raise RuntimeError(f"the checkpoint does not fit the model: {missing} {unexpected}")
         # copied: the optimizer would keep the mapped tensors, and with them the file, whose room on the disk a
         # later checkpoint that replaces it could then not have
         optimizer.load_state_dict(copy.deepcopy(saved["optimizer"]))
-        sums = saved.get("table_sums", {})
-        if isinstance(sums, list):  # checkpoints from before tables other than the n-gram ones: theirs, in order
-            sums = {f"ngrams.{index}.weight": value for index, value in enumerate(sums)}
-        for name, table in tables.items():
-            if name in sums:  # a table new to the checkpoint starts with none
-                # the rows of a table repeated share what its old rows had gathered, as they will share the updates
-                times = repeated.get(name, 1)
-                table.sums = (sums[name] / times).repeat(times)
         gate.load_state_dict(saved.get("gate", {}), strict=False)  # parts new to the checkpoint start near zero
         for part in parts:
             if part.name in saved.get("part_states", {}):
                 part.load_state_dict(saved["part_states"][part.name])
         average[:] = [value.clone() for value in saved["average"]]
-        if lookahead and saved.get("lookahead"):
-            lookahead.load_state_dict(saved["lookahead"])
-        elif lookahead:  # a run that takes Lookahead up starts its slow weights where it stands
-            lookahead.slow = [p.detach().clone() for p in lookahead.parameters]
         state.clear()
         state.update(saved["state"])
         if "last_eval" not in state:  # checkpoints from before measurement schedules
             state["last_eval"] = state.get("next_eval", 3600.0) - 3600.0
-        return missing
 
     if os.path.exists(checkpoint):
-        added = load(checkpoint)
-        print(f"resumed at step {state['step']} after {state['seconds'] / 3600:.2f} h"
-              + (f", with new tables {added}" if added else ""), flush=True)
+        load(checkpoint)
+        print(f"resumed at step {state['step']} after {state['seconds'] / 3600:.2f} h", flush=True)
     held = held_weights(model, args.only)
     if args.only:
         learning = sum(parameter.numel() for parameter in dense) - sum(value.numel() for _, value in held)
@@ -944,17 +583,11 @@ def main():
         if batch * length % args.length:
             raise ValueError(f"rows of {args.length} do not divide {batch * length} tokens per microbatch")
         batch, length = batch * length // args.length, args.length
-    projection = SourceProjection(model, optimizer, accumulation) if "source-projection" in findings else None
-    if args.workers > 1 and (parts or projection):
-        raise ValueError("--workers learns the model alone, without parts or source-projection")
+    if args.workers > 1 and parts:
+        raise ValueError("--workers learns the model alone, without parts")
     processors = torch.get_num_threads()
     pool = ThreadPoolExecutor(args.workers) if args.workers > 1 else None
     loop = {}
-
-    def run_progress(seconds):
-        if args.decay_over is None:
-            return 0.0
-        return min(1.0, max(0.0, seconds / (args.decay_over * 3600)))
 
     def start_streams():
         streams, loaders = {}, {}
@@ -962,12 +595,7 @@ def main():
             if name in streams:
                 continue
             stream = source(args.data, name, state["consumed"].get(name, 0))
-            if args.pack_tails:
-                loader = pack_tails_rows(stream, tokenizer, batch, length)
-            else:
-                loader = (best_fit_rows if name == "fineweb-edu" else packed_rows)(stream, tokenizer, batch, length)
-            if "interleaved-rows" in findings:
-                loader = interleaved_rows(loader)
+            loader = (best_fit_rows if name == "fineweb-edu" else packed_rows)(stream, tokenizer, batch, length)
             streams[name] = stream
             loaders[name] = loader
         loop["streams"] = streams
@@ -986,7 +614,7 @@ def main():
         """One update with the learning rates (and Muon's weight decay) at `scale` of the run's: --rate of their peak
         for the rates, the recipe's for the weight decay."""
         start = time.time()
-        set_rates(optimizer, tables, gate_optimizer, args.gate_lr, args.rate * scale,
+        set_rates(optimizer, gate_optimizer, args.gate_lr, args.rate * scale,
                   recipe["learning"]["weight_decay"] * scale)
         for group in optimizer.param_groups:
             if group["kind"] == "muon":
@@ -998,7 +626,7 @@ def main():
                            max(1, processors // args.workers))
             torch.set_num_threads(processors)  # the threads set it for the whole process
         else:
-            for micro in range(accumulation):
+            for _ in range(accumulation):
                 x, y = next(loop["batches"])
                 if not parts:
                     loss = model(x, y) / accumulation
@@ -1010,26 +638,14 @@ def main():
                     total += (own / accumulation).item()
                     mixed_total += (mixed / accumulation).item()
                     weights += log_weights.detach().exp().mean((0, 1)) / accumulation
-                if projection:
-                    projection.capture(micro)
-        if projection:
-            projection.finish()
-        if args.learn != "tables":
-            optimizer.step()
-            with torch.no_grad():
-                for parameter, value in held:
-                    parameter.copy_(value)
-        if args.learn != "layers":
-            for table in tables.values():
-                table.step()
+        optimizer.step()
+        with torch.no_grad():
+            for parameter, value in held:
+                parameter.copy_(value)
         if gate_optimizer:
             gate_optimizer.step()
             gate.zero_grad(set_to_none=True)
-        if lookahead:
-            lookahead.step()
         model.zero_grad(set_to_none=True)
-        if hasattr(model, "balance_exits"):
-            loop["deep_share"] = balance_exits(model, args.learn, held)
         if not math.isfinite(total):
             raise RuntimeError(f"the loss became {total} at step {state['step']}")
         state["step"] += 1
@@ -1039,8 +655,6 @@ def main():
 
     def measure():
         """Score the run at this point (unless --points-only), keep the point, and go on from where it stood."""
-        if lookahead:  # the point is the model just after a Lookahead step, from which the run goes on
-            lookahead.synchronize()
         checkpoint_now()  # an interrupted measurement starts again from here
         hours = state["seconds"] / 3600
         point = os.path.join(args.out, "points", f"{hours:09.3f}h")
@@ -1060,11 +674,10 @@ def main():
                 for parameter, value in zip(dense, average):
                     parameter.copy_(value)
         cooled = time.time() - start
-        model.eval()  # scoring teaches the model nothing: its state tables' keys stay where they are
+        model.eval()
         predictor = Mixture(model, parts, gate) if parts else model
         save_scored(point, model, parts, gate, shared=live is not None, kind=args.model, hours=hours,
-                    cooldown=args.cooldown, index_suggestions=args.index_suggestions,
-                    count_table=args.count_table, findings=findings)
+                    cooldown=args.cooldown, count_table=args.count_table, findings=findings)
         result = {}
         if not args.points_only:
             # one file of task scores per predictor, holding its BPB tasks and its accuracy tasks alike
@@ -1117,7 +730,6 @@ def main():
         stop_at = min(stop_at, args.until * 3600)
     last_save, losses, mixed_losses, tokens_since, seconds_since = time.time(), [], [], 0, 0.0
     weight_sums = torch.zeros(1 + len(parts))
-    full_window = min(length, max(model.windows))
     gc.collect()
     gc.freeze()
     gc.disable()
@@ -1129,12 +741,6 @@ def main():
                 write(dict(event="stop", step=state["step"], hours=round(state["seconds"] / 3600, 4)))
                 log.close()
                 return
-        attn_window = None
-        if args.skyladder_start > 0:
-            attn_window = skyladder_window(
-                run_progress(state["seconds"]), args.skyladder_start, full_window, args.skyladder_full
-            )
-            model.attention_window = None if attn_window >= full_window else attn_window
         scale = planned_scale(state["seconds"], args.decay_over, args.cooldown_shape)
         total, mixed_total, weights, elapsed = update(scale)
         with torch.no_grad():
@@ -1151,12 +757,6 @@ def main():
                           rss_mb=resident_mb())
             if args.decay_over is not None:
                 record["rates"] = round(scale, 4)  # the share of the run's rates at this update
-            if attn_window is not None:
-                record["attn_window"] = attn_window
-            if loop.get("deep_share") is not None:  # the share of the last update's tokens that went on
-                record["deep_share"] = round(loop["deep_share"], 4)
-            if tables:
-                record["table_rows_used"] = [int((table.sums > 0).sum()) for table in tables.values()]
             if parts:
                 record["mixed_loss"] = round(sum(mixed_losses) / len(mixed_losses), 4)
                 record["weights"] = dict(zip(["model"] + gate.names,

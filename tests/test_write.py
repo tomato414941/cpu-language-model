@@ -180,42 +180,6 @@ def test_hybrid_pairs_with_temporal_layers_predicts_the_same_with_cached_generat
     torch.testing.assert_close(cached, whole, atol=1e-5, rtol=0)
 
 
-@pytest.mark.parametrize("changes", [dict(mlp_blocks=8, mlp_active=2),
-                                     dict(mlp_blocks=8, mlp_active=2, mlp_shift=True, mlp_norm=True)],
-                         ids=["plain", "shifted"])
-def test_a_model_with_hashed_mlps_writes_what_reading_the_row_whole_predicts(changes):
-    model = hybrid_model(**changes)
-    prompt = corpus()[5:25]
-    reader = Reader.of(model)
-    assert reader is not None
-    with torch.no_grad():
-        whole = model(torch.tensor([prompt]))[0]
-    torch.testing.assert_close(torch.stack([reader.next(token) for token in prompt]), whole, atol=1e-5, rtol=0)
-    written = list(write(model, prompt, 20, temperature=0))
-    read = list(prompt)
-    for token in written:
-        with torch.no_grad():
-            assert token == int(model(torch.tensor([read]))[0, -1].argmax())
-        read.append(token)
-
-
-@pytest.mark.parametrize("changes", [dict(mixers="MAMA", exit_layer=2, deep_loops=2),
-                                     dict(mixers="MAMA", exit_layer=2, deep_loops=2, mlp_shift=True,
-                                          attention_local=True)],
-                         ids=["exits-and-loops", "exits-and-loops-with-shifted-channels"])
-def test_a_model_whose_tokens_leave_writes_alike_keeping_each_positions_computation_or_reading_the_row_again(changes):
-    model = hybrid_model(**changes)
-    assert Reader.of(model) is not None
-    prompt = corpus()[5:25]
-    written = list(write(model, prompt, 20, temperature=0))
-    assert written == list(write(model, prompt, 20, temperature=0, cached=False))
-    read = list(prompt)
-    for token in written:
-        with torch.no_grad():
-            assert token == int(model(torch.tensor([read]))[0, -1].argmax())
-        read.append(token)
-
-
 def test_step_prefill_skip_logits_matches_full_step_and_recompute_with_in_context_cache():
     model = hybrid_model(mixers="MAMA", attention_local=True, mlp_shift=True, mlp_norm=True,
                          branch_tanh=True, head_slope=True)
@@ -274,11 +238,7 @@ def test_step_target_logprob_matches_full_step_across_head_and_builtin_mixtures(
 
     configs = [
         ("plain-slope", dict(mixers="MAMA", head_slope=True)),
-        ("output-places", dict(mixers="MAMA", output_spelling=True, head_slope=True)),
         ("count-output", dict(mixers="MAMA", count_table=True, count_output=True, head_slope=True)),
-        ("builtin-ic", dict(mixers="MAMA", in_context_cache=True, in_context_order=8, in_context_bos=0)),
-        ("count-and-ic", dict(mixers="MAMA", count_table=True, count_output=True,
-                              in_context_cache=True, in_context_order=8, in_context_bos=0)),
     ]
     for name, changes in configs:
         m = hybrid_model(**changes)
@@ -286,12 +246,8 @@ def test_step_target_logprob_matches_full_step_across_head_and_builtin_mixtures(
             m.lm_head.router.weight.normal_(0, 0.25)
             for tail in m.lm_head.tails:
                 tail.weight.normal_(0, 0.25)
-            if m.lm_head.places is not None:
-                m.lm_head.places.copy_(torch.randperm(m.config.vocab_size))
             if m.count_out_gate is not None:
                 m.count_out_gate.weight.normal_(0, 0.25)
-            if m.in_context_gate is not None:
-                m.in_context_gate.weight.normal_(0, 0.25)
         if m.count_embed is not None:
             m.count = ct
 

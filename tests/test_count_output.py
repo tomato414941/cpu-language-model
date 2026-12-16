@@ -108,10 +108,6 @@ def _small_count_output_gpt(table, vocab=64, **cfg_overrides):
             tail.weight.normal_(0, 0.2)
         model.count_out_gate.weight.normal_(0, 0.15)
         model.count_out_gate.bias.copy_(torch.tensor([0.8, 0.2, 0.3, 0.5, 0.7, 0.9, 1.1]))
-        if model.in_context_gate is not None:
-            model.in_context_resid_gates.fill_(0.2)
-            model.in_context_gate.weight.normal_(0, 0.15)
-            model.in_context_gate.bias.fill_(0.4)
     model.count = table
     return model
 
@@ -310,7 +306,6 @@ def test_normalize_count_probs_and_pure_mixture_math_overshoot_duplicates_and_gr
             attention_local=True,
             mlp_shift=True,
             head_slope=True,
-            output_spelling=True,
         ),
         dict(
             n_layer=4,
@@ -318,12 +313,10 @@ def test_normalize_count_probs_and_pure_mixture_math_overshoot_duplicates_and_gr
             mixers="MAMA",
             mlp="swiglu",
             mlp_hidden=16,
-            exit_layer=2,
-            deep_loops=2,
             pair_buckets=(61, 67),
         ),
     ],
-    ids=["attention", "hybrid-pairs-findings", "exits-and-loops"],
+    ids=["attention", "hybrid-pairs-findings", "gated-memory"],
 )
 def test_gpt_count_output_normalization_parity_causality_single_lookup_and_step(tmp_path, arch):
     vocab = 64
@@ -343,10 +336,6 @@ def test_gpt_count_output_normalization_parity_causality_single_lookup_and_step(
     assert int((raw_toks[0, 13] == 5).any(dim=-1).sum()) >= 5
 
     model = _small_count_output_gpt(table, vocab=vocab, **arch).eval()
-    if model.lm_head.places is not None:
-        with torch.no_grad():
-            model.lm_head.places.copy_(torch.randperm(vocab, generator=torch.Generator().manual_seed(11)))
-    assert model.steps() is True
 
     y = torch.roll(probe_x, shifts=-1, dims=1)
     y[0, 5] = -1
@@ -395,166 +384,6 @@ def test_gpt_count_output_normalization_parity_causality_single_lookup_and_step(
             assert torch.allclose(step_h, full_h[0, t], atol=1e-5), t
             assert torch.allclose(prefix_lp, full_lp[0, t], atol=1e-5), t
             assert math.isclose(float(torch.logsumexp(step_lp.double(), dim=-1)), 0.0, abs_tol=1e-5)
-
-
-def test_gpt_count_output_stacked_with_in_context_cache_forward_step_and_training(tmp_path):
-    vocab = 64
-    table, _, _ = _make_table(tmp_path, vocab=vocab)
-    model = _small_count_output_gpt(
-        table,
-        vocab=vocab,
-        n_layer=4,
-        attention_dim=24,
-        mixers="MAMA",
-        mlp="swiglu",
-        mlp_hidden=16,
-        pair_buckets=(61, 67),
-        in_context_cache=True,
-        in_context_order=8,
-        in_context_bos=BOS,
-        in_context_max_weight=0.55,
-    )
-    assert model.steps() is True
-
-    x = torch.tensor(
-        [
-            [BOS, 10, 11, 12, 13, 20, 10, 11, 12, 13, 20, BOS, 5, 6, 7, 8, 9, 5, 6, 7],
-            [BOS, 5, 6, 7, 8, 9, 5, 6, 7, 8, 9, 5, BOS, 40, 41, 42, BOS, 10, 11, 12],
-        ],
-        dtype=torch.long,
-    )
-    y = torch.roll(x, shifts=-1, dims=1)
-    y[0, 3] = -1
-    y[1, -1] = -1
-
-    model.eval()
-    with torch.no_grad():
-        full_lp, full_h = model(x, hidden=True)
-        lse = torch.logsumexp(full_lp.double(), dim=-1)
-        assert torch.allclose(lse, torch.zeros_like(lse), atol=1e-5)
-
-        nll = model(x, y, reduction="none").view(x.shape)
-        valid = y != -1
-        expected = torch.where(valid, -full_lp.gather(-1, y.clamp_min(0)[..., None])[..., 0], torch.zeros_like(nll))
-        assert torch.allclose(nll, expected, atol=1e-5)
-
-        for row, expected_row, expected_h in zip(x, full_lp, full_h):
-            cache = {}
-            for t, tok in enumerate(row.tolist()):
-                step_lp, step_h = model.step(tok, cache)
-                assert torch.allclose(step_lp, expected_row[t], atol=1e-5), t
-                assert torch.allclose(step_h, expected_h[t], atol=1e-5), t
-                assert math.isclose(float(torch.logsumexp(step_lp.double(), dim=-1)), 0.0, abs_tol=1e-5)
-
-    model.train()
-    train_none = model(x, y, reduction="none")
-    train_sum = model(x, y, reduction="sum")
-    train_mean = model(x, y, reduction="mean")
-    assert torch.allclose(train_none.detach().view(x.shape), expected, atol=1e-5)
-    assert (train_none.detach()[~valid.reshape(-1)] == 0.0).all()
-    assert torch.allclose(train_sum.detach(), train_none.detach().sum(), atol=1e-5)
-    assert torch.allclose(train_mean.detach(), train_none.detach().sum() / valid.sum(), atol=1e-5)
-
-    train_mean.backward()
-    grads_stacked = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
-    for name in (
-        "count_gates",
-        "count_out_gate.weight",
-        "count_out_gate.bias",
-        "in_context_resid_gates",
-        "in_context_gate.weight",
-        "in_context_gate.bias",
-        "lm_head.router.weight",
-    ):
-        assert name in grads_stacked and torch.isfinite(grads_stacked[name]).all() and grads_stacked[name].abs().sum() > 0, name
-    model.zero_grad(set_to_none=True)
-
-    def _dense(t):
-        return t.to_dense() if t.is_sparse else t
-
-    ref_backbone = GPT(model.config).train()
-    ref_backbone.load_state_dict(model.state_dict())
-    ref_backbone.count = table
-    ref_backbone.lm_head(ref_backbone.states(x), y, reduction="mean").backward()
-    grads_own = {name: p.grad.clone() for name, p in ref_backbone.named_parameters() if p.grad is not None}
-    gate_prefixes = ("count_out_gate.", "in_context_gate.")
-    backbone_stacked = {k: v for k, v in grads_stacked.items() if not k.startswith(gate_prefixes)}
-    assert backbone_stacked.keys() == grads_own.keys()
-    for name in grads_own:
-        assert torch.allclose(_dense(backbone_stacked[name]), _dense(grads_own[name]), atol=1e-6, rtol=1e-5), name
-
-    # in_context_max_weight=0.0 disables only the output mix while keeping x_head and in_context_resid_gates identical.
-    count_only = GPT(GPTConfig(**{**model.config.__dict__, "in_context_max_weight": 0.0})).train()
-    count_only.load_state_dict(model.state_dict())
-    count_only.count = table
-    co_lp = count_only(x)
-    ((-co_lp.gather(-1, y.clamp_min(0)[..., None])[..., 0] * valid).sum() / valid.sum()).backward()
-    for name in ("count_out_gate.weight", "count_out_gate.bias"):
-        co_grad = dict(count_only.named_parameters())[name].grad
-        assert torch.allclose(grads_stacked[name], co_grad, atol=1e-4, rtol=1e-3), name
-
-    stacked_full_lp = model(x)
-    ((-stacked_full_lp.gather(-1, y.clamp_min(0)[..., None])[..., 0] * valid).sum() / valid.sum()).backward()
-    grads_full = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
-    for name in ("in_context_gate.weight", "in_context_gate.bias"):
-        assert torch.allclose(grads_stacked[name], grads_full[name], atol=1e-4, rtol=1e-3), name
-    # Coupled full-vocab grads diverge on upstream stages, proving the decoupling parity checks above are non-vacuous.
-    assert not torch.allclose(grads_stacked["lm_head.router.weight"], grads_full["lm_head.router.weight"], atol=1e-4)
-    assert not torch.allclose(grads_stacked["count_out_gate.bias"], grads_full["count_out_gate.bias"], atol=1e-4)
-    model.zero_grad(set_to_none=True)
-
-    stacked64 = GPT(model.config).double().train()
-    stacked64.load_state_dict({k: v.double() for k, v in model.state_dict().items()})
-    stacked64.count = table
-    stacked64(x, y, reduction="mean").backward()
-    eps = 1e-6
-    for param, coords in (
-        (stacked64.in_context_gate.bias, [(0,)]),
-        (stacked64.in_context_gate.weight, [(0, 0), (0, stacked64.config.n_embd + 1)]),
-    ):
-        analytic = param.grad.clone()
-        with torch.no_grad():
-            for idx_c in coords:
-                orig = float(param[idx_c].item())
-                param[idx_c] = orig + eps
-                lp = float(stacked64(x, y, reduction="mean").item())
-                param[idx_c] = orig - eps
-                lm = float(stacked64(x, y, reduction="mean").item())
-                param[idx_c] = orig
-                fd = (lp - lm) / (2.0 * eps)
-                assert math.isclose(float(analytic[idx_c].item()), fd, rel_tol=1e-4, abs_tol=1e-6), idx_c
-
-    ign_losses = model(x, y, reduction="none")[~valid.reshape(-1)]
-    assert (ign_losses == 0.0).all()
-    ign_losses.sum().backward()
-    for name, p in model.named_parameters():
-        if p.grad is not None:
-            g = _dense(p.grad)
-            assert torch.equal(g, torch.zeros_like(g)), name
-    model.zero_grad(set_to_none=True)
-
-    all_ign = model(x, torch.full_like(y, -1), reduction="sum")
-    assert float(all_ign.item()) == 0.0
-    all_ign.backward()
-    for name, p in model.named_parameters():
-        if p.grad is not None:
-            g = _dense(p.grad)
-            assert torch.equal(g, torch.zeros_like(g)), name
-    model.zero_grad(set_to_none=True)
-
-    opt = model.setup_optimizer(
-        unembedding_lr=0.008,
-        embedding_lr=0.3,
-        matrix_lr=0.05,
-        weight_decay=0.0,
-        adam_betas=(0.8, 0.95),
-        scalar_lr=0.5,
-    )
-    loss = model(x, y)
-    assert torch.isfinite(loss)
-    loss.backward()
-    opt.step()
-    model.zero_grad(set_to_none=True)
 
 
 def test_gpt_count_output_gradients_full_vocab_parity_bf16_and_training(tmp_path):
@@ -1035,22 +864,10 @@ def test_spread_multithreaded_count_table_mmap_parity_with_new_features(tmp_path
         long_window=96,
         window_pattern="SL",
         pair_buckets=(61, 67),
-        pair_signs=True,
-        stem=True,
-        exclusive_attention=True,
-        doc_mask=True,
-        doc_bos=BOS,
-        in_context_cache=True,
-        in_context_order=8,
-        in_context_bos=BOS,
     )
-    with torch.no_grad():
-        for emb in model.stem_embeds.values():
-            emb.weight.normal_(0, 0.2)
-    model.attention_window = 24
     model.train()
 
-    # T=72 >= _ATTN_BLOCK(64) so native tiled doc-masked attention, mmap COUNT lookup, and in-context cache run together.
+    # T=72 >= _ATTN_BLOCK(64) so native tiled attention and mmap COUNT lookup run together.
     gen = torch.Generator().manual_seed(7)
     pattern = torch.tensor([BOS, 10, 11, 12, 13, 20, 30, 31, BOS, 5, 6, 7, 8, 9, 5, 5, 5], dtype=torch.long)
     microbatches = []
@@ -1084,14 +901,11 @@ def test_spread_multithreaded_count_table_mmap_parity_with_new_features(tmp_path
     for required in (
         "count_out_gate.weight",
         "count_out_gate.bias",
-        "in_context_gate.weight",
         "pairs.weight",
-        "transformer.h.1.attn.exclusive_shares",
     ):
         assert required in got_grads
         g = to_dense(got_grads[required])
         assert torch.isfinite(g).all() and g.abs().max().item() > 0.0
-    assert any(name.startswith("stem_embeds.") and to_dense(g).abs().max().item() > 0.0 for name, g in got_grads.items())
     for name, expected in expected_grads.items():
         assert torch.allclose(to_dense(got_grads[name]), to_dense(expected), atol=1e-5, rtol=1e-5), name
 

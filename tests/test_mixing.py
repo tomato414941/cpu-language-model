@@ -30,7 +30,7 @@ def small_mixture():
     model = GPT(GPTConfig(sequence_len=64, vocab_size=64, n_layer=2, n_embd=32, short_window=8, train_length=16,
                           head_group=16))
     model.init_weights()
-    parts = [PARTS[name](64, 0) for name in ("cache", "match")]
+    parts = [PARTS["cache"](64, 0)]
     gate = Gate(32, parts)
     with torch.no_grad():  # a model and a gate as after training, so that every predictor matters
         for block in model.transformer.h:
@@ -73,14 +73,14 @@ def test_predictors_kept_without_the_gate_mix_from_their_prior_weights_alone(tmp
                                                       suites=SUITES, prior=prior)[0]["bpb"]
     model = evaluate(mixture.model, encode, 0, 16, selection, suites=SUITES, batch_tokens=40)["bpb"]
     assert abs(score(["model"], [1.0]) - model) < 1e-5  # the model alone, as its own evaluation scores it
-    assert score(["cache", "match"], [1.0, 0.0]) == pytest.approx(score(["cache"], [1.0]))
+    assert score(["model", "cache"], [0.0, 1.0]) == pytest.approx(score(["cache"], [1.0]))
     # two predictors at a half each: as one predictor that gives every token the mean of their probabilities
     names = recording["names"]
-    mean = math.log(0.5) + torch.logaddexp(recording["log_probs"][:, names.index("cache")],
-                                           recording["log_probs"][:, names.index("match")])
+    mean = math.log(0.5) + torch.logaddexp(recording["log_probs"][:, names.index("model")],
+                                           recording["log_probs"][:, names.index("cache")])
     one = dict(recording, names=["mean"], log_probs=mean[:, None], log_weights=recording["log_weights"][:, :0])
     expected, = score_recording(one, selection, gate_mixer, suites=SUITES, prior=[1.0])
-    assert score(["cache", "match"], [0.5, 0.5]) == pytest.approx(expected["bpb"])
+    assert score(["model", "cache"], [0.5, 0.5]) == pytest.approx(expected["bpb"])
 
 
 def answered_corpus_index(**settings):
@@ -222,11 +222,11 @@ def test_models_side_by_side_are_predictors_of_their_own_beside_the_first_ones_p
     recording = record(small_mixture(), encode, 0, selection, context=16, batch_tokens=40, suites=SUITES)
     worse = dict(recording, log_probs=recording["log_probs"] - 1.0)   # a model that gives every target less
     beside = side_by_side({"one": recording, "other": worse})
-    assert beside["names"] == ["one model", "other model", "cache", "match"]
+    assert beside["names"] == ["one model", "other model", "cache"]
     assert torch.equal(beside["log_probs"][:, 1], worse["log_probs"][:, 0])
     alone, = score_recording(side_by_side({"one": recording}), selection, online_mixer(0.3), suites=SUITES,
-                             prior=[0.8, 0.1, 0.1])
-    both, = score_recording(beside, selection, online_mixer(0.3), suites=SUITES, prior=[0.4, 0.4, 0.1, 0.1])
+                             prior=[0.8, 0.2])
+    both, = score_recording(beside, selection, online_mixer(0.3), suites=SUITES, prior=[0.4, 0.4, 0.2])
     assert alone["bpb"] < both["bpb"] < alone["bpb"] + 1.0   # the worse model costs something, less than its own gap
 
 
@@ -311,8 +311,8 @@ def test_models_are_scored_each_alone_the_later_ones_together_and_all_and_under_
     listed = {name: (beside, mixer, priors) for name, beside, mixer, priors in model_sets(recordings)}
     assert list(listed) == ["base", "prose", "code", "prose + code", "base + prose + code"]
     beside, mixer, priors = listed["base + prose + code"]
-    assert beside["names"] == ["base model", "prose model", "code model", "cache", "match"]
-    assert priors == pytest.approx([0.7 / 3] * 3 + [0.15] * 2)
+    assert beside["names"] == ["base model", "prose model", "code model", "cache"]
+    assert priors == pytest.approx([0.7 / 3] * 3 + [0.3])
     more = [name for name, *_ in model_sets(recordings, mixers=True)]
     assert "base" in more and "base, online 1" not in more   # a model alone has nothing to mix among models
     assert "prose + code, evidence 1 keep 1" in more and "base + prose + code, online 0.1" in more
@@ -362,9 +362,9 @@ def test_models_are_scored_again_with_saved_predictions_beside_them_which_take_t
     assert list(listed) == ["base", "base, with 2 beside at 0.05 each", "prose", "prose, with 2 beside at 0.05 each",
                             "base + prose", "base + prose, with 2 beside at 0.05 each"]
     beside, mixer, priors = listed["base + prose, with 2 beside at 0.05 each"]
-    assert beside["names"] == ["base model", "prose model", "cache", "match", "corpus index 1 0.75",
+    assert beside["names"] == ["base model", "prose model", "cache", "corpus index 1 0.75",
                                "corpus index 1 0.75"]
-    assert priors == pytest.approx([0.315, 0.315, 0.135, 0.135, 0.05, 0.05])
+    assert priors == pytest.approx([0.315, 0.315, 0.27, 0.05, 0.05])
     scores = {name: score_recording(beside, selection, mixer, suites=SUITES, prior=priors)[0]["bpb"]
               for name, (beside, mixer, priors) in listed.items()}
     assert scores["base, with 2 beside at 0.05 each"] < scores["base"]   # predictions that give every target more
@@ -417,7 +417,7 @@ def test_models_read_from_their_files_are_scored_in_every_set_with_the_first_one
         "code, with 1 beside at 0.05 each", "prose + code", "prose + code, with 1 beside at 0.05 each",
         "base + prose + code", "base + prose + code, with 1 beside at 0.05 each"]
     side, mixer, priors = listed["prose + code"]   # a set without the first model still has the first one's parts
-    assert side["names"] == ["prose model", "code model", "cache", "match"]
+    assert side["names"] == ["prose model", "code model", "cache"]
     assert torch.equal(side["log_probs"][:, 2:], recording["log_probs"][:, 1:])
     scores = {name: score_recording(side, selection, mixer, suites=SUITES, prior=priors)[0]["bpb"]
               for name, (side, mixer, priors) in listed.items()}

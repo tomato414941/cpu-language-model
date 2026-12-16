@@ -18,7 +18,6 @@ from gpt import (
     affine_prefix,
     apply_rotary_emb,
     attention,
-    doc_starts,
     local_mix,
     mix_previous,
     norm,
@@ -78,14 +77,10 @@ def _ref_hierarchical_head(head, hidden, targets=None, reduction="mean"):
                 logits = F.prelu(logits, head.log_slope.exp())
             parts.append(root[:, group:group + 1] + F.log_softmax(logits.to(acc), dim=-1))
         logp = torch.cat(parts, dim=-1)
-        if head.places is not None:
-            logp = logp.index_select(-1, head.places)
         return logp.reshape(*hidden.shape[:-1], head.vocab_size)
     target = targets.reshape(-1)
     if torch.any((target < -1) | (target >= head.vocab_size)):
         raise ValueError("target outside the vocabulary")
-    if head.places is not None:
-        target = head.places[target.clamp_min(0)].masked_fill(target == -1, -1)
     groups = torch.div(target, head.group_size, rounding_mode="floor")
     losses = F.cross_entropy(router, groups, ignore_index=-1, reduction="none")
     for group, tail in enumerate(head.tails):
@@ -391,19 +386,16 @@ def test_scalar_prelu_matches_pytorch_including_zero_boundary_and_float64():
 
 
 @pytest.mark.parametrize("slope", [False, True])
-@pytest.mark.parametrize("places", [False, True])
 @pytest.mark.parametrize("reduction", ["mean", "sum", "none"])
-def test_hierarchical_head_parity_across_options_and_ignore_index(slope, places, reduction):
+def test_hierarchical_head_parity_across_options_and_ignore_index(slope, reduction):
     torch.manual_seed(9)
-    head_ref = HierarchicalHead(width=24, vocab_size=64, group_size=8, slope=slope, places=places)
+    head_ref = HierarchicalHead(width=24, vocab_size=64, group_size=8, slope=slope)
     with torch.no_grad():
         head_ref.router.weight.normal_(0, 0.2)
         for tail in head_ref.tails:
             tail.weight.normal_(0, 0.2)
         if head_ref.log_slope is not None:
             head_ref.log_slope.fill_(-0.35)
-        if head_ref.places is not None:
-            head_ref.places.copy_(torch.randperm(64))
     head_got = copy.deepcopy(head_ref)
 
     hidden = torch.randn(3, 19, 24)
@@ -438,9 +430,7 @@ def test_hierarchical_head_parity_across_options_and_ignore_index(slope, places,
 
 def test_hierarchical_head_all_ignored_empty_and_out_of_range_targets():
     torch.manual_seed(10)
-    head_ref = HierarchicalHead(width=16, vocab_size=32, group_size=8, slope=True, places=True)
-    with torch.no_grad():
-        head_ref.places.copy_(torch.randperm(32))
+    head_ref = HierarchicalHead(width=16, vocab_size=32, group_size=8, slope=True)
     head_got = copy.deepcopy(head_ref)
 
     hidden = torch.randn(2, 5, 16)
@@ -526,7 +516,6 @@ def test_full_hybrid_pairs_model_training_step_and_cached_step_parity(monkeypatc
         mlp_shift=True,
         branch_tanh=True,
         head_slope=True,
-        output_spelling=True,
     )
     model_nat = GPT(cfg)
     model_nat.init_weights()
@@ -537,7 +526,6 @@ def test_full_hybrid_pairs_model_training_step_and_cached_step_parity(monkeypatc
         model_nat.lm_head.router.weight.normal_(0, 0.05)
         for tail in model_nat.lm_head.tails:
             tail.weight.normal_(0, 0.05)
-        model_nat.lm_head.places.copy_(torch.randperm(64))
         for name, p in model_nat.named_parameters():
             if name.endswith(("qkv_temporal", "time_mix", "log_slope", "forget_bias")) or "_norm." in name:
                 p.add_(torch.randn_like(p) * 0.25)
@@ -688,13 +676,12 @@ def test_mix_previous_avoids_cancellation_at_share_one():
 
 def test_hierarchical_head_bf16_reduction_parity():
     torch.manual_seed(14)
-    head_ref = HierarchicalHead(width=24, vocab_size=64, group_size=8, slope=True, places=True)
+    head_ref = HierarchicalHead(width=24, vocab_size=64, group_size=8, slope=True)
     with torch.no_grad():
         head_ref.router.weight.normal_(0, 0.3)
         for tail in head_ref.tails:
             tail.weight.normal_(0, 0.3)
         head_ref.log_slope.fill_(-0.2)
-        head_ref.places.copy_(torch.randperm(64))
     head_got = copy.deepcopy(head_ref)
 
     hidden = torch.randn(3, 17, 24)
@@ -1285,18 +1272,15 @@ def test_round2_ops_lazy_neg_forward_ad_second_order_and_meta_device():
 
 
 @pytest.mark.parametrize("slope", [False, True])
-@pytest.mark.parametrize("places", [False, True])
-def test_hierarchical_head_full_vocab_native_and_vectorized_parity(slope, places):
+def test_hierarchical_head_full_vocab_native_and_vectorized_parity(slope):
     torch.manual_seed(27)
-    head = HierarchicalHead(width=19, vocab_size=65, group_size=13, slope=slope, places=places)
+    head = HierarchicalHead(width=19, vocab_size=65, group_size=13, slope=slope)
     with torch.no_grad():
         head.router.weight.normal_(0, 0.3)
         for tail in head.tails:
             tail.weight.normal_(0, 0.3)
         if head.log_slope is not None:
             head.log_slope.fill_(-0.4)
-        if head.places is not None:
-            head.places.copy_(torch.randperm(65))
 
     x1 = torch.randn(1, 1, 19)
     with torch.no_grad():
@@ -1326,8 +1310,8 @@ def test_hierarchical_head_full_vocab_native_and_vectorized_parity(slope, places
     for (n, p1), (_, p2) in zip(head_ref.named_parameters(), head.named_parameters()):
         assert torch.allclose(p2.grad, p1.grad, atol=1e-5), n
 
-    if not slope and not places:
-        big = HierarchicalHead(width=11, vocab_size=600, group_size=2, slope=True, places=False)
+    if not slope:
+        big = HierarchicalHead(width=11, vocab_size=600, group_size=2, slope=True)
         with torch.no_grad():
             big.router.weight.normal_(0, 0.2)
             for tail in big.tails:
@@ -1470,307 +1454,3 @@ def test_native_ops_v2_are_thread_safe_under_concurrent_openmp_teams():
                 assert torch.allclose(gg, gr, atol=1e-4, rtol=1e-4)
     finally:
         torch.set_num_threads(prev_threads)
-
-
-def _ref_attention_doc(q, k, v, window, min_key):
-    B, T, H, D = q.shape
-    H_kv = k.size(2)
-    g = H // H_kv
-    qt = q.transpose(1, 2)
-    kt = k.transpose(1, 2)
-    vt = v.transpose(1, 2)
-    if g > 1:
-        kt = kt.repeat_interleave(g, dim=1)
-        vt = vt.repeat_interleave(g, dim=1)
-    qi = torch.arange(T, device=q.device)
-    kj = torch.arange(T, device=q.device)
-    left = torch.maximum(qi[None, :] - window, min_key.to(q.device))
-    mask = (kj[None, None, :] <= qi[None, :, None]) & (kj[None, None, :] >= left[:, :, None])
-    scores = torch.matmul(qt, kt.transpose(-2, -1)) * (D ** -0.5)
-    scores = scores.masked_fill(~mask[:, None, :, :], float("-inf"))
-    probs = torch.softmax(scores, dim=-1)
-    return torch.matmul(probs, vt).transpose(1, 2)
-
-
-def _make_doc_min_key(B, T):
-    idx = torch.full((B, T), 5, dtype=torch.long)
-    row0_bos = [0, 5, 6, 37, 127, 128, 129, 200]
-    row1_bos = [11, 70, 130, 255]
-    for b in range(B):
-        positions = row0_bos if b % 2 == 0 else row1_bos
-        for p in positions:
-            if p < T:
-                idx[b, p] = 0
-    return doc_starts(idx, bos=0)
-
-
-@pytest.mark.parametrize(
-    "B,T,H,H_kv,D,window",
-    [
-        (1, 1, 1, 1, 16, 0),
-        (2, 7, 2, 2, 19, 3),
-        (2, 128, 2, 2, 32, 64),
-        (2, 129, 2, 1, 32, 0),
-        (2, 140, 4, 2, 32, 40),
-        (2, 260, 2, 1, 48, 512),
-    ],
-)
-def test_tiled_attention_and_attention_with_min_key_match_reference(B, T, H, H_kv, D, window):
-    torch.manual_seed(30)
-    q = torch.randn(B, T, H, D) * 0.5
-    k = torch.randn(B, T, H_kv, D) * 0.5
-    v = torch.randn(B, T, H_kv, D) * 0.5
-    go = torch.randn(B, T, H, D) * 0.1
-    min_key = _make_doc_min_key(B, T)
-
-    q1, k1, v1 = q.clone().requires_grad_(True), k.clone().requires_grad_(True), v.clone().requires_grad_(True)
-    o1 = _ref_attention_doc(q1, k1, v1, window, min_key)
-    o1.backward(go)
-
-    q2, k2, v2 = q.clone().requires_grad_(True), k.clone().requires_grad_(True), v.clone().requires_grad_(True)
-    o2 = _tiled_attention(q2, k2, v2, window, min_key=min_key)
-    o2.backward(go)
-    assert torch.allclose(o2, o1, atol=1e-5, rtol=1e-5)
-    assert torch.allclose(q2.grad, q1.grad, atol=1e-5, rtol=1e-5)
-    assert torch.allclose(k2.grad, k1.grad, atol=1e-5, rtol=1e-5)
-    assert torch.allclose(v2.grad, v1.grad, atol=1e-5, rtol=1e-5)
-
-    with torch.no_grad():
-        o_eval = _tiled_attention(q, k, v, window, min_key=min_key)
-    assert torch.allclose(o_eval, o1.detach(), atol=1e-5, rtol=1e-5)
-
-    q3, k3, v3 = q.clone().requires_grad_(True), k.clone().requires_grad_(True), v.clone().requires_grad_(True)
-    o3 = attention(q3, k3, v3, window, chunk_above=128, min_key=min_key)
-    o3.backward(go)
-    assert torch.allclose(o3, o1, atol=1e-5, rtol=1e-5)
-    assert torch.allclose(q3.grad, q1.grad, atol=1e-5, rtol=1e-5)
-    assert torch.allclose(k3.grad, k1.grad, atol=1e-5, rtol=1e-5)
-    assert torch.allclose(v3.grad, v1.grad, atol=1e-5, rtol=1e-5)
-
-
-@pytest.mark.parametrize("T", [32, 140])
-def test_attention_with_min_key_noncontiguous_lazy_neg_and_partial_grads(T):
-    torch.manual_seed(31)
-    B, H, H_kv, D, window = 2, 4, 2, 24, 40
-    q_base = torch.randn(B, H, T, D).transpose(1, 2) * 0.5
-    k_base = torch.randn(B, H_kv, T, D).transpose(1, 2) * 0.5
-    v_base = torch.randn(B, H_kv, T, D).transpose(1, 2) * 0.5
-    go = torch.randn(B, H, T, D).transpose(1, 2) * 0.1
-    assert not q_base.is_contiguous() and not go.is_contiguous()
-
-    mk_full = _make_doc_min_key(B, T)
-    mk_pad = torch.zeros(B, 2 * T, dtype=torch.int64)
-    mk_pad[:, ::2] = mk_full
-    min_key_nc = mk_pad[:, ::2]
-    assert not min_key_nc.is_contiguous()
-
-    # Lazy negative views (is_neg() == True) on inputs (forward + backward)
-    def lazy_neg(t):
-        out = torch.complex(torch.zeros_like(t), t).conj().imag
-        assert out.is_neg()
-        return out
-
-    qn_src = q_base.detach().contiguous().clone().requires_grad_(True)
-    kn_src = k_base.detach().contiguous().clone().requires_grad_(True)
-    vn_src = v_base.detach().contiguous().clone().requires_grad_(True)
-    o_ref_neg = _ref_attention_doc(-qn_src, -kn_src, -vn_src, window, mk_full)
-    o_ref_neg.backward(go)
-
-    qn_got = q_base.detach().contiguous().clone().requires_grad_(True)
-    kn_got = k_base.detach().contiguous().clone().requires_grad_(True)
-    vn_got = v_base.detach().contiguous().clone().requires_grad_(True)
-    o_neg = attention(lazy_neg(qn_got), lazy_neg(kn_got), lazy_neg(vn_got),
-                      window, chunk_above=128, min_key=min_key_nc)
-    o_neg.backward(go)
-    assert torch.allclose(o_neg, o_ref_neg, atol=1e-5, rtol=1e-5)
-    assert torch.allclose(qn_got.grad, qn_src.grad, atol=1e-5, rtol=1e-5)
-    assert torch.allclose(kn_got.grad, kn_src.grad, atol=1e-5, rtol=1e-5)
-    assert torch.allclose(vn_got.grad, vn_src.grad, atol=1e-5, rtol=1e-5)
-
-    for req_q in (False, True):
-        for req_k in (False, True):
-            for req_v in (False, True):
-                q1 = q_base.detach().clone().requires_grad_(req_q)
-                k1 = k_base.detach().clone().requires_grad_(req_k)
-                v1 = v_base.detach().clone().requires_grad_(req_v)
-                o1 = _ref_attention_doc(q1, k1, v1, window, mk_full)
-
-                q2 = q_base.detach().clone().requires_grad_(req_q)
-                k2 = k_base.detach().clone().requires_grad_(req_k)
-                v2 = v_base.detach().clone().requires_grad_(req_v)
-                o2 = attention(q2, k2, v2, window, chunk_above=128, min_key=min_key_nc)
-                assert torch.allclose(o2, o1, atol=1e-5, rtol=1e-5)
-
-                if req_q or req_k or req_v:
-                    o1.backward(go)
-                    o2.backward(go)
-                    for g2, g1, req in ((q2.grad, q1.grad, req_q), (k2.grad, k1.grad, req_k),
-                                        (v2.grad, v1.grad, req_v)):
-                        assert (g2 is not None) == req
-                        if req:
-                            assert torch.allclose(g2, g1, atol=1e-5, rtol=1e-5)
-
-
-@pytest.mark.parametrize("H,H_kv", [(2, 2), (4, 2)])
-def test_tiled_attention_with_min_key_double_backward_matches_reference(H, H_kv):
-    torch.manual_seed(32)
-    B, T, D, window = 2, 132, 16, 40
-    q = torch.randn(B, T, H, D) * 0.4
-    k = torch.randn(B, T, H_kv, D) * 0.4
-    v = torch.randn(B, T, H_kv, D) * 0.4
-    go = torch.randn(B, T, H, D) * 0.1
-    min_key = _make_doc_min_key(B, T)
-
-    q1, k1, v1 = q.clone().requires_grad_(True), k.clone().requires_grad_(True), v.clone().requires_grad_(True)
-    o1 = _ref_attention_doc(q1, k1, v1, window, min_key)
-    dq1, dk1, dv1 = torch.autograd.grad((o1 * go).sum(), (q1, k1, v1), create_graph=True)
-    h1 = torch.autograd.grad((dq1.square().sum() + dk1.square().sum() + dv1.square().sum()), (q1, k1, v1))
-
-    q2, k2, v2 = q.clone().requires_grad_(True), k.clone().requires_grad_(True), v.clone().requires_grad_(True)
-    o2 = _tiled_attention(q2, k2, v2, window, min_key=min_key)
-    dq2, dk2, dv2 = torch.autograd.grad((o2 * go).sum(), (q2, k2, v2), create_graph=True)
-    h2 = torch.autograd.grad((dq2.square().sum() + dk2.square().sum() + dv2.square().sum()), (q2, k2, v2))
-
-    assert torch.allclose(o2, o1, atol=1e-5, rtol=1e-5)
-    for g2, g1 in zip((dq2, dk2, dv2), (dq1, dk1, dv1)):
-        assert torch.allclose(g2, g1, atol=1e-5, rtol=1e-5)
-    for g2, g1 in zip(h2, h1):
-        assert torch.allclose(g2, g1, atol=1e-4, rtol=1e-4)
-
-
-@pytest.mark.parametrize("chunk_above", [4, 32])
-def test_attention_with_min_key_float64_gradcheck(chunk_above):
-    torch.manual_seed(33)
-    B, T, H, H_kv, D, window = 2, 10, 2, 1, 6, 5
-    q = (torch.randn(B, T, H, D, dtype=torch.float64) * 0.4).requires_grad_(True)
-    k = (torch.randn(B, T, H_kv, D, dtype=torch.float64) * 0.4).requires_grad_(True)
-    v = (torch.randn(B, T, H_kv, D, dtype=torch.float64) * 0.4).requires_grad_(True)
-    min_key = _make_doc_min_key(B, T)
-    assert torch.autograd.gradcheck(
-        lambda q_, k_, v_: attention(q_, k_, v_, window, chunk_above=chunk_above, min_key=min_key),
-        (q, k, v),
-        eps=1e-6,
-        atol=1e-4,
-    )
-
-
-def test_attention_with_min_key_supports_vmap_bf16_and_saved_floats_fallback(monkeypatch):
-    torch.manual_seed(34)
-    # 1. torch.vmap with T >= 128 (both all-batched and min_key-only batched)
-    V, B, T, H, H_kv, D, window = 2, 1, 132, 2, 1, 16, 40
-    qv = (torch.randn(V, B, T, H, D) * 0.4).requires_grad_(True)
-    kv = (torch.randn(V, B, T, H_kv, D) * 0.4).requires_grad_(True)
-    vv = (torch.randn(V, B, T, H_kv, D) * 0.4).requires_grad_(True)
-    mkv = torch.stack([_make_doc_min_key(B, T), _make_doc_min_key(2, T)[1:2]], dim=0)
-    go = torch.randn(V, B, T, H, D) * 0.1
-
-    out_vmap = torch.vmap(lambda q_, k_, v_, m_: attention(q_, k_, v_, window, chunk_above=128, min_key=m_))(
-        qv, kv, vv, mkv
-    )
-    out_vmap.backward(go)
-    for i in range(V):
-        qi = qv[i].detach().clone().requires_grad_(True)
-        ki = kv[i].detach().clone().requires_grad_(True)
-        vi = vv[i].detach().clone().requires_grad_(True)
-        ref = _ref_attention_doc(qi, ki, vi, window, mkv[i])
-        ref.backward(go[i])
-        assert torch.allclose(out_vmap[i], ref, atol=1e-5, rtol=1e-5)
-        assert torch.allclose(qv.grad[i], qi.grad, atol=1e-5, rtol=1e-5)
-        assert torch.allclose(kv.grad[i], ki.grad, atol=1e-5, rtol=1e-5)
-        assert torch.allclose(vv.grad[i], vi.grad, atol=1e-5, rtol=1e-5)
-
-    # min_key alone vmapped while q/k/v are plain tensors
-    out_mk_only = torch.vmap(
-        lambda m_: attention(qv[0].detach(), kv[0].detach(), vv[0].detach(), window, chunk_above=128, min_key=m_)
-    )(mkv)
-    for i in range(V):
-        ref = _ref_attention_doc(qv[0].detach(), kv[0].detach(), vv[0].detach(), window, mkv[i])
-        assert torch.allclose(out_mk_only[i], ref, atol=1e-5, rtol=1e-5)
-
-    # 2. BF16 autocast with T >= 128 and min_key
-    qb = (torch.randn(2, 136, 2, 1, 16)[:, :, :, 0, :] * 0.4).requires_grad_(True)
-    kb = (torch.randn(2, 136, 1, 16) * 0.4).requires_grad_(True)
-    vb = (torch.randn(2, 136, 1, 16) * 0.4).requires_grad_(True)
-    mkb = _make_doc_min_key(2, 136)
-    gob = torch.randn_like(qb) * 0.1
-    with torch.autocast("cpu", dtype=torch.bfloat16):
-        ob = attention(qb, kb, vb, 40, chunk_above=128, min_key=mkb)
-    ob.backward(gob)
-    assert torch.isfinite(ob).all()
-    assert torch.isfinite(qb.grad).all() and torch.isfinite(kb.grad).all() and torch.isfinite(vb.grad).all()
-    ref_b = _ref_attention_doc(qb.detach().bfloat16(), kb.detach().bfloat16(), vb.detach().bfloat16(), 40, mkb)
-    assert torch.allclose(ob.float(), ref_b.float(), atol=5e-2, rtol=5e-2)
-
-    # 3. Saved-floats cap forces fallback to both chunked and unchunked SDPA with min_key
-    monkeypatch.setattr(gpt, "_ATTN_MAX_SAVED_FLOATS", 1)
-    T_fb = 140
-    qf = torch.randn(2, T_fb, 4, 24) * 0.5
-    kf = torch.randn(2, T_fb, 2, 24) * 0.5
-    vf = torch.randn(2, T_fb, 2, 24) * 0.5
-    gof = torch.randn_like(qf) * 0.1
-    mkf = _make_doc_min_key(2, T_fb)
-
-    q_ref, k_ref, v_ref = qf.clone().requires_grad_(True), kf.clone().requires_grad_(True), vf.clone().requires_grad_(True)
-    o_ref = _ref_attention_doc(q_ref, k_ref, v_ref, 40, mkf)
-    o_ref.backward(gof)
-
-    for chunk_above in (64, 256):
-        q2, k2, v2 = qf.clone().requires_grad_(True), kf.clone().requires_grad_(True), vf.clone().requires_grad_(True)
-        o2 = attention(q2, k2, v2, 40, chunk_above=chunk_above, min_key=mkf)
-        o2.backward(gof)
-        assert torch.allclose(o2, o_ref, atol=1e-5, rtol=1e-5)
-        assert torch.allclose(q2.grad, q_ref.grad, atol=1e-5, rtol=1e-5)
-        assert torch.allclose(k2.grad, k_ref.grad, atol=1e-5, rtol=1e-5)
-        assert torch.allclose(v2.grad, v_ref.grad, atol=1e-5, rtol=1e-5)
-
-
-@pytest.mark.parametrize("T,split,H,H_kv", [(32, 17, 2, 2), (140, 65, 2, 2), (140, 128, 4, 2)])
-def test_attention_with_min_key_has_zero_cross_document_output_and_gradient_leakage(T, split, H, H_kv):
-    torch.manual_seed(35)
-    B, D, window = 2, 24, 512
-    idx = torch.ones((B, T), dtype=torch.long)
-    idx[:, 0] = 0
-    idx[:, split] = 0
-    min_key = doc_starts(idx, bos=0)
-
-    q = torch.randn(B, T, H, D) * 0.5
-    k = torch.randn(B, T, H_kv, D) * 0.5
-    v = torch.randn(B, T, H_kv, D) * 0.5
-
-    q_mod, k_mod, v_mod = q.clone(), k.clone(), v.clone()
-    q_mod[:, :split] += 10.0
-    k_mod[:, :split] -= 7.0
-    v_mod[:, :split] += 13.0
-
-    with torch.no_grad():
-        o1 = attention(q, k, v, window, chunk_above=128, min_key=min_key)
-        o2 = attention(q_mod, k_mod, v_mod, window, chunk_above=128, min_key=min_key)
-        assert torch.equal(o2[:, split:], o1[:, split:])
-
-    qg = q.clone().requires_grad_(True)
-    kg = k.clone().requires_grad_(True)
-    vg = v.clone().requires_grad_(True)
-    og = attention(qg, kg, vg, window, chunk_above=128, min_key=min_key)
-    og[:, split:].square().sum().backward()
-    assert qg.grad[:, :split].abs().max().item() == 0.0
-    assert kg.grad[:, :split].abs().max().item() == 0.0
-    assert vg.grad[:, :split].abs().max().item() == 0.0
-    assert qg.grad[:, split:].abs().max().item() > 0.0
-
-
-def test_native_softmax_min_key_rejects_invalid_inputs():
-    scores = torch.randn(4, 8, 8)
-    probs = torch.softmax(scores, dim=-1)
-    d_buf = torch.randn_like(scores)
-    for bad in (
-        torch.zeros((2, 16), dtype=torch.int32),
-        torch.zeros((2, 16), dtype=torch.float32),
-        torch.zeros((16,), dtype=torch.int64),
-        torch.zeros((2, 1, 16), dtype=torch.int64),
-        torch.zeros((3, 16), dtype=torch.int64),
-        torch.zeros((2, 4), dtype=torch.int64),
-    ):
-        with pytest.raises(ValueError):
-            native.attn_masked_softmax_inplace(scores.clone(), 0, 0, 8, 0.25, min_key=bad)
-        with pytest.raises(ValueError):
-            native.attn_softmax_bwd_inplace(probs, d_buf.clone(), 0, 0, 8, 0.25, min_key=bad)

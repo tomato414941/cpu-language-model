@@ -22,8 +22,6 @@ DEFAULT_POSTHOC_MAX_WEIGHT = 0.45
 DEFAULT_ONLINE_RATE = 2.0
 DEFAULT_INIT_BIAS = -1.0
 DEFAULT_LOGIT_BOUND = 4.0
-DEFAULT_TOP_K = 8
-CACHE_FEATURES = 4
 
 ORDER_STRENGTH: tuple[float, ...] = (0.0, 0.03, 0.14, 0.30, 0.48, 0.62, 0.74, 0.84, 0.84, 0.95)
 
@@ -307,26 +305,6 @@ class GateTable:
         return torch.where(valid, raw, torch.zeros_like(raw))
 
 
-def cache_features(
-    order: torch.Tensor,
-    total: torch.Tensor,
-    top_count: torch.Tensor,
-    max_order: int,
-) -> torch.Tensor:
-    """Normalized 4-feature summary [matched, log1p(order)/log1p(max_order), log1p(total)/4, purity]."""
-    _validate_max_order(max_order)
-    valid = (order > 0) & (total > 0)
-    matched = valid.to(torch.float32)
-    zeros = torch.zeros(order.shape, dtype=torch.float64, device=order.device)
-    order_f = torch.where(valid, order.to(torch.float64), zeros)
-    total_f = torch.where(valid, total.to(torch.float64), zeros)
-    top_f = torch.where(valid, top_count.to(torch.float64), zeros)
-    order_feat = (torch.log1p(order_f) / math.log1p(max_order)).to(torch.float32)
-    total_feat = (torch.log1p(total_f) / 4.0).to(torch.float32)
-    purity = torch.where(valid, top_f / total_f.clamp(min=1.0), zeros).to(torch.float32)
-    return torch.stack([matched, order_feat, total_feat, purity], dim=-1)
-
-
 @dataclass(frozen=True)
 class MatchState:
     """Snapshot of the longest suffix match at a single position."""
@@ -351,21 +329,6 @@ class MatchState:
             toks.extend([0] * pad)
             probs.extend([0.0] * pad)
         return toks, probs
-
-    def features(self, max_order: int) -> torch.Tensor:
-        """4-element float32 feature vector matching cache_features()."""
-        _validate_max_order(max_order)
-        if self.order <= 0 or self.total <= 0:
-            return torch.zeros(CACHE_FEATURES, dtype=torch.float32)
-        return torch.tensor(
-            [
-                1.0,
-                math.log1p(self.order) / math.log1p(max_order),
-                math.log1p(self.total) / 4.0,
-                self.top_count / self.total,
-            ],
-            dtype=torch.float32,
-        )
 
 
 class IncrementalSuffixCache:
@@ -671,63 +634,6 @@ def mix_target_logprob(
     return float(m + math.log1p(math.exp(-abs(a - b_term))))
 
 
-def mix_logprobs_differentiable(
-    idx: torch.Tensor,
-    lam: torch.Tensor,
-    base_logp: torch.Tensor,
-    bos: int,
-    max_order: int = DEFAULT_MAX_ORDER,
-    learn_mask: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Differentiable PyTorch full-vocab log-probability mixing matching native.context_cache_mix_logprobs."""
-    _validate_max_order(max_order)
-    idx_t = idx.detach().to(torch.int64)
-    if idx_t.ndim != 2:
-        raise ValueError(f"idx must be 2D (B, T), got shape {tuple(idx_t.shape)}")
-    B, T = idx_t.shape
-    if lam.shape != (B, T):
-        raise ValueError(f"lam must have shape {(B, T)}, got {tuple(lam.shape)}")
-    if base_logp.ndim != 3 or base_logp.shape[:2] != (B, T):
-        raise ValueError(f"base_logp must have shape ({B}, {T}, V), got {tuple(base_logp.shape)}")
-    vocab = base_logp.shape[2]
-    if B > 0 and T > 0 and vocab <= 0:
-        raise ValueError(f"vocab must be positive, got {vocab}")
-    if idx_t.numel() > 0 and bool(((idx_t < 0) | (idx_t >= vocab)).any()):
-        raise ValueError(f"token id out of range [0, {vocab})")
-
-    mask_rows = None
-    if learn_mask is not None:
-        mask_t = torch.as_tensor(learn_mask)
-        if mask_t.shape != (B, T):
-            raise ValueError(f"learn_mask must have shape {(B, T)}, got {tuple(mask_t.shape)}")
-        mask_rows = mask_t.detach().to(torch.bool).tolist()
-
-    out_dtype = torch.float64 if base_logp.dtype == torch.float64 else torch.float32
-    if B == 0 or T == 0:
-        return base_logp.to(out_dtype)
-
-    cache_prob = torch.zeros((B, T, vocab), dtype=torch.float64, device=base_logp.device)
-    has_match = torch.zeros((B, T), dtype=torch.bool, device=base_logp.device)
-    idx_rows = idx_t.tolist()
-    for b in range(B):
-        cache = IncrementalSuffixCache(max_order=max_order, bos=int(bos))
-        row = idx_rows[b]
-        m_row = None if mask_rows is None else mask_rows[b]
-        for t, tok in enumerate(row):
-            state = cache.advance(tok, learn=True if m_row is None else m_row[t])
-            if state.order > 0 and state.total > 0:
-                has_match[b, t] = True
-                inv_total = 1.0 / float(state.total)
-                for cont_tok, cnt in state.counts.items():
-                    cache_prob[b, t, cont_tok] = float(cnt) * inv_total
-
-    base_d = base_logp.to(torch.float64)
-    lam_d = lam.to(device=base_logp.device, dtype=torch.float64).clamp(min=0.0, max=1.0 - 1e-7)
-    eff_lam = torch.where(has_match, lam_d, torch.zeros_like(lam_d))[..., None]
-    mixed = _log_mix_smooth(base_d, eff_lam, cache_prob)
-    return mixed.to(out_dtype)
-
-
 def mix_logprobs(
     idx: torch.Tensor,
     lam: torch.Tensor,
@@ -736,9 +642,7 @@ def mix_logprobs(
     max_order: int = DEFAULT_MAX_ORDER,
     learn_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Mix base log-probabilities with causal suffix continuations, using PyTorch when gradients are active."""
-    if torch.is_grad_enabled() and (base_logp.requires_grad or lam.requires_grad):
-        return mix_logprobs_differentiable(idx, lam, base_logp, bos, max_order=max_order, learn_mask=learn_mask)
+    """Mix base log-probabilities with causal suffix continuations via the native kernel."""
     return _native_mix_logprobs(idx, lam, base_logp, bos, max_order=max_order, learn_mask=learn_mask)
 
 
