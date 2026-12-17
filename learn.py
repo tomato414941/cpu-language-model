@@ -55,6 +55,7 @@ from evaluation import SELECTION
 from olmes import RC_SUITES, SUITES
 from olmes import evaluate as evaluate_olmes
 from parts import PARTS, Gate, Mixture, mix, part_outputs
+from process_spread import ProcessSpread, partition_microbatches
 from stream import best_fit_rows, held_out, mixture, packed_rows, source, source_paths
 from tokenizer import Tokenizer
 
@@ -437,6 +438,8 @@ def main():
     parser.add_argument("--workers", type=int, default=1,
                         help="learn an update's microbatches at once on this many threads, which share the "
                              "processors; the gradients stay the same, and each thread's microbatch takes memory")
+    parser.add_argument("--processes", type=int, default=1,
+                        help="learn an update's microbatches across this many worker processes with shared memory")
     parser.add_argument("--findings", nargs="*", default=[], metavar="NAME",
                         help="what cpu-language-model-autoresearch found, by name or group: " +
                              "; ".join(f"{name} ({description})" for name, description in FINDINGS.items()) +
@@ -472,6 +475,25 @@ def main():
         parser.error("--decay-over plans the run's own fall; --cooldown cools a copy of a run at its rates")
     if args.decay_over is not None and (not math.isfinite(args.decay_over) or args.decay_over <= 0):
         parser.error("--decay-over must be finite and > 0")
+    if args.workers < 1:
+        parser.error("--workers must be at least 1")
+    if args.processes < 1:
+        parser.error("--processes must be at least 1")
+    if args.processes > 1 and args.workers > 1:
+        parser.error("--processes and --workers > 1 cannot be used together")
+    if args.processes > 1 and (args.parts or args.corpus_indexes):
+        parser.error("--processes learns the model alone, without parts")
+    recipe = RECIPES[args.model]
+    batch, length, accumulation = recipe["batch"], recipe["length"], recipe["accumulation"]
+    if args.length:  # the same tokens per microbatch in rows of another length
+        if batch * length % args.length:
+            parser.error(f"rows of {args.length} do not divide {batch * length} tokens per microbatch")
+        batch, length = batch * length // args.length, args.length
+    if args.processes > 1:
+        try:
+            partition_microbatches(accumulation, batch, args.processes)
+        except ValueError as error:
+            parser.error(str(error))
     mix_spec = parse_mix(args.mix)
     os.makedirs(args.out, exist_ok=True)
     selection = args.selection or os.path.join(args.data, SELECTION)
@@ -480,7 +502,6 @@ def main():
         if not source_paths(args.data, name):
             raise FileNotFoundError(f"source {name!r} has no files under {args.data}")
     named = os.path.basename(os.path.normpath(selection))
-    recipe = RECIPES[args.model]
     torch.manual_seed(42)
 
     tokenizer = Tokenizer.load(os.path.join(args.data, "tokenizer"))
@@ -554,15 +575,12 @@ def main():
           f"{sum(p.numel() for name, p in model.named_parameters() if name.startswith(SPARSE)):,} in tables; "
           f"{model.estimate_flops(args.length or recipe['length']):.3e} FLOPs per token", flush=True)
 
-    batch, length, accumulation = recipe["batch"], recipe["length"], recipe["accumulation"]
-    if args.length:  # the same tokens per microbatch in rows of another length
-        if batch * length % args.length:
-            raise ValueError(f"rows of {args.length} do not divide {batch * length} tokens per microbatch")
-        batch, length = batch * length // args.length, args.length
     if args.workers > 1 and parts:
         raise ValueError("--workers learns the model alone, without parts")
     processors = torch.get_num_threads()
     pool = ThreadPoolExecutor(args.workers) if args.workers > 1 else None
+    proc_pool = (ProcessSpread(model, args.processes, accumulation, batch, length, count_table_dir=args.count_table)
+                 if args.processes > 1 else None)
     loop = {}
 
     def start_streams():
@@ -577,7 +595,16 @@ def main():
         loop["streams"] = streams
         loop["batches"] = mixture(*[loaders[name] for name, weight in mix_spec for _ in range(weight)])
 
-    start_streams()
+    try:
+        start_streams()
+    except BaseException:
+        if proc_pool is not None:
+            proc_pool.close()
+        if pool is not None:
+            pool.shutdown(wait=True)
+        if not log.closed:
+            log.close()
+        raise
 
     def checkpoint_now():
         # a source that the run does not read now keeps its place, for when a later mix reads it again
@@ -597,7 +624,9 @@ def main():
                 group["momentum"] = recipe["momentum"](state["step"])
         total = mixed_total = 0.0
         weights = torch.zeros(1 + len(parts))
-        if pool:
+        if proc_pool is not None:
+            total = proc_pool([next(loop["batches"]) for _ in range(accumulation)])
+        elif pool:
             total = spread(model, [next(loop["batches"]) for _ in range(accumulation)], pool,
                            max(1, processors // args.workers))
             torch.set_num_threads(processors)  # the threads set it for the whole process
@@ -709,46 +738,52 @@ def main():
     gc.collect()
     gc.freeze()
     gc.disable()
-    while True:
-        due = next_point(args.eval_at, args.eval_every, state["last_eval"])
-        if state["seconds"] >= min(due, stop_at):
-            last_save = measure()
-            if state["seconds"] >= stop_at:
+    try:
+        while True:
+            due = next_point(args.eval_at, args.eval_every, state["last_eval"])
+            if state["seconds"] >= min(due, stop_at):
+                last_save = measure()
+                if state["seconds"] >= stop_at:
+                    write(dict(event="stop", step=state["step"], hours=round(state["seconds"] / 3600, 4)))
+                    return
+            scale = planned_scale(state["seconds"], args.decay_over, args.cooldown_shape)
+            total, mixed_total, weights, elapsed = update(scale)
+            with torch.no_grad():
+                torch._foreach_lerp_(average, [p.detach() for p in dense], 1 - args.average)
+            losses.append(total)
+            mixed_losses.append(mixed_total)
+            weight_sums += weights
+            tokens_since += batch * length * accumulation
+            seconds_since += elapsed
+            if state["step"] % args.log_steps == 0:
+                record = dict(event="train", step=state["step"], hours=round(state["seconds"] / 3600, 4),
+                              tokens=state["step"] * batch * length * accumulation,
+                              loss=round(sum(losses) / len(losses), 4), tokens_per_second=round(tokens_since / seconds_since),
+                              rss_mb=resident_mb())
+                if args.decay_over is not None:
+                    record["rates"] = round(scale, 4)  # the share of the run's rates at this update
+                if parts:
+                    record["mixed_loss"] = round(sum(mixed_losses) / len(mixed_losses), 4)
+                    record["weights"] = dict(zip(["model"] + gate.names,
+                                                 [round(w, 4) for w in (weight_sums / len(losses)).tolist()]))
+                write(record)
+                losses, mixed_losses, tokens_since, seconds_since = [], [], 0, 0.0
+                weight_sums = torch.zeros(1 + len(parts))
+            if state["step"] % 5000 == 0:
+                gc.collect()
+            if stop:
+                checkpoint_now()
                 write(dict(event="stop", step=state["step"], hours=round(state["seconds"] / 3600, 4)))
-                log.close()
                 return
-        scale = planned_scale(state["seconds"], args.decay_over, args.cooldown_shape)
-        total, mixed_total, weights, elapsed = update(scale)
-        with torch.no_grad():
-            torch._foreach_lerp_(average, [p.detach() for p in dense], 1 - args.average)
-        losses.append(total)
-        mixed_losses.append(mixed_total)
-        weight_sums += weights
-        tokens_since += batch * length * accumulation
-        seconds_since += elapsed
-        if state["step"] % args.log_steps == 0:
-            record = dict(event="train", step=state["step"], hours=round(state["seconds"] / 3600, 4),
-                          tokens=state["step"] * batch * length * accumulation,
-                          loss=round(sum(losses) / len(losses), 4), tokens_per_second=round(tokens_since / seconds_since),
-                          rss_mb=resident_mb())
-            if args.decay_over is not None:
-                record["rates"] = round(scale, 4)  # the share of the run's rates at this update
-            if parts:
-                record["mixed_loss"] = round(sum(mixed_losses) / len(mixed_losses), 4)
-                record["weights"] = dict(zip(["model"] + gate.names,
-                                             [round(w, 4) for w in (weight_sums / len(losses)).tolist()]))
-            write(record)
-            losses, mixed_losses, tokens_since, seconds_since = [], [], 0, 0.0
-            weight_sums = torch.zeros(1 + len(parts))
-        if state["step"] % 5000 == 0:
-            gc.collect()
-        if stop:
-            checkpoint_now()
-            write(dict(event="stop", step=state["step"], hours=round(state["seconds"] / 3600, 4)))
+            if time.time() - last_save >= args.checkpoint_minutes * 60:
+                last_save = checkpoint_now()
+    finally:
+        if proc_pool is not None:
+            proc_pool.close()
+        if pool is not None:
+            pool.shutdown(wait=True)
+        if not log.closed:
             log.close()
-            return
-        if time.time() - last_save >= args.checkpoint_minutes * 60:
-            last_save = checkpoint_now()
 
 
 if __name__ == "__main__":

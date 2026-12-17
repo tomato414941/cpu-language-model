@@ -260,3 +260,18 @@ def test_invalid_architecture_flags_are_rejected_by_build_and_main(recipe, attr,
     monkeypatch.setattr(learn.os, "makedirs", refuse_to_run)
     with pytest.raises(SystemExit):
         learn.main()
+
+
+@pytest.mark.parametrize("flags", [
+    ["--model", "hybrid-pairs", "--processes", "0"],
+    ["--model", "hybrid-pairs", "--workers", "0"],
+    ["--model", "hybrid-pairs", "--processes", "2", "--workers", "2"],
+    ["--model", "hybrid-pairs", "--processes", "2", "--parts", "cache"],
+    ["--model", "hybrid-pairs", "--processes", "3"],
+])
+def test_invalid_process_flags_are_rejected_by_main(flags, monkeypatch):
+    import learn
+    monkeypatch.setattr(sys, "argv", ["learn.py", *flags])
+    monkeypatch.setattr(learn.os, "makedirs", refuse_to_run)
+    with pytest.raises(SystemExit):
+        learn.main()
