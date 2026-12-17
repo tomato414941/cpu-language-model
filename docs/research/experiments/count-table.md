@@ -643,3 +643,19 @@ Paloma domain breakdown for `scale24h_8b` plain (`alone` / `cached`):
 - **Clean scaling across both selection and reserve.** Moving from 16h (`--workers 1`, `394.41M` tokens) to 24h (`--workers 4`, `716.18M` tokens, `+81.6%` tokens) gained **`+1.55%` alone / `+1.44%` cached on selection** and **`+1.72%` alone / `+1.60%` cached on reserve**, improving all 6/6 KE2 categories and pushing standalone `code_bpb` below `1.000` (`0.9994`) for the first time on CPU.
 - **Confirms Alpha Code Memory saturation on 8B COUNT.** Adding `alpha-v2x16k-128m-rc16` lowered standalone `code_bpb` by only `-0.06%` (`0.9994` to `0.9988`) while slightly drifting `qa_bpb` and `val_bpb` (`+0.02%`), confirming its removal in Wave 1A.
 - **Eliminates the 16h repetition outlier.** Closed-loop `zlib_ratio_min` improved from `0.583` at 16h to `0.9281` at 24h with zero non-finite or zero-probability steps.
+
+### Zero-training diagnostics on the 24h flagship (`2026-12-17`)
+
+Before launching the next training ablation, we ran three zero-training diagnostics on the 16h and 24h `8B` checkpoints (`selection-05cd62cea5a690b1`, `context = 2048`):
+
+1. **`v2x16k` tokenizer compression & 8B COUNT manifest audit**:
+   - Measured `bytes/tok` (`400` documents per source): `fineweb-edu 4.177`, `pes2o 4.010`, `wikipedia 3.529`, `finemath-4plus 3.254`, `common-pile 3.122`.
+   - Per-shard `common-pile` (`100` documents per shard): Markdown shards (`0000/0005/0011/0017`) compressed at `3.306–3.455 bytes/tok`, whereas real code dropped sharply — Go (`0035`) `2.677`, C++ (`0023`) `2.733`, Python (`0077/0083`) `2.969 / 3.124`, PHP (`0065/0071`) `3.075 / 3.059`, JS (`0053/0059`) `3.198 / 3.189`, Java (`0041/0047`) `3.315 / 3.241`, Swift (`0089`) `3.518`, C# (`0029`) `3.597` (`25–36%` worse compression on core code languages than prose because `v2x16k` was trained on prose).
+   - `count-v2x16k-8b-f6-rc16-compact/manifest.json` confirmed `8,000,000,000` tokens across `23` slots / `9` sources (`common-pile:6`, `fineweb-edu:6`, `finemath-4plus:3`, `infiwebmath-4plus:3`, and `1` each for `wikipedia`, `pes2o`, `stackexchange`, `project-gutenberg`, `cccc`), omitting `news` (`1/24` of training).
+2. **4-choice QA accuracy (`score.py --rc`)**:
+   - `scale16h_8b`: `0.3185` (`31.85%`, `528.8 s`) plain; **`0.3282`** (`32.82%`, `544.6 s`) with post-hoc `--in-context-cache`.
+   - `scale24h_8b`: `0.3152` (`31.52%`, `520.5 s`) plain; **`0.3202`** (`32.02%`, `553.5 s`) with post-hoc `--in-context-cache`.
+   - Post-hoc in-context cache consistently adds `+0.50` to `+0.97 pp` on 4-choice accuracy, while `24h` vs `16h` `qa_rc` stayed within noise (`-0.33 pp` plain / `-0.79 pp` `+IC`) despite `-1.27%` lower `qa_bpb`.
+3. **Same-run `8h + 16h + 24h` checkpoint ensemble (`mixing.py models`)**:
+   - Within `scale-24h-8vcpu-rc16-count8b-f6-compact`, mid-run un-decayed checkpoints lagged the decayed `24h` endpoint (`qa 1.7447`, `math 1.0247`, `code 0.9942`, `text 1.2913`) by `-4.91%` cached / `-5.86%` alone at `16h` (independent own-cache: `qa 1.7990`, `math 1.1032`, `code 1.0963`, `text 1.3428`) and `-8.42%` cached / `-10.20%` alone at `8h` (independent own-cache: `qa 1.8103`, `math 1.1726`, `code 1.1969`, `text 1.3843`).
+   - Ensembling `h24 + h16 + h8` scored `qa 1.7384`, `math 1.0241`, `code 0.9946`, `text 1.2922` (**`+0.02%`** vs `h24` cached), showing that free same-run checkpoint ensembling under linear LR decay does not match ensembling two independently decayed runs (`scale16h_8b + scale24h_8b`, `+0.68%` over `scale24h_8b`).
