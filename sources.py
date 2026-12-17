@@ -49,9 +49,11 @@ SOURCES = {
     "finemath-4plus": dict(FINEMATH, subset="finemath-4plus", pattern=r"finemath-4plus/train-\d+-of-\d+\.parquet"),
     "infiwebmath-4plus": dict(FINEMATH, subset="infiwebmath-4plus",
                               pattern=r"infiwebmath-4plus/train-\d+-of-\d+\.parquet"),
+    # Shards 0000..0017 are Markdown; 0018..0094 hold programming languages.
     "common-pile": dict(repository="common-pile/stackv2_edu_filtered",
                         revision="c354dbe88469a1153e97c6a63ac50591849654de", subset="",
-                        pattern=r"stack-edu-\d+\.json\.gz", license="each file's original open license"),
+                        pattern=r"stack-edu-00(?:1[89]|[2-9]\d)\.json\.gz",
+                        license="each file's original open license"),
     "tinystories": dict(repository="roneneldan/TinyStories", revision="f54c09fd23315a6f9c86f9dc80f725de7d8f9c64",
                         subset="", pattern=r"TinyStoriesV2-GPT4-train\.txt", license="CDLA-Sharing-1.0"),
     "cosmopedia-v2": dict(repository="HuggingFaceTB/smollm-corpus", revision="3ba9d605774198c5868892d7a8deda78031a781f",
@@ -159,7 +161,7 @@ def manifest(name, directory):
         metadata = json.loads(path.read_text())
         if any(metadata[key] != source[key] for key in ("repository", "revision", "subset")):
             raise ValueError(f"{path} lists another source")
-        return metadata["files"]
+        return [entry for entry in metadata["files"] if re.fullmatch(source["pattern"], entry["path"])]
     base = f"https://huggingface.co/api/datasets/{source['repository']}/tree/{source['revision']}"
     if source["subset"]:
         base += "/" + source["subset"]

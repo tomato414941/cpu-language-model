@@ -42,10 +42,41 @@ def test_a_set_whose_files_follow_where_its_documents_come_from_gives_files_at_e
 
 
 def test_common_pile_selects_files_at_even_steps_across_language_shards():
-    files = [dict(path=f"stack-edu-{index:04d}.json.gz") for index in range(95)]
+    import re
+
+    from sources import SOURCES
+    pattern = SOURCES["common-pile"]["pattern"]
+    all_names = [f"stack-edu-{index:04d}.json.gz" for index in range(95)]
+    matched = [name for name in all_names if re.fullmatch(pattern, name)]
+    assert matched == [f"stack-edu-{index:04d}.json.gz" for index in range(18, 95)]
+    files = [dict(path=name) for name in matched]
     chosen = [int(entry["path"][-12:-8]) for entry in select("common-pile", files, 4)]
-    assert chosen == [0, 23, 47, 71]
+    assert chosen == [18, 37, 56, 75]
     assert select("common-pile", files, 200) == files and select("common-pile", files) == files
+
+
+def test_cached_manifest_filters_entries_by_source_pattern(tmp_path):
+    import json
+
+    from sources import SOURCES, manifest
+    source = SOURCES["common-pile"]
+    cached = {
+        "repository": source["repository"],
+        "revision": source["revision"],
+        "subset": source["subset"],
+        "license": source["license"],
+        "files": [
+            dict(path=f"stack-edu-{index:04d}.json.gz", bytes=100, sha256="0" * 64)
+            for index in (0, 17, 18, 50, 94)
+        ],
+    }
+    (tmp_path / "manifest.json").write_text(json.dumps(cached))
+    filtered = manifest("common-pile", tmp_path)
+    assert [entry["path"] for entry in filtered] == [
+        "stack-edu-0018.json.gz",
+        "stack-edu-0050.json.gz",
+        "stack-edu-0094.json.gz",
+    ]
 
 
 def test_a_source_without_a_held_out_file_selects_only_training_files():
