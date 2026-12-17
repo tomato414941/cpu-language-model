@@ -11,7 +11,7 @@ text, compares with this line's on that part.
 
 The definition names its artifacts by what they hold; this line keeps them in its data directory:
 
-    python -m language_model_evaluation.definition make knowledge-en-part-1 data REQUESTS_DIR   # HF_TOKEN for Paloma
+    python -m language_model_evaluation.definition make knowledge-en-part-2 data REQUESTS_DIR   # HF_TOKEN for Paloma
 
 SELECTION and TEXT are what every measurement reads. RESERVE and TEXT_RESERVE are kept aside: no ordinary decision
 looks at them, and they are read at milestones alone, to see whether what got better on the selection and the text got
