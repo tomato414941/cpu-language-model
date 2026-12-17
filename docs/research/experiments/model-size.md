@@ -140,3 +140,35 @@ Width 384 with 10 layers learned for 128 hours on the four processors of the sam
 - Training memory limits the size on the 4 GB machines. Width 384 with 6 layers peaks at 3.3 GB, too close to the 3.4 GB that such a machine leaves free, and 8 layers peak at 3.6 GB.
 - Two runs of the same recipe on two machines differ by about 0.2%. At 32 and 64 hours the 0.2% to 0.3% lead of 10 layers over 8 sat near that noise floor; by 128 hours the lead reaches 0.6% to 0.8% and is clear.
 - The memory layers do not pay. They lose 0.5% to 1% at 4 hours and 0.1% to 0.2% at 32 hours, slowing each update and taking 0.8 GB more memory.
+
+## Four-hour width and attention-head controls with 3B real-code COUNT
+
+Run on 2026-12-16 on a 4-vCPU 7.6 GiB RAM AVX2 Linux host to test two single-variable architecture changes on top of the current 4-hour real-code COUNT baseline (`rc_base`: `ab-4h-r2-realcode-count3b-newcode`, width 384, 10 layers, 1 attention head, `hybrid-pairs`, `v2x16k`, 24-part 9-source real-code mix, 3B `f=6` `compact-v2` real-code COUNT table, `--rate 0.25 --decay-over 4 --until 4 --eval-at 4 --average 0.998 --count-table-mmap --count-output --workers 1`):
+
+- **Arm A (`ab-4h-r2-heads4`)**: width 384, 10 layers, `--heads 4` (4 attention heads instead of 1).
+- **Arm B (`ab-4h-r2-w256-l10`)**: width 256, 10 layers, 1 attention head (narrower backbone at the same 10-layer depth).
+
+### Training and standalone `score.py` results
+
+| run | config | steps | tokens | peak RSS | qa_bpb (alone / +IC) | math_bpb (alone / +IC) | code_bpb (alone / +IC) | val_bpb (alone / +IC) | Paloma text (alone) |
+|---|---|---|---|---|---|---|---|---|---|
+| `rc_base` | `w384-l10`, `n_head=1` | 2,613 | 42.81M | 6,428 MiB | 1.8744 / — | 1.2074 / — | 1.2565 / — | — | 1.4279 |
+| `ab-4h-r2-heads4` | `w384-l10`, `n_head=4` | 2,569 | 42.09M | 6,850 MiB | 1.9083 / 1.8781 | 1.2271 / 1.2201 | 1.2583 / 1.2570 | 1.2551 / 1.2502 | 1.4419 |
+| `ab-4h-r2-w256-l10` | `w256-l10`, `n_head=1` | 4,558 | 74.68M | 5,588 MiB | 1.8744 / 1.8559 | 1.1725 / 1.1700 | 1.2262 / 1.2262 | 1.2345 / 1.2320 | 1.4142 |
+
+### Paired `knowledge-en-part-2` (with own caches) and `generation_check.py`
+
+| comparison | paired KE2 (cached) | paired KE2 (alone) | cached qa_bpb (stem / nonstem / gen) | cached math / code / text | generation `human_bpb` / `zlib_ratio` (min) |
+|---|---|---|---|---|---|
+| `rc_base` (vs `heads4`) | base | base | 1.8525 (2.0131 / 1.8044 / 1.5446) | 1.1981 / 1.2374 / 1.4098 | 1.4511 / 1.1169 (0.9845) |
+| `ab-4h-r2-heads4` | **-0.87%** | **-1.09%** | 1.8778 (2.0541 / 1.8206 / 1.5501) | 1.2185 / 1.2395 / 1.4200 | 1.4633 / 1.1213 (1.0016), 63.8 tok/s |
+| `rc_base` (vs `w256-l10`) | base | base | 1.8480 (2.0037 / 1.8036 / 1.5447) | 1.1953 / 1.2374 / 1.4090 | 1.4511 / 1.1169 (0.9845) |
+| `ab-4h-r2-w256-l10` | **+0.86%** | **+1.13%** | 1.8503 (2.0147 / 1.8005 / 1.5325) | 1.1680 / 1.2097 / 1.3992 | 1.4333 / 1.0973 (0.9510), 66.3 tok/s |
+
+All three runs had `zero_prob_targets=0` and `non_finite_steps=0` in `generation_check.py` (`T=1.0`, 20 prompts, 256 tokens).
+
+### Takeaways
+
+- **Arm A (`--heads 4`) is rejected**: it regressed every category (`-0.87%` cached / `-1.09%` alone paired KE2), read 1.7% fewer tokens (42.09M vs 42.81M), and raised peak RSS by +422 MiB (6,850 vs 6,428 MiB). The `--heads` CLI flag was removed in Wave 1B (`0dff704`).
+- **Arm B (`w256-l10`) wins at the 4-hour budget via throughput**: reading **+74.4% more tokens** (74.68M vs 42.81M) at **-840 MiB** lower peak RSS (5,588 vs 6,428 MiB), it gained **+0.86% cached / +1.13% alone** paired KE2 (`math` -2.89%, `code` -2.41%, Paloma `text` -0.96%, `qa` flat). Mixing `w256-l10 + rc_base` gained a further +1.12% over `w256-l10` (+2.89% over `heads4` in a 3-way mix).
+- **Flagship 16h–24h width stays `w384-l10`**: consistent with the 4h → 16h → 32h → 128h scaling curves above, narrower models win at short wall-clock budgets by reading more tokens, while `w384` pulls decisively ahead at 16h and longer. We therefore keep `w384-l10` as the 16h–24h flagship baseline rather than shrinking width from a 4-hour single-seed run.
