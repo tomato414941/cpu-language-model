@@ -592,3 +592,54 @@ Both runs reported `zero_prob_targets = 0`, `non_finite_steps = 0`, and `max_log
 - **Beats the 128-hour `w384l10` baseline on all 6/6 canonical KE2 categories in 1/8 the wall time and 1/3 the training tokens.** At `16h` (`394.41M` tokens), `scale-16h-8vcpu-rc16-count8b-f6-compact` beat `whole-128h-r025-w384l10-v2x16k` (`1,225M` tokens) by **`+2.26%` alone** (`+2.25%` with own caches): `stem_qa -1.69%` (`-1.64%` cached), `nonstem_qa -2.10%` (`-2.01%`), `gen_qa -0.12%` (`-0.47%`), `math -0.72%` (`-0.70%`), `code -14.07%` (`-14.10%`), and Paloma `text -0.78%` (`-0.71%`). Against the 4-vCPU 16-hour `3B-f6` run (`182.93M` tokens), it gained **`+2.92%` alone** (`+2.86%` with own caches).
 - **Alpha overlay saturates once the COUNT table reaches 8B real-code tokens.** With `2.087B` real-code `common-pile` tokens already indexed in `count-v2x16k-8b-f6-rc16-compact`, adding the `128 MiB` `alpha-v2x16k-128m-rc16` table (`80M` `common-pile` tokens) lowered `code_bpb` by `-0.14%` alone (`1.0385` to `1.0370`) and `-0.11%` own-cached (`1.0302` to `1.0291`), adding `+0.02%` alone and `+0.01%` own-cached on canonical KE2 (down from `-1.11%` `code_bpb` on top of 3B COUNT at 4 hours).
 - **Memory headroom and next step.** Peak RSS during 16-hour training with the `6.2 GB` `mmap` COUNT table stayed at `11,460 MiB` (`52%` of `22 GiB` RAM, zero swap), leaving ample headroom for a matched-dollar 24-hour (`~$0.90`) official rematch against the 1-hour RTX 5090 baseline once the 4-hour GPU reverse-imports isolation A/B finishes.
+
+## 8-vCPU 24-hour 8B real-code `compact-v2` flagship (`2026-12-17`)
+
+On the same 8-vCPU `22 GiB` RAM AVX2 Linux host (`Intel Core Processor (Haswell, no TSX)`, `torch 2.9.1+cpu`), we ran the matched-dollar 24-hour (`~$0.92`) flagship (`scale-24h-8vcpu-rc16-count8b-f6-compact`) with the same `w384-l10` `hybrid-pairs` architecture and 8B `f=6` `compact-v2` real-code COUNT table (`count-v2x16k-8b-f6-rc16-compact`), enabling `--workers 4` (`--rate 0.25 --decay-over 24 --until 24 --eval-at 8 16 24 --average 0.998 --count-table-mmap --count-output --workers 4`).
+
+### Training summary
+
+- **Wall-clock progression**: `8h` (`14,292` steps, `234,160,128` tokens, peak RSS `13,164 MiB`), `16h` (`28,986` steps, `474,906,624` tokens, peak RSS `13,169 MiB`), **`24h` (`24.0001h`, `43,712` steps, `716,177,408` tokens, `~8,289 tok/s` average, peak RSS `13,207 MiB`, cgroup memory peak `10.5G`, `0 B` swap)**.
+- **Learned gates at 24h**: `count_gates = [0.7355, 0.3572, 0.0277]`, `count_out_gate` `feat_mean_abs = 0.5747`, `hidden_mean_abs = 0.0640`, `bias = [4.1411, -1.6602, -1.6729, -0.8493, -0.1351, 0.0603, -0.0504]`.
+- **Mix vs COUNT manifest note**: the training stream used 24 slots (including `news:1`), whereas `count-v2x16k-8b-f6-rc16-compact/manifest.json` indexed 23 slots across 9 sources (omitting `news`).
+
+### `score.py` summary (`selection-05cd62cea5a690b1`, `context = 2048`)
+
+| Eval configuration | `qa_bpb` | `math_bpb` | `code_bpb` | `val_bpb` | Wall time (s) |
+|---|---:|---:|---:|---:|---:|
+| Plain | 1.7520 | 1.0253 | **0.9994** | 1.1120 | 301.7 |
+| + post-hoc in-context cache | **1.7417** | **1.0247** | 0.9998 | **1.1110** | 314.1 |
+| + `alpha-v2x16k-128m-rc16` | 1.7523 | 1.0253 | 0.9988 | 1.1122 | 316.0 |
+| + post-hoc IC + `alpha-v2x16k-128m-rc16` | 1.7419 | 1.0248 | 0.9993 | 1.1112 | 334.0 |
+
+### Canonical `knowledge-en-part-2` (`mixing.py models`, selection and reserve)
+
+| Split / Model | `qa_bpb` (`stem / nonstem / gen`) | `math` | `code` | Paloma `text` | KE2 vs `scale16h_8b` cached | KE2 alone vs `scale16h_8b` alone |
+|---|---|---:|---:|---:|---:|---:|
+| **Selection (`05cd62cea5a690b1`)** | | | | | | |
+| `scale16h_8b` (cached, ref) | 1.7626 (1.9383 / 1.7157 / 1.4110) | 1.0387 | 1.0302 | 1.3076 | +0.00% | — |
+| `scale16h_8b` (alone, ref) | 1.7745 (1.9483 / 1.7223 / 1.4313) | 1.0391 | 1.0385 | 1.3125 | -0.51% | +0.00% |
+| **`scale24h_8b` (alone)** | **1.7520 (1.9242 / 1.7004 / 1.4155)** | **1.0253** | **0.9994** | **1.2950** | **+1.04%** | **+1.55%** |
+| **`scale24h_8b` (cached)** | **1.7435 (1.9182 / 1.6958 / 1.3981)** | **1.0246** | **0.9934** | **1.2911** | **+1.44%** | — |
+| `scale16h_8b + scale24h_8b` (cached) | 1.7307 (1.9023 / 1.6841 / 1.3892) | 1.0139 | 0.9853 | 1.2836 | +2.12% | — |
+| **Reserve (`3932ab426d85aebc`)** | | | | | | |
+| `scale16h_8b` (cached, ref) | 1.7719 (1.9339 / 1.7240 / 1.4235) | 1.0364 | 1.0437 | 1.3093 | +0.00% | — |
+| `scale16h_8b` (alone, ref) | 1.7805 (1.9432 / 1.7263 / 1.4404) | 1.0371 | 1.0519 | 1.3146 | -0.47% | +0.00% |
+| **`scale24h_8b` (alone)** | **1.7483 (1.9160 / 1.6920 / 1.4135)** | **1.0236** | **1.0118** | **1.2968** | **+1.25%** | **+1.72%** |
+| **`scale24h_8b` (cached)** | **1.7429 (1.9090 / 1.6923 / 1.4014)** | **1.0227** | **1.0059** | **1.2926** | **+1.60%** | — |
+| `scale16h_8b + scale24h_8b` (cached) | 1.7309 (1.8918 / 1.6818 / 1.3956) | 1.0119 | 0.9986 | 1.2851 | +2.25% | — |
+
+Paloma domain breakdown for `scale24h_8b` plain (`alone` / `cached`):
+- **Selection**: `web 1.3066 / 1.3032`, `encyclopedia 1.4340 / 1.4214`, `papers 1.1512 / 1.1363`, `posts 1.7249 / 1.7429`, `books 1.3221 / 1.3203`, `news 1.5086 / 1.4648`.
+- **Reserve**: `web 1.3104 / 1.3062`, `encyclopedia 1.3727 / 1.3613`, `papers 1.1790 / 1.1626`, `posts 1.7371 / 1.7546`, `books 1.4476 / 1.4458`, `news 1.4726 / 1.4292`.
+
+### Closed-loop generation (`generation_check.py`, `T=1.0`, 20 Paloma prefixes, 256 tokens)
+
+- `human_bpb 1.2868`, `zlib_ratio 1.0852` (`min 0.9281`, `max 1.2634` — zero repetition collapse across all 20 prompts, eliminating the 16h `web` `min 0.583` loop), `self_bpb 1.4618`, `self_vs_human_bpb 1.136`, `self_bpb_late_ratio 1.0358`, `eos_rate 0.15`, `110.0 tok/s`, peak RSS `4,312 MiB`, `zero_prob_targets = 0`, `non_finite_steps = 0`, `max_logprob_norm_err = 1e-6`.
+- Interactive `write.py` (`T=0.8`, 3 prompts, 160 tokens): `140.7` to `148.7 tok/s`, `1,937 MiB` peak RSS.
+
+### Findings (8-vCPU 24-hour 8B flagship)
+
+- **Clean scaling across both selection and reserve.** Moving from 16h (`--workers 1`, `394.41M` tokens) to 24h (`--workers 4`, `716.18M` tokens, `+81.6%` tokens) gained **`+1.55%` alone / `+1.44%` cached on selection** and **`+1.72%` alone / `+1.60%` cached on reserve**, improving all 6/6 KE2 categories and pushing standalone `code_bpb` below `1.000` (`0.9994`) for the first time on CPU.
+- **Confirms Alpha Code Memory saturation on 8B COUNT.** Adding `alpha-v2x16k-128m-rc16` lowered standalone `code_bpb` by only `-0.06%` (`0.9994` to `0.9988`) while slightly drifting `qa_bpb` and `val_bpb` (`+0.02%`), confirming its removal in Wave 1A.
+- **Eliminates the 16h repetition outlier.** Closed-loop `zlib_ratio_min` improved from `0.583` at 16h to `0.9281` at 24h with zero non-finite or zero-probability steps.
