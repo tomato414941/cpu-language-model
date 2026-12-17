@@ -38,7 +38,6 @@ from in_context_cache import (
 )
 from learn import EVAL_LENGTH, load_scored, score, score_rc
 from evaluation import SELECTION
-from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, Mixture, OnlineMixture
 from stream import read_stories
 from tokenizer import Tokenizer
@@ -80,11 +79,8 @@ def load_point(point, data="data", names=None, corpus_indexes=(), count_table=No
     learned with (or `count_table` if overridden)."""
     saved = load_scored(point)
     config = dict(saved["config"])
-    if saved["kind"] != "original":
-        config["pair_buckets"] = tuple(config.get("pair_buckets", ()))
-        model = GPT(GPTConfig(**config))
-    else:
-        model = OriginalGPT(OriginalConfig(**config))
+    config["pair_buckets"] = tuple(config.get("pair_buckets", ()))
+    model = GPT(GPTConfig(**config))
     model.load_state_dict(saved["model"])
     model.eval()
     tokenizer = Tokenizer.load(os.path.join(data, "tokenizer"))

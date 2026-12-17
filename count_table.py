@@ -20,7 +20,6 @@ import shutil
 import struct
 import tempfile
 import time
-import warnings
 from pathlib import Path
 
 import numpy as np
@@ -36,7 +35,6 @@ STEPS_PER_HALVING = 16  # scores stored as round(-log2(p) * 16) in uint8
 DEFAULT_COUNT_OUTPUT_MAX_WEIGHT = 0.85
 COUNT_OUTPUT_FEATURES = 2 * ORDERS
 
-FLAT_FORMAT = "flat-v1"
 COMPACT_FORMAT = "compact-v2"
 COMPACT_BLOCK_BASE_BYTES = 8
 COMPACT_BLOCK_ROWS = 56
@@ -177,20 +175,6 @@ def _count_part(tokens, length, mine, bound, bos, chunk, floor, k):
     return tuple(np.concatenate(column) for column in zip(*rows))
 
 
-def _save_ordered_npy(path, arr, order, chunk):
-    """Write `arr[order]` to a standard C-contiguous .npy file in chunks without allocating a full sorted copy."""
-    header = {
-        "descr": np.lib.format.dtype_to_descr(arr.dtype),
-        "fortran_order": False,
-        "shape": (len(order), *arr.shape[1:]),
-    }
-    with open(path, "wb") as file:
-        np.lib.format.write_array_header_1_0(file, header)
-        for start in range(0, len(order), chunk):
-            end = min(start + chunk, len(order))
-            np.ascontiguousarray(arr[order[start:end]]).tofile(file)
-
-
 def _manifest_order_int(mapping, length, name):
     if not isinstance(mapping, dict):
         raise ValueError(f"manifest {name} must be a dict")
@@ -247,17 +231,6 @@ def _compact_encode_chunk_size(chunk, k):
     max_row_bytes = min(255, 4 * k)
     raw = max(1, min(chunk, (32 << 20) // max_row_bytes))
     return (raw // COMPACT_BLOCK_ROWS) * COMPACT_BLOCK_ROWS if raw >= COMPACT_BLOCK_ROWS else raw
-
-
-def _iter_slice_chunks(keys, tokens, scores, step):
-    total = len(keys)
-    for start in range(0, total, step):
-        end = min(start + step, total)
-        yield (
-            np.ascontiguousarray(keys[start:end]),
-            np.ascontiguousarray(tokens[start:end]),
-            np.ascontiguousarray(scores[start:end]),
-        )
 
 
 def _iter_sorted_chunks(keys, candidates, scores, order, step):
@@ -460,121 +433,6 @@ def _decode_compact_row(entries, off, rlen, hot_tokens, k):
     return toks, scores
 
 
-def pack_count_table(src, dst, *, chunk=1 << 20) -> dict:
-    """Atomically convert an existing flat-v1 COUNT table directory into compact-v2 with bounded streaming memory."""
-    src = Path(src)
-    dst = Path(dst)
-    if chunk < 1:
-        raise ValueError(f"chunk must be >= 1, got {chunk}")
-    if dst.exists():
-        raise ValueError(f"output already exists: {dst}")
-    manifest_path = src / "manifest.json"
-    if not manifest_path.exists():
-        raise FileNotFoundError(f"no COUNT table manifest in {src}")
-    src_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    src_format = src_manifest.get("format", FLAT_FORMAT)
-    if src_format != FLAT_FORMAT:
-        raise ValueError(f"pack_count_table requires a {FLAT_FORMAT} source table, got {src_format!r}")
-
-    vocab = int(src_manifest["vocab"])
-    bos = int(src_manifest["bos"])
-    k = int(src_manifest["k"])
-    if vocab <= 0 or vocab > MAX_VOCAB:
-        raise ValueError(f"COUNT table vocab {vocab} out of range 1..{MAX_VOCAB}")
-    if not (0 <= bos < vocab):
-        raise ValueError(f"COUNT table bos {bos} out of range 0..{vocab - 1}")
-    if k < 1 or k > COMPACT_MAX_K:
-        raise ValueError(f"compact-v2 requires 1 <= k <= {COMPACT_MAX_K}, got {k}")
-
-    tokens0 = _load_npy(src, "tokens0", np.uint16, mmap=False, expected_shape=(k,))
-    scores0 = _load_npy(src, "scores0", np.uint8, mmap=False, expected_shape=(k,))
-    if len(tokens0) and int(tokens0.max()) >= vocab:
-        raise ValueError(f"tokens0.npy contains token id >= vocab ({vocab})")
-
-    src_keys = {}
-    src_tokens = {}
-    src_scores = {}
-    for length in LENGTHS:
-        k_mm = np.load(src / f"keys{length}.npy", mmap_mode="r")
-        if k_mm.dtype != np.int64 or k_mm.ndim != 1:
-            raise ValueError(f"keys{length}.npy must be 1D int64, got shape {k_mm.shape} dtype {k_mm.dtype}")
-        n_rows = len(k_mm)
-        if n_rows >= (1 << 32):
-            raise ValueError(f"order {length} rows {n_rows} exceeds uint32 range")
-        t_mm = np.load(src / f"tokens{length}.npy", mmap_mode="r")
-        s_mm = np.load(src / f"scores{length}.npy", mmap_mode="r")
-        if t_mm.dtype != np.uint16 or t_mm.shape != (n_rows, k):
-            raise ValueError(f"tokens{length}.npy must be uint16[{(n_rows, k)}], got {t_mm.dtype}{t_mm.shape}")
-        if s_mm.dtype != np.uint8 or s_mm.shape != (n_rows, k):
-            raise ValueError(f"scores{length}.npy must be uint8[{(n_rows, k)}], got {s_mm.dtype}{s_mm.shape}")
-        src_keys[length] = k_mm
-        src_tokens[length] = t_mm
-        src_scores[length] = s_mm
-
-    scan_chunk = max(1, min(chunk, (8 << 20) // max(1, k)))
-    counts = np.zeros(vocab, dtype=np.int64)
-    for length in LENGTHS:
-        t_mm = src_tokens[length]
-        s_mm = src_scores[length]
-        n_rows = len(t_mm)
-        for start in range(0, n_rows, scan_chunk):
-            end = min(start + scan_chunk, n_rows)
-            t_blk = np.asarray(t_mm[start:end])
-            s_blk = np.asarray(s_mm[start:end])
-            valid = s_blk != EMPTY
-            if valid.any():
-                bc = np.bincount(t_blk[valid], minlength=vocab)
-                if len(bc) > vocab:
-                    raise ValueError(f"tokens{length}.npy contains token id >= vocab ({vocab})")
-                counts += bc
-
-    hot_tokens = _select_hot_tokens(counts, vocab)
-    hot_rank = _build_hot_rank(hot_tokens, vocab)
-
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f".{dst.name}-", dir=dst.parent))
-    try:
-        np.save(staging / "tokens0.npy", np.ascontiguousarray(tokens0))
-        np.save(staging / "scores0.npy", np.ascontiguousarray(scores0))
-        np.save(staging / "hot_tokens.npy", hot_tokens)
-
-        encode_chunk = _compact_encode_chunk_size(chunk, k)
-        row_lens_buf = np.empty(encode_chunk, dtype=np.uint8)
-        out_buf = np.empty(encode_chunk * min(255, 4 * k), dtype=np.uint8)
-
-        rows = {}
-        bucket_bits = {}
-        entry_bytes = {}
-        for length in LENGTHS:
-            k_mm = src_keys[length]
-            t_mm = src_tokens[length]
-            s_mm = src_scores[length]
-            n_rows = len(k_mm)
-
-            bbits, ebytes = _write_compact_order(
-                staging, length, n_rows, vocab, k, hot_rank,
-                _iter_slice_chunks(k_mm, t_mm, s_mm, encode_chunk), row_lens_buf, out_buf,
-            )
-            rows[length] = int(n_rows)
-            bucket_bits[length] = int(bbits)
-            entry_bytes[length] = int(ebytes)
-
-        manifest = dict(src_manifest)
-        manifest["format"] = COMPACT_FORMAT
-        manifest["orders"] = ORDERS
-        manifest["lengths"] = list(LENGTHS)
-        manifest["rows"] = rows
-        manifest["bucket_bits"] = bucket_bits
-        manifest["entry_bytes"] = entry_bytes
-        manifest["bytes"] = sum(f.stat().st_size for f in staging.iterdir())
-        (staging / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        os.replace(staging, dst)
-        return manifest
-    finally:
-        if staging.exists():
-            shutil.rmtree(staging)
-
-
 def _part_rows(task):
     path, total_len, length, mine, bound, bos, chunk, floor, k = task
     tokens = np.memmap(path, dtype=np.uint16, mode="r", shape=(total_len,))
@@ -592,18 +450,15 @@ def build_from_tokens(
     chunk: int = 1 << 20,
     workers: int = 1,
     metadata: dict | None = None,
-    format: str = FLAT_FORMAT,
 ) -> dict:
-    """Build a COUNT table directory atomically from a 1D uint16 token array or memmap."""
+    """Build a compact-v2 COUNT table directory atomically from a 1D uint16 token array or memmap."""
     if vocab <= 0 or vocab > MAX_VOCAB:
         raise ValueError(f"vocab must be in 1..{MAX_VOCAB}, got {vocab}")
     if not (0 <= bos < vocab):
         raise ValueError(f"bos must be in 0..{vocab - 1}, got {bos}")
     if floor < 1 or k < 1 or parts < 1 or chunk < 1 or workers < 1:
         raise ValueError("floor, k, parts, chunk, and workers must all be >= 1")
-    if format not in (FLAT_FORMAT, COMPACT_FORMAT):
-        raise ValueError(f"unsupported COUNT table format: {format!r}")
-    if format == COMPACT_FORMAT and k > COMPACT_MAX_K:
+    if k > COMPACT_MAX_K:
         raise ValueError(f"compact-v2 requires 1 <= k <= {COMPACT_MAX_K}, got {k}")
 
     output = Path(output)
@@ -643,16 +498,14 @@ def build_from_tokens(
         np.save(staging / "tokens0.npy", tokens0)
         np.save(staging / "scores0.npy", scores0)
 
-        is_compact = format == COMPACT_FORMAT
-        if is_compact:
-            hot_tokens = _select_hot_tokens(counts, vocab)
-            hot_rank = _build_hot_rank(hot_tokens, vocab)
-            np.save(staging / "hot_tokens.npy", hot_tokens)
-            encode_chunk = _compact_encode_chunk_size(chunk, k)
-            row_lens_buf = np.empty(encode_chunk, dtype=np.uint8)
-            out_buf = np.empty(encode_chunk * min(255, 4 * k), dtype=np.uint8)
-            bucket_bits = {}
-            entry_bytes = {}
+        hot_tokens = _select_hot_tokens(counts, vocab)
+        hot_rank = _build_hot_rank(hot_tokens, vocab)
+        np.save(staging / "hot_tokens.npy", hot_tokens)
+        encode_chunk = _compact_encode_chunk_size(chunk, k)
+        row_lens_buf = np.empty(encode_chunk, dtype=np.uint8)
+        out_buf = np.empty(encode_chunk * min(255, 4 * k), dtype=np.uint8)
+        bucket_bits = {}
+        entry_bytes = {}
 
         part_of = balanced_parts(counts, parts)
         groups = [(part_of == part, int(counts[part_of == part].sum())) for part in range(parts)]
@@ -694,30 +547,19 @@ def build_from_tokens(
 
                 keys = take_column(0, np.int64, (total_rows,))
                 order = np.argsort(keys, kind="stable")
-                if is_compact:
-                    if total_rows >= (1 << 32):
-                        raise ValueError(f"order {length} rows {total_rows} exceeds uint32 range")
-                    candidates = take_column(1, np.uint16, (total_rows, k))
-                    scores = take_column(2, np.uint8, (total_rows, k))
-                    del pieces
+                if total_rows >= (1 << 32):
+                    raise ValueError(f"order {length} rows {total_rows} exceeds uint32 range")
+                candidates = take_column(1, np.uint16, (total_rows, k))
+                scores = take_column(2, np.uint8, (total_rows, k))
+                del pieces
 
-                    bbits, ebytes = _write_compact_order(
-                        staging, length, total_rows, vocab, k, hot_rank,
-                        _iter_sorted_chunks(keys, candidates, scores, order, encode_chunk), row_lens_buf, out_buf,
-                    )
-                    del keys, candidates, scores, order
-                    bucket_bits[length] = int(bbits)
-                    entry_bytes[length] = int(ebytes)
-                else:
-                    _save_ordered_npy(staging / f"keys{length}.npy", keys, order, chunk)
-                    del keys
-                    candidates = take_column(1, np.uint16, (total_rows, k))
-                    _save_ordered_npy(staging / f"tokens{length}.npy", candidates, order, chunk)
-                    del candidates
-                    scores = take_column(2, np.uint8, (total_rows, k))
-                    del pieces
-                    _save_ordered_npy(staging / f"scores{length}.npy", scores, order, chunk)
-                    del scores, order
+                bbits, ebytes = _write_compact_order(
+                    staging, length, total_rows, vocab, k, hot_rank,
+                    _iter_sorted_chunks(keys, candidates, scores, order, encode_chunk), row_lens_buf, out_buf,
+                )
+                del keys, candidates, scores, order
+                bucket_bits[length] = int(bbits)
+                entry_bytes[length] = int(ebytes)
                 rows[length] = int(total_rows)
                 if metadata is not None:
                     print(json.dumps({"history_tokens": length, "rows": rows[length],
@@ -729,6 +571,7 @@ def build_from_tokens(
 
         manifest = dict(metadata) if metadata else {}
         manifest.update({
+            "format": COMPACT_FORMAT,
             "tokens": int(len(arr)),
             "vocab": int(vocab),
             "bos": int(bos),
@@ -737,15 +580,9 @@ def build_from_tokens(
             "orders": ORDERS,
             "lengths": list(LENGTHS),
             "rows": rows,
+            "bucket_bits": bucket_bits,
+            "entry_bytes": entry_bytes,
         })
-        if is_compact:
-            manifest["format"] = COMPACT_FORMAT
-            manifest["bucket_bits"] = bucket_bits
-            manifest["entry_bytes"] = entry_bytes
-        else:
-            manifest.pop("format", None)
-            manifest.pop("bucket_bits", None)
-            manifest.pop("entry_bytes", None)
         manifest["bytes"] = sum(f.stat().st_size for f in staging.iterdir())
         (staging / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         os.replace(staging, output)
@@ -755,94 +592,6 @@ def build_from_tokens(
             shutil.rmtree(staging)
         if spill_dir is not None and spill_dir.exists():
             shutil.rmtree(spill_dir)
-
-
-class _FlatLayout:
-    def __init__(self, keys_np, tokens_np, scores_np, keys, tokens, scores, levels):
-        self.keys_np = keys_np
-        self.tokens_np = tokens_np
-        self.scores_np = scores_np
-        self.keys = keys
-        self.tokens = tokens
-        self.scores = scores
-        self.levels = levels
-
-    @classmethod
-    def load(cls, directory, k, mmap, levels):
-        import torch
-
-        tokens_np = [_load_npy(directory, "tokens0", np.uint16, mmap, (k,))]
-        scores_np = [_load_npy(directory, "scores0", np.uint8, mmap, (k,))]
-        keys_np = [None]
-        for length in LENGTHS:
-            keys_arr = _load_npy(directory, f"keys{length}", np.int64, mmap)
-            if keys_arr.ndim != 1:
-                raise ValueError(f"keys{length}.npy has shape {keys_arr.shape}, expected 1D")
-            rows = len(keys_arr)
-            keys_np.append(keys_arr)
-            tokens_np.append(_load_npy(directory, f"tokens{length}", np.uint16, mmap, (rows, k)))
-            scores_np.append(_load_npy(directory, f"scores{length}", np.uint8, mmap, (rows, k)))
-
-        # Table arrays are strictly read-only views (backed by mmap_mode="r" when mmap=True);
-        # neither native.count_lookup nor lookup_ref ever mutates them.
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message="The given NumPy array is not writable", category=UserWarning)
-            keys = [None] + [torch.from_numpy(arr) for arr in keys_np[1:]]
-            tokens = [torch.from_numpy(arr) for arr in tokens_np]
-            scores = [torch.from_numpy(arr) for arr in scores_np]
-        return cls(keys_np, tokens_np, scores_np, keys, tokens, scores, levels)
-
-    def lookup_ref(self, idx, bos, k, raw=False, last=False):
-        import torch
-
-        b, t = idx.shape
-        idx_long = idx.detach().to(torch.int64)
-        values = idx_long + 1
-        seen = torch.cumsum(idx_long == bos, dim=1)
-        tok0 = (self.tokens[0].view(torch.int16).to(torch.int64) & 0xFFFF).to(idx.device)
-        wt0 = self.levels[self.scores[0].to(torch.int64)].to(idx.device)
-        tokens = [tok0.expand(b, t, k)]
-        weights = [wt0.expand(b, t, k)]
-        for length in LENGTHS:
-            table = self.keys[length]
-            if length > t or not len(table):
-                tokens.append(torch.zeros((b, t, k), dtype=torch.int64, device=idx.device))
-                weights.append(torch.zeros((b, t, k), dtype=torch.float32, device=idx.device))
-                continue
-            keys = history_keys(values, length)
-            valid = seen[:, length - 1 :] == seen[:, : t - length + 1]
-            table_dev = table.to(idx.device)
-            place = torch.searchsorted(table_dev, keys).clamp(max=len(table) - 1)
-            found = (table_dev[place] == keys) & valid
-            place_cpu = place.cpu()
-            cand = (self.tokens[length].view(torch.int16)[place_cpu].to(torch.int64) & 0xFFFF).to(idx.device)
-            cand = torch.where(found[..., None], cand, 0)
-            weight = self.levels[self.scores[length][place_cpu].to(torch.int64)].to(idx.device) * found[..., None]
-            gap = (b, length - 1, k)
-            tokens.append(torch.cat((torch.zeros(gap, dtype=torch.int64, device=idx.device), cand), dim=1))
-            weights.append(torch.cat((torch.zeros(gap, dtype=torch.float32, device=idx.device), weight), dim=1))
-        if raw:
-            out_toks, out_wts = torch.stack(tokens, dim=2), torch.stack(weights, dim=2)
-        else:
-            out_toks, out_wts = torch.cat(tokens, dim=-1), torch.cat(weights, dim=-1) / ORDERS
-        return (out_toks[:, -1:], out_wts[:, -1:]) if last else (out_toks, out_wts)
-
-    def lookup_native(self, idx, bos, k, raw=False, last=False):
-        if raw:
-            from native import count_lookup_raw
-
-            return count_lookup_raw(
-                idx, bos, k,
-                self.keys[1:], self.tokens[1:], self.scores[1:],
-                self.tokens[0], self.scores[0], self.levels, last=last,
-            )
-        from native import count_lookup
-
-        return count_lookup(
-            idx, bos, k,
-            self.keys[1:], self.tokens[1:], self.scores[1:],
-            self.tokens[0], self.scores[0], self.levels, last=last,
-        )
 
 
 class _CompactLayout:
@@ -1077,19 +826,10 @@ class CountTable:
 
         self._levels_np = np.ascontiguousarray(score_levels())
         self.levels = torch.from_numpy(self._levels_np)
-        self.format = self.manifest.get("format", FLAT_FORMAT)
-        if self.format == FLAT_FORMAT:
-            self._layout = _FlatLayout.load(directory, self.k, self.mmap, self.levels)
-            self._keys_np = self._layout.keys_np
-            self._tokens_np = self._layout.tokens_np
-            self._scores_np = self._layout.scores_np
-            self.keys = self._layout.keys
-            self.tokens = self._layout.tokens
-            self.scores = self._layout.scores
-        elif self.format == COMPACT_FORMAT:
-            self._layout = _CompactLayout.load(directory, self.manifest, self.vocab, self.k, self.mmap, self._levels_np)
-        else:
-            raise ValueError(f"unsupported COUNT table format: {self.format!r}")
+        self.format = self.manifest.get("format")
+        if self.format != COMPACT_FORMAT:
+            raise ValueError(f"unsupported COUNT table format: {self.format!r} (expected {COMPACT_FORMAT!r})")
+        self._layout = _CompactLayout.load(directory, self.manifest, self.vocab, self.k, self.mmap, self._levels_np)
 
     def candidates_ref(self, idx, raw=False, last=False):
         """Reference lookup matching native C lookup bit-for-bit.
@@ -1361,9 +1101,9 @@ def _apportion(total, weights):
 
 def build(
     output, data, mix, tokens, skip_tokens=0, floor=4, k=K, parts=16, chunk=1 << 22, workers=4, encode_batch=1024,
-    format=FLAT_FORMAT, inventory=False, fill_from_last=False,
+    inventory=False, fill_from_last=False,
 ):
-    """Tokenize overlap-excluded corpus sources into a temporary uint16 memmap and build a COUNT table."""
+    """Tokenize overlap-excluded corpus sources into a temporary uint16 memmap and build a compact-v2 COUNT table."""
     from stream import source
     from tokenizer import Tokenizer
 
@@ -1372,9 +1112,7 @@ def build(
         raise ValueError(f"output already exists: {output}")
     if tokens <= 0:
         raise ValueError(f"tokens must be > 0, got {tokens}")
-    if format not in (FLAT_FORMAT, COMPACT_FORMAT):
-        raise ValueError(f"unsupported COUNT table format: {format!r}")
-    if format == COMPACT_FORMAT and (k < 1 or k > COMPACT_MAX_K):
+    if k < 1 or k > COMPACT_MAX_K:
         raise ValueError(f"compact-v2 requires 1 <= k <= {COMPACT_MAX_K}, got {k}")
 
     if chunk < 1:
@@ -1462,7 +1200,6 @@ def build(
             mm, output, vocab=tokenizer.vocab, bos=tokenizer.bos,
             floor=floor, k=k, parts=parts, chunk=chunk, workers=workers,
             metadata={"sources": source_stats, "skip_tokens": int(skip_tokens), "read_seconds": read_seconds},
-            format=format,
         )
     finally:
         if tmp_dir.exists():
@@ -1475,34 +1212,23 @@ def main():
     parser.add_argument("--data", default="data", help="data directory holding tokenizer/ and corpus sources")
     parser.add_argument("--mix", nargs="+", default=["fineweb-edu:2", "finemath-4plus:1", "common-pile:1"],
                         help="sources, weights, and optional document skips (as source:weight[:skip_docs])")
-    parser.add_argument("--tokens", type=parse_count, default=None, help="total tokens to count (e.g. 50e6)")
+    parser.add_argument("--tokens", type=parse_count, required=True, help="total tokens to count (e.g. 50e6)")
     parser.add_argument("--skip-tokens", type=parse_count, default=0,
                         help="tokens to skip per mix before counting so training does not overlap")
     parser.add_argument("--floor", type=int, default=4, help="minimum occurrences for a history to enter the table")
     parser.add_argument("--parts", type=int, default=16, help="balanced token groups for counting")
     parser.add_argument("--workers", type=int, default=4, help="parallel worker processes")
-    parser.add_argument("--format", choices=(FLAT_FORMAT, COMPACT_FORMAT), default=COMPACT_FORMAT,
-                        help="COUNT table storage format to build (default: compact-v2)")
     parser.add_argument("--inventory", action="store_true",
                         help="count all available tokens after skips, including those beyond each quota")
     parser.add_argument("--fill-from-last", action="store_true",
                         help="allow exhausted sources and add their missing tokens to the final source quota")
     parser.add_argument("--chunk", type=parse_count, default=1 << 22, help="counting chunk size in tokens")
-    parser.add_argument("--pack", default=None, metavar="SRC",
-                        help="pack an existing flat-v1 COUNT table directory SRC into compact-v2 at output")
     args = parser.parse_args()
-    if args.pack is not None:
-        if args.tokens is not None:
-            parser.error("--pack cannot be combined with --tokens")
-        manifest = pack_count_table(args.pack, args.output)
-    else:
-        if args.tokens is None:
-            parser.error("--tokens is required unless --pack is specified")
-        manifest = build(
-            args.output, args.data, args.mix, args.tokens,
-            skip_tokens=args.skip_tokens, floor=args.floor, parts=args.parts, workers=args.workers,
-            format=args.format, chunk=args.chunk, inventory=args.inventory, fill_from_last=args.fill_from_last,
-        )
+    manifest = build(
+        args.output, args.data, args.mix, args.tokens,
+        skip_tokens=args.skip_tokens, floor=args.floor, parts=args.parts, workers=args.workers,
+        chunk=args.chunk, inventory=args.inventory, fill_from_last=args.fill_from_last,
+    )
     print(json.dumps(manifest, indent=2), flush=True)
 
 

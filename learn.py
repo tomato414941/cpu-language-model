@@ -5,8 +5,7 @@ n-gram tables and parts); --model hybrid, the same with the loop's later best mo
 convolutions between the attention layers); --model hybrid-pairs, with its best model after that (dfc078c: narrower
 layers, hashed tables of token pairs in the input, rows of 1,024 and 16,384 tokens per update; give it --width 256)
 and the loop's later findings that gained on it here (--findings layers, muon-beta2, inputs and memory, which it takes
-by itself);
---model original trains karpathy/autoresearch's model as it is (original.py), the baseline.
+by itself).
 --mix chooses the training data: sources taken in turn, each as many times as its weight.
 
 The learning rates stay at their peak, so a run can stop and go on any number of times: training for an hour and then
@@ -30,7 +29,6 @@ learns, for that share, from the mixture's loss instead, which asks little of it
 token.
 
     python learn.py --out runs/main --parts cache
-    python learn.py --out runs/original --model original --cooldown 0.1 --hours 24
 """
 import argparse
 import copy
@@ -56,7 +54,6 @@ from gpt import GPT, GPTConfig, SPARSE, current_names
 from evaluation import SELECTION
 from olmes import RC_SUITES, SUITES
 from olmes import evaluate as evaluate_olmes
-from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, Mixture, mix, part_outputs
 from stream import best_fit_rows, held_out, mixture, packed_rows, source, source_paths
 from tokenizer import Tokenizer
@@ -90,11 +87,6 @@ RECIPES = {
                                                          mlp_hidden=width // 2, conv_hidden=width // 2,
                                                          shared_decays=True, short_window=1024,
                                                          pair_buckets=(262336, 263104, 264128, 264512))),
-    # karpathy/autoresearch's: rows of 2,048 as there, but 8,192 tokens per update instead of 524,288
-    "original": dict(learning=dict(embedding_lr=0.6, unembedding_lr=0.004, matrix_lr=0.04, scalar_lr=0.5,
-                                   weight_decay=0.2, adam_betas=(0.8, 0.95)),
-                     batch=1, length=2048, accumulation=4,
-                     momentum=lambda step: 0.85 + 0.10 * min(step / 300, 1)),
 }
 
 
@@ -315,40 +307,31 @@ def build(name, vocab, args, bos=0):
     count_output_max_weight = (DEFAULT_COUNT_OUTPUT_MAX_WEIGHT if raw_count_out_max_weight is None
                                else raw_count_out_max_weight)
     raw_mlp_hidden = getattr(args, "mlp_hidden", None)
-    if name != "original":
-        if raw_count_out_max_weight is not None and not count_output:
-            raise ValueError("--count-output-max-weight requires --count-output")
-        # heads of 128 dimensions of the model's width (or as wide as the recipe says), one head below that
-        heads = max(1, args.width // recipe.get("head_width", 128))
-        architecture = recipe.get("architecture", lambda width: {})(args.width)
-        for finding in recipe_findings(name, getattr(args, "findings", [])):
-            if finding in MODEL_FINDINGS:
-                field, value = MODEL_FINDINGS[finding]
-                architecture[field] = value(architecture.get(field, getattr(GPTConfig, field))) if callable(value) \
-                    else value
-        if raw_mlp_hidden is not None:
-            if raw_mlp_hidden < 1:
-                raise ValueError("--mlp-hidden must be at least 1")
-            if architecture.get("mlp", GPTConfig.mlp) != "swiglu":
-                raise ValueError("--mlp-hidden requires a SwiGLU MLP recipe")
-            architecture["mlp_hidden"] = raw_mlp_hidden
-        if args.window_pattern:
-            architecture.update(window_pattern=args.window_pattern, long_window=args.long_window)
-        # windows shorter than a row are attended in chunks of 128 queries above the recipe's row length
-        return GPT(GPTConfig(sequence_len=EVAL_LENGTH, vocab_size=vocab, train_length=recipe["length"],
-                             n_layer=args.layers, n_embd=args.width, n_head=heads, n_kv_head=heads,
-                             count_table=bool(getattr(args, "count_table", None)),
-                             count_output=count_output,
-                             count_output_max_weight=count_output_max_weight,
-                             **architecture))
+    if raw_count_out_max_weight is not None and not count_output:
+        raise ValueError("--count-output-max-weight requires --count-output")
+    # heads of 128 dimensions of the model's width (or as wide as the recipe says), one head below that
+    heads = max(1, args.width // recipe.get("head_width", 128))
+    architecture = recipe.get("architecture", lambda width: {})(args.width)
+    for finding in recipe_findings(name, getattr(args, "findings", [])):
+        if finding in MODEL_FINDINGS:
+            field, value = MODEL_FINDINGS[finding]
+            architecture[field] = value(architecture.get(field, getattr(GPTConfig, field))) if callable(value) \
+                else value
     if raw_mlp_hidden is not None:
-        raise ValueError("--mlp-hidden requires a GPT recipe")
-    if count_output or raw_count_out_max_weight is not None:
-        raise ValueError("--count-output is supported only for the line's GPT models, not --model original")
-    # the original's own size knob: width = 64 * depth rounded up to heads of 128 (depth 8: width 512, 4 heads)
-    width = -(-64 * args.depth // 128) * 128
-    return OriginalGPT(OriginalConfig(sequence_len=EVAL_LENGTH, vocab_size=vocab, n_layer=args.depth,
-                                      n_head=width // 128, n_kv_head=width // 128, n_embd=width))
+        if raw_mlp_hidden < 1:
+            raise ValueError("--mlp-hidden must be at least 1")
+        if architecture.get("mlp", GPTConfig.mlp) != "swiglu":
+            raise ValueError("--mlp-hidden requires a SwiGLU MLP recipe")
+        architecture["mlp_hidden"] = raw_mlp_hidden
+    if args.window_pattern:
+        architecture.update(window_pattern=args.window_pattern, long_window=args.long_window)
+    # windows shorter than a row are attended in chunks of 128 queries above the recipe's row length
+    return GPT(GPTConfig(sequence_len=EVAL_LENGTH, vocab_size=vocab, train_length=recipe["length"],
+                         n_layer=args.layers, n_embd=args.width, n_head=heads, n_kv_head=heads,
+                         count_table=bool(getattr(args, "count_table", None)),
+                         count_output=count_output,
+                         count_output_max_weight=count_output_max_weight,
+                         **architecture))
 
 
 def parse_mix(entries):
@@ -387,7 +370,6 @@ def main():
     parser.add_argument("--out", default="runs/main")
     parser.add_argument("--data", default="data")
     parser.add_argument("--model", choices=sorted(RECIPES), default="ours")
-    parser.add_argument("--depth", type=int, default=8, help="the original model's depth, which sets its width")
     parser.add_argument("--layers", type=int, default=4, help="the line's model's layers")
     parser.add_argument("--width", type=int, default=128, help="the line's model's width")
     parser.add_argument("--mlp-hidden", type=int, default=None,
@@ -464,28 +446,22 @@ def main():
                                               for name, recipe in RECIPES.items() if recipe.get("findings")))
     args = parser.parse_args()
     findings = recipe_findings(args.model, args.findings)
-    if args.model == "original":
-        if args.mlp_hidden is not None:
-            parser.error("--mlp-hidden requires a GPT recipe")
-    else:
-        arch_recipe = RECIPES[args.model]
-        architecture = arch_recipe.get("architecture", lambda width: {})(args.width)
-        for finding in findings:
-            if finding in MODEL_FINDINGS:
-                field, value = MODEL_FINDINGS[finding]
-                architecture[field] = value(architecture.get(field, getattr(GPTConfig, field))) if callable(value) \
-                    else value
-        if args.mlp_hidden is not None:
-            if args.mlp_hidden < 1:
-                parser.error("--mlp-hidden must be at least 1")
-            if architecture.get("mlp", GPTConfig.mlp) != "swiglu":
-                parser.error("--mlp-hidden requires a SwiGLU MLP recipe")
+    arch_recipe = RECIPES[args.model]
+    architecture = arch_recipe.get("architecture", lambda width: {})(args.width)
+    for finding in findings:
+        if finding in MODEL_FINDINGS:
+            field, value = MODEL_FINDINGS[finding]
+            architecture[field] = value(architecture.get(field, getattr(GPTConfig, field))) if callable(value) \
+                else value
+    if args.mlp_hidden is not None:
+        if args.mlp_hidden < 1:
+            parser.error("--mlp-hidden must be at least 1")
+        if architecture.get("mlp", GPTConfig.mlp) != "swiglu":
+            parser.error("--mlp-hidden requires a SwiGLU MLP recipe")
     if args.count_table_mmap and not args.count_table:
         parser.error("--count-table-mmap requires --count-table")
     if args.count_output_max_weight is not None and not args.count_output:
         parser.error("--count-output-max-weight requires --count-output")
-    if args.count_output and args.model == "original":
-        parser.error("--count-output requires a GPT recipe")
     if args.count_output and not args.count_table:
         parser.error("--count-output requires --count-table")
     if args.count_output_max_weight is not None and (

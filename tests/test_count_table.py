@@ -38,14 +38,12 @@ def test_native_and_reference_lookup_match_bit_for_bit_across_shapes_bos_and_16k
     m1 = build_from_tokens(stream, dir_single, vocab=vocab, bos=bos, floor=4, parts=4, workers=1)
     m2 = build_from_tokens(stream, dir_multi, vocab=vocab, bos=bos, floor=4, parts=4, workers=2)
     assert m1["rows"] == m2["rows"]
+    assert m1["bucket_bits"] == m2["bucket_bits"]
+    assert m1["entry_bytes"] == m2["entry_bytes"]
     assert all(m1["rows"][length] > 0 for length in (1, 2, 3, 4, 5))
 
     table = CountTable(dir_single)
     table_multi = CountTable(dir_multi)
-    for length in (1, 2, 3, 4, 5):
-        assert torch.equal(table.keys[length], table_multi.keys[length])
-        assert torch.equal(table.tokens[length], table_multi.tokens[length])
-        assert torch.equal(table.scores[length], table_multi.scores[length])
 
     # Explicit check on a 5-gram history with tokens > 8192 up to 16383 and BOS boundary behavior.
     # History [bos, 5, 17, 8192, 16380?] -> avoid bos inside; hi = 16383, hi - 3 = 16380 == bos!
@@ -69,12 +67,14 @@ def test_native_and_reference_lookup_match_bit_for_bit_across_shapes_bos_and_16k
             idx = torch.tensor(rows, dtype=torch.int64)
             t_nat, w_nat = table.candidates(idx)
             t_ref, w_ref = table.candidates_ref(idx)
+            t_multi, w_multi = table_multi.candidates(idx)
             assert t_nat.shape == (B, T, ORDERS * table.k)
             assert w_nat.shape == (B, T, ORDERS * table.k)
             assert t_nat.dtype == torch.int64 and w_nat.dtype == torch.float32
             assert torch.equal(t_nat, t_ref), f"token mismatch for B={B}, T={T}"
             assert torch.allclose(w_nat, w_ref, atol=1e-7), f"weight mismatch for B={B}, T={T}"
             assert torch.equal(w_nat, w_ref), f"non-exact float weight diff for B={B}, T={T}"
+            assert torch.equal(t_nat, t_multi) and torch.equal(w_nat, w_multi)
 
     # Verify explicit use_native=False path matches candidates_ref.
     idx_check = torch.tensor([[bos, 5, 17, vocab // 2, 12345, vocab - 1]], dtype=torch.int64)
@@ -334,7 +334,7 @@ def test_build_from_sources_applies_mix_weights_and_skip_tokens(tmp_path, monkey
 
     # Only 25 tokens remain in A. B supplies the shortfall without wrapping or counting its unused tail.
     opts = dict(data=str(tmp_path), mix=["src_a:1:25", "src_b:1:10"], floor=4, parts=2,
-                workers=1, encode_batch=4, inventory=True, fill_from_last=True, format="compact-v2")
+                workers=1, encode_batch=4, inventory=True, fill_from_last=True)
     result = count_table.build(tmp_path / "filled", tokens=97, **opts)
     a, b = result["sources"].values()
     assert (a["available_tokens"], a["tokens"], a["documents"]) == (25, 25, 5)
@@ -418,7 +418,7 @@ def test_count_table_mmap_parity_raw_lookup_non_contiguous_and_shape_validation(
     f_dir = tmp_path / "fortran_tbl"
     f_dir.mkdir()
     for p in table_dir.iterdir():
-        if p.name == "tokens1.npy":
+        if p.name == "blocks1.npy":
             arr = np.load(p)
             np.save(f_dir / p.name, np.asfortranarray(arr))
         else:
@@ -432,7 +432,7 @@ def test_count_table_mmap_parity_raw_lookup_non_contiguous_and_shape_validation(
     bad_dir.mkdir()
     for p in table_dir.iterdir():
         (bad_dir / p.name).write_bytes(p.read_bytes())
-    np.save(bad_dir / "tokens1.npy", np.zeros((1, t_mmap.k - 1), dtype=np.uint16))
+    np.save(bad_dir / "blocks1.npy", np.zeros((1, 8), dtype=np.uint8))
     with pytest.raises(ValueError, match="shape"):
         CountTable(bad_dir, mmap=True)
 
@@ -475,9 +475,14 @@ def test_count_table_last_only_matches_full_lookup_tail_bit_for_bit(tmp_path):
         assert torch.equal(tn, tp) and torch.equal(wn, wp)
 
 
-def _write_synthetic_flat_table(directory, *, vocab, bos, k, order_data, tokens0=None, scores0=None):
+def _write_synthetic_compact_table(
+    directory, *, vocab, bos, k, order_data, tokens0=None, scores0=None, chunk=1 << 20,
+):
     import json
-    from count_table import EMPTY, LENGTHS
+    from count_table import (
+        COMPACT_FORMAT, EMPTY, LENGTHS,
+        _build_hot_rank, _compact_encode_chunk_size, _select_hot_tokens, _write_compact_order,
+    )
 
     directory.mkdir(parents=True, exist_ok=True)
     if tokens0 is None:
@@ -487,7 +492,35 @@ def _write_synthetic_flat_table(directory, *, vocab, bos, k, order_data, tokens0
     np.save(directory / "tokens0.npy", np.asarray(tokens0, dtype=np.uint16))
     np.save(directory / "scores0.npy", np.asarray(scores0, dtype=np.uint8))
 
+    counts = np.zeros(vocab, dtype=np.int64)
+    for length in LENGTHS:
+        if length in order_data:
+            _, toks, scs = order_data[length]
+            toks_arr = np.asarray(toks, dtype=np.uint16)
+            scs_arr = np.asarray(scs, dtype=np.uint8)
+            valid = scs_arr != EMPTY
+            if valid.any():
+                counts += np.bincount(toks_arr[valid], minlength=vocab)
+    hot_tokens = _select_hot_tokens(counts, vocab)
+    hot_rank = _build_hot_rank(hot_tokens, vocab)
+    np.save(directory / "hot_tokens.npy", hot_tokens)
+
+    encode_chunk = _compact_encode_chunk_size(chunk, k)
+    row_lens_buf = np.empty(encode_chunk, dtype=np.uint8)
+    out_buf = np.empty(encode_chunk * min(255, 4 * k), dtype=np.uint8)
+
+    def _chunks(keys_a, toks_a, scs_a):
+        for start in range(0, len(keys_a), encode_chunk):
+            end = min(start + encode_chunk, len(keys_a))
+            yield (
+                np.ascontiguousarray(keys_a[start:end]),
+                np.ascontiguousarray(toks_a[start:end]),
+                np.ascontiguousarray(scs_a[start:end]),
+            )
+
     rows = {}
+    bucket_bits = {}
+    entry_bytes = {}
     for length in LENGTHS:
         if length in order_data:
             keys, toks, scs = order_data[length]
@@ -498,12 +531,16 @@ def _write_synthetic_flat_table(directory, *, vocab, bos, k, order_data, tokens0
             keys = np.zeros(0, dtype=np.int64)
             toks = np.zeros((0, k), dtype=np.uint16)
             scs = np.zeros((0, k), dtype=np.uint8)
-        np.save(directory / f"keys{length}.npy", keys)
-        np.save(directory / f"tokens{length}.npy", toks)
-        np.save(directory / f"scores{length}.npy", scs)
+        bbits, ebytes = _write_compact_order(
+            directory, length, len(keys), vocab, k, hot_rank,
+            _chunks(keys, toks, scs), row_lens_buf, out_buf,
+        )
         rows[length] = int(len(keys))
+        bucket_bits[length] = int(bbits)
+        entry_bytes[length] = int(ebytes)
 
     manifest = {
+        "format": COMPACT_FORMAT,
         "tokens": 1000,
         "vocab": int(vocab),
         "bos": int(bos),
@@ -512,51 +549,36 @@ def _write_synthetic_flat_table(directory, *, vocab, bos, k, order_data, tokens0
         "orders": ORDERS,
         "lengths": list(LENGTHS),
         "rows": rows,
+        "bucket_bits": bucket_bits,
+        "entry_bytes": entry_bytes,
         "bytes": sum(f.stat().st_size for f in directory.iterdir()),
     }
     (directory / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return manifest
 
 
-def test_compact_v2_bit_exact_parity_with_flat_v1_packed_and_direct_and_gpt_roundtrip(tmp_path, monkeypatch):
-    import json
-    import sys
-    import count_table
-    from count_table import COMPACT_FORMAT, FLAT_FORMAT, pack_count_table
+def test_compact_v2_native_ref_mmap_noncontiguous_and_gpt_roundtrip(tmp_path, monkeypatch):
+    from count_table import COMPACT_FORMAT
 
     vocab, bos = 16384, 16380
     stream = _synthetic_stream(vocab, bos, seed=7)
-    flat_dir = tmp_path / "flat_tbl"
-    packed_dir = tmp_path / "packed_tbl"
-    direct_dir = tmp_path / "direct_tbl"
-    cli_packed_dir = tmp_path / "cli_packed_tbl"
+    dir_w1 = tmp_path / "compact_w1"
+    dir_w2 = tmp_path / "compact_w2"
 
-    m_flat = build_from_tokens(stream, flat_dir, vocab=vocab, bos=bos, floor=4, parts=4, workers=1)
-    m_packed = pack_count_table(flat_dir, packed_dir, chunk=10)
-    m_direct = build_from_tokens(
-        stream, direct_dir, vocab=vocab, bos=bos, floor=4, parts=4, workers=2, format=COMPACT_FORMAT,
-    )
-    assert m_packed["format"] == COMPACT_FORMAT
-    assert m_direct["format"] == COMPACT_FORMAT
-    assert m_packed["rows"] == m_flat["rows"] == m_direct["rows"]
-    assert (direct_dir / "buckets1.npy").exists()
-    assert (direct_dir / "blocks1.npy").exists()
-    assert (direct_dir / "entries1.npy").exists()
-
-    monkeypatch.setattr(sys, "argv", ["count_table.py", str(cli_packed_dir), "--pack", str(flat_dir)])
-    count_table.main()
-    assert json.loads((cli_packed_dir / "manifest.json").read_text())["format"] == COMPACT_FORMAT
-
-    t_flat = CountTable(flat_dir, mmap=True)
-    assert t_flat.format == FLAT_FORMAT
-    assert hasattr(t_flat, "keys") and hasattr(t_flat, "tokens") and hasattr(t_flat, "scores")
+    m_w1 = build_from_tokens(stream, dir_w1, vocab=vocab, bos=bos, floor=4, parts=4, workers=1)
+    m_w2 = build_from_tokens(stream, dir_w2, vocab=vocab, bos=bos, floor=4, parts=4, workers=2)
+    assert m_w1["format"] == COMPACT_FORMAT
+    assert m_w2["format"] == COMPACT_FORMAT
+    assert m_w1["rows"] == m_w2["rows"]
+    assert (dir_w1 / "buckets1.npy").exists()
+    assert (dir_w1 / "blocks1.npy").exists()
+    assert (dir_w1 / "entries1.npy").exists()
 
     compact_tables = [
-        CountTable(packed_dir, mmap=True),
-        CountTable(packed_dir, mmap=False),
-        CountTable(direct_dir, mmap=True),
-        CountTable(direct_dir, mmap=False),
-        CountTable(cli_packed_dir, mmap=True),
+        CountTable(dir_w1, mmap=True),
+        CountTable(dir_w1, mmap=False),
+        CountTable(dir_w2, mmap=True),
+        CountTable(dir_w2, mmap=False),
     ]
     for tbl in compact_tables:
         assert tbl.format == COMPACT_FORMAT
@@ -580,7 +602,7 @@ def test_compact_v2_bit_exact_parity_with_flat_v1_packed_and_direct_and_gpt_roun
             idx = torch.tensor(rows, dtype=torch.int64)
             for raw in (False, True):
                 for last in (False, True):
-                    exp_tok, exp_wt = t_flat.candidates(idx, raw=raw, last=last)
+                    exp_tok, exp_wt = compact_tables[0].candidates_ref(idx, raw=raw, last=last)
                     for tbl in compact_tables:
                         for use_native in (True, False):
                             got_tok, got_wt = tbl.candidates(idx, use_native=use_native, raw=raw, last=last)
@@ -601,29 +623,26 @@ def test_compact_v2_bit_exact_parity_with_flat_v1_packed_and_direct_and_gpt_roun
     for query in (flipped_idx, neg_idx):
         for raw in (False, True):
             for last in (False, True):
-                exp_tok, exp_wt = t_flat.candidates(query, raw=raw, last=last)
-                for use_native in (True, False):
-                    got_tok, got_wt = compact_tables[0].candidates(query, use_native=use_native, raw=raw, last=last)
-                    assert torch.equal(got_tok, exp_tok) and torch.equal(got_wt, exp_wt)
+                exp_tok, exp_wt = compact_tables[0].candidates_ref(query, raw=raw, last=last)
+                got_tok, got_wt = compact_tables[0].candidates(query, use_native=True, raw=raw, last=last)
+                assert torch.equal(got_tok, exp_tok) and torch.equal(got_wt, exp_wt)
 
     f_dir = tmp_path / "compact_fortran"
     f_dir.mkdir()
-    for p in packed_dir.iterdir():
+    for p in dir_w1.iterdir():
         if p.name == "blocks1.npy":
             np.save(f_dir / p.name, np.asfortranarray(np.load(p)))
         else:
             (f_dir / p.name).write_bytes(p.read_bytes())
     t_fortran = CountTable(f_dir, mmap=True)
     ftok, fwt = t_fortran.candidates(base_idx, raw=True)
-    etok, ewt = t_flat.candidates(base_idx, raw=True)
+    etok, ewt = compact_tables[0].candidates(base_idx, raw=True)
     assert torch.equal(ftok, etok) and torch.equal(fwt, ewt)
 
     small_vocab, small_bos = 512, 0
     small_stream = _synthetic_stream(small_vocab, small_bos, seed=19)
-    small_flat = tmp_path / "small_flat"
     small_compact = tmp_path / "small_compact"
-    build_from_tokens(small_stream, small_flat, vocab=small_vocab, bos=small_bos, floor=4, parts=2, workers=1)
-    pack_count_table(small_flat, small_compact)
+    build_from_tokens(small_stream, small_compact, vocab=small_vocab, bos=small_bos, floor=4, parts=2, workers=1)
 
     settings = dict(
         width=32, layers=2, window_pattern=None, long_window=0, ngram_orders=[], ngram_rows=0,
@@ -639,13 +658,9 @@ def test_compact_v2_bit_exact_parity_with_flat_v1_packed_and_direct_and_gpt_roun
     model.eval()
 
     x = torch.tensor(small_stream[:32].astype(np.int64)).view(1, 32)
-    model.count = CountTable(small_flat)
-    with torch.no_grad():
-        logits_flat = model(x)
     model.count = CountTable(small_compact)
     with torch.no_grad():
         logits_compact = model(x)
-        assert torch.equal(logits_compact, logits_flat)
 
     point = tmp_path / "compact_point"
     point.mkdir()
@@ -657,11 +672,11 @@ def test_compact_v2_bit_exact_parity_with_flat_v1_packed_and_direct_and_gpt_roun
     _, loaded, _, _, _ = score.load_point(point)
     assert loaded.count.format == COMPACT_FORMAT
     with torch.no_grad():
-        assert torch.equal(loaded(x), logits_flat)
+        assert torch.equal(loaded(x), logits_compact)
 
 
 def test_compact_v2_escape_65536_vocab_hot_and_non_hot_same_and_new_scores(tmp_path):
-    from count_table import EMPTY, history_keys, pack_count_table
+    from count_table import EMPTY, history_keys, score_levels
 
     vocab, bos, k = 65536, 65532, 8
     hist_tokens = np.arange(1, 80, dtype=np.int64)
@@ -692,10 +707,8 @@ def test_compact_v2_escape_65536_vocab_hot_and_non_hot_same_and_new_scores(tmp_p
     toks[3] = 0
     scs[3] = EMPTY
 
-    flat_dir = tmp_path / "flat64k"
     compact_dir = tmp_path / "compact64k"
-    _write_synthetic_flat_table(flat_dir, vocab=vocab, bos=bos, k=k, order_data={1: (keys, toks, scs)})
-    pack_count_table(flat_dir, compact_dir)
+    _write_synthetic_compact_table(compact_dir, vocab=vocab, bos=bos, k=k, order_data={1: (keys, toks, scs)})
 
     hot = np.load(compact_dir / "hot_tokens.npy")
     assert int(hot[0]) == 50000
@@ -703,24 +716,22 @@ def test_compact_v2_escape_65536_vocab_hot_and_non_hot_same_and_new_scores(tmp_p
     blk1 = np.load(compact_dir / "blocks1.npy")
     assert blk1[0, 8:12].tolist() == [16, 13, 8, 0]
 
-    t_flat = CountTable(flat_dir)
+    levels = score_levels()
     t_compact = CountTable(compact_dir)
     idx = torch.tensor(hist_tokens[:10], dtype=torch.int64).unsqueeze(0)
+    exp_tok = torch.from_numpy(toks[:10].astype(np.int64))
+    exp_prob = torch.from_numpy(levels[scs[:10]])
     for raw in (False, True):
-        et, ew = t_flat.candidates(idx, raw=raw)
-        for use_native in (True, False):
-            gt, gw = t_compact.candidates(idx, use_native=use_native, raw=raw)
-            assert torch.equal(gt, et) and torch.equal(gw, ew)
+        rt_nat, rw_nat = t_compact.candidates(idx, use_native=True, raw=raw)
+        rt_ref, rw_ref = t_compact.candidates(idx, use_native=False, raw=raw)
+        assert torch.equal(rt_nat, rt_ref) and torch.equal(rw_nat, rw_ref)
     rt, rp = t_compact.candidates(idx, raw=True)
-    assert int(rt[0, 0, 1, 0]) == 50000 and float(rp[0, 0, 1, 0]) == 1.0
-    assert int(rt[0, 0, 1, 1]) == 16384 and float(rp[0, 0, 1, 1]) == 1.0
-    assert int(rt[0, 0, 1, 2]) == 65535
-    assert int(rt[0, 1, 1, 0]) == 65535 and float(rp[0, 1, 1, 0]) == 1.0
-    assert int(rt[0, 3, 1, 0]) == 0 and (rp[0, 3, 1] == 0).all()
+    assert torch.equal(rt[0, :, 1, :], exp_tok)
+    assert torch.equal(rp[0, :, 1, :], exp_prob)
 
 
 def test_compact_v2_small_vocab_k_variants_and_score_zero_vs_nonzero(tmp_path):
-    from count_table import COMPACT_FORMAT, COMPACT_HOT_TOKENS, pack_count_table
+    from count_table import COMPACT_HOT_TOKENS
 
     vocab, bos = 16, 0
     stream = np.concatenate([
@@ -732,63 +743,46 @@ def test_compact_v2_small_vocab_k_variants_and_score_zero_vs_nonzero(tmp_path):
     idx = torch.tensor([[0, 1, 2, 3, 4, 5, 0, 4, 6, 7]], dtype=torch.int64)
 
     for k in (1, 16, 63):
-        flat_dir = tmp_path / f"flat_k{k}"
-        packed_dir = tmp_path / f"packed_k{k}"
         direct_dir = tmp_path / f"direct_k{k}"
-        build_from_tokens(stream, flat_dir, vocab=vocab, bos=bos, floor=4, k=k, parts=2, workers=1)
-        pack_count_table(flat_dir, packed_dir)
-        build_from_tokens(
-            stream, direct_dir, vocab=vocab, bos=bos, floor=4, k=k, parts=2, workers=1, format=COMPACT_FORMAT,
-        )
+        build_from_tokens(stream, direct_dir, vocab=vocab, bos=bos, floor=4, k=k, parts=2, workers=1)
 
-        for d in (packed_dir, direct_dir):
-            hot = np.load(d / "hot_tokens.npy")
-            assert hot.shape == (COMPACT_HOT_TOKENS,) and hot.dtype == np.uint16
-            assert int(hot.max()) < vocab
-            assert (hot[vocab:] == 0).all()
+        hot = np.load(direct_dir / "hot_tokens.npy")
+        assert hot.shape == (COMPACT_HOT_TOKENS,) and hot.dtype == np.uint16
+        assert int(hot.max()) < vocab
+        assert (hot[vocab:] == 0).all()
 
-        t_flat = CountTable(flat_dir)
-        for d in (packed_dir, direct_dir):
-            t_cmp = CountTable(d)
-            for raw in (False, True):
-                for last in (False, True):
-                    et, ew = t_flat.candidates(idx, raw=raw, last=last)
-                    for use_native in (True, False):
-                        gt, gw = t_cmp.candidates(idx, use_native=use_native, raw=raw, last=last)
-                        assert torch.equal(gt, et) and torch.equal(gw, ew)
+        t_cmp = CountTable(direct_dir)
+        for raw in (False, True):
+            for last in (False, True):
+                nt, nw = t_cmp.candidates(idx, use_native=True, raw=raw, last=last)
+                rt, rw = t_cmp.candidates(idx, use_native=False, raw=raw, last=last)
+                assert torch.equal(nt, rt) and torch.equal(nw, rw)
 
-        rt, rp = CountTable(packed_dir).candidates(idx, raw=True)
+        rt, rp = t_cmp.candidates(idx, raw=True)
         assert int(rt[0, 2, 3, 0]) == 3 and float(rp[0, 2, 3, 0]) == 1.0
         assert 0.0 < float(rp[0, 7, 2, 0]) < 1.0
 
 
 def test_compact_v2_empty_single_row_and_block_boundaries(tmp_path):
-    from count_table import COMPACT_BLOCK_BYTES, COMPACT_FORMAT, EMPTY, history_keys, pack_count_table
+    from count_table import COMPACT_BLOCK_BYTES, EMPTY, history_keys, score_levels
 
     vocab, bos, k = 1024, 0, 8
 
     empty_stream = np.array([0, 1, 2, 3, 4, 5], dtype=np.uint16)
-    flat_empty = tmp_path / "flat_empty"
-    packed_empty = tmp_path / "packed_empty"
     direct_empty = tmp_path / "direct_empty"
-    build_from_tokens(empty_stream, flat_empty, vocab=vocab, bos=bos, floor=10, parts=2, workers=1)
-    m_pe = pack_count_table(flat_empty, packed_empty)
-    m_de = build_from_tokens(
-        empty_stream, direct_empty, vocab=vocab, bos=bos, floor=10, parts=2, workers=1, format=COMPACT_FORMAT,
-    )
-    for m, d in ((m_pe, packed_empty), (m_de, direct_empty)):
-        assert all(m["rows"][l] == 0 and m["bucket_bits"][l] == 0 and m["entry_bytes"][l] == 0 for l in (1, 2, 3, 4, 5))
-        assert np.load(d / "buckets1.npy").shape == (0,)
-        assert np.load(d / "blocks1.npy").shape == (0, COMPACT_BLOCK_BYTES)
-        assert np.load(d / "entries1.npy").shape == (0,)
+    m_de = build_from_tokens(empty_stream, direct_empty, vocab=vocab, bos=bos, floor=10, parts=2, workers=1)
+    assert all(m_de["rows"][l] == 0 and m_de["bucket_bits"][l] == 0 and m_de["entry_bytes"][l] == 0 for l in (1, 2, 3, 4, 5))
+    assert np.load(direct_empty / "buckets1.npy").shape == (0,)
+    assert np.load(direct_empty / "blocks1.npy").shape == (0, COMPACT_BLOCK_BYTES)
+    assert np.load(direct_empty / "entries1.npy").shape == (0,)
     idx_e = torch.tensor([[0, 1, 2, 3, 4, 5]], dtype=torch.int64)
-    et, ew = CountTable(flat_empty).candidates(idx_e, raw=True)
-    for d in (packed_empty, direct_empty):
-        tc = CountTable(d)
-        for use_native in (True, False):
-            gt, gw = tc.candidates(idx_e, use_native=use_native, raw=True)
-            assert torch.equal(gt, et) and torch.equal(gw, ew)
+    tc_empty = CountTable(direct_empty)
+    nt, nw = tc_empty.candidates(idx_e, use_native=True, raw=True)
+    rt, rw = tc_empty.candidates(idx_e, use_native=False, raw=True)
+    assert torch.equal(nt, rt) and torch.equal(nw, rw)
+    assert (nw[:, :, 0, :6] > 0).all() and (nw[:, :, 0, 6:] == 0).all() and (nw[:, :, 1:, :] == 0).all()
 
+    levels = score_levels()
     rng = np.random.default_rng(42)
     for n_rows in (1, 55, 56, 57, 112, 113):
         hist = np.arange(1, n_rows + 1, dtype=np.int64)
@@ -804,27 +798,27 @@ def test_compact_v2_empty_single_row_and_block_boundaries(tmp_path):
             toks[i, :n_valid] = rng.integers(1, vocab, size=n_valid, dtype=np.uint16)
             scs[i, :n_valid] = np.sort(rng.integers(0, 64, size=n_valid, dtype=np.uint8))
 
-        f_dir = tmp_path / f"flat_n{n_rows}"
         c_dir = tmp_path / f"compact_n{n_rows}"
-        _write_synthetic_flat_table(f_dir, vocab=vocab, bos=bos, k=k, order_data={1: (keys, toks, scs)})
-        pack_count_table(f_dir, c_dir, chunk=13)
+        _write_synthetic_compact_table(c_dir, vocab=vocab, bos=bos, k=k, order_data={1: (keys, toks, scs)}, chunk=13)
 
         expected_blocks = (n_rows + 55) // 56
         assert np.load(c_dir / "blocks1.npy").shape == (expected_blocks, COMPACT_BLOCK_BYTES)
 
-        t_flat = CountTable(f_dir)
         t_cmp = CountTable(c_dir)
         query = torch.tensor(np.append(hist, vocab - 1), dtype=torch.int64).unsqueeze(0)
         for raw in (False, True):
-            et, ew = t_flat.candidates(query, raw=raw)
-            for use_native in (True, False):
-                gt, gw = t_cmp.candidates(query, use_native=use_native, raw=raw)
-                assert torch.equal(gt, et), f"token mismatch for n_rows={n_rows}, native={use_native}"
-                assert torch.equal(gw, ew), f"weight mismatch for n_rows={n_rows}, native={use_native}"
+            nt, nw = t_cmp.candidates(query, use_native=True, raw=raw)
+            rt, rw = t_cmp.candidates(query, use_native=False, raw=raw)
+            assert torch.equal(nt, rt), f"token mismatch for n_rows={n_rows}, raw={raw}"
+            assert torch.equal(nw, rw), f"weight mismatch for n_rows={n_rows}, raw={raw}"
+        rt, rp = t_cmp.candidates(query, raw=True)
+        assert torch.equal(rt[0, :n_rows, 1, :], torch.from_numpy(toks.astype(np.int64)))
+        assert torch.equal(rp[0, :n_rows, 1, :], torch.from_numpy(levels[scs]))
+        assert (rt[0, n_rows, 1, :] == 0).all() and (rp[0, n_rows, 1, :] == 0).all()
 
 
 def test_compact_v2_duplicate_keys_preserve_first_row_lower_bound_parity(tmp_path):
-    from count_table import EMPTY, history_keys, pack_count_table
+    from count_table import EMPTY, history_keys
 
     vocab, bos, k = 1024, 0, 8
     unique_hist = np.arange(1, 56, dtype=np.int64)
@@ -849,32 +843,28 @@ def test_compact_v2_duplicate_keys_preserve_first_row_lower_bound_parity(tmp_pat
             tok_rows.append(t_row)
             sc_rows.append(s_row)
 
-    flat_dir = tmp_path / "flat_dup"
     compact_dir = tmp_path / "compact_dup"
-    _write_synthetic_flat_table(
-        flat_dir, vocab=vocab, bos=bos, k=k,
+    _write_synthetic_compact_table(
+        compact_dir, vocab=vocab, bos=bos, k=k,
         order_data={1: (np.array(key_list, dtype=np.int64), np.stack(tok_rows), np.stack(sc_rows))},
     )
-    pack_count_table(flat_dir, compact_dir)
 
-    t_flat = CountTable(flat_dir)
     t_cmp = CountTable(compact_dir)
     idx = torch.tensor([[int(unique_hist[dup_idx_a]), int(unique_hist[dup_idx_b]), int(unique_hist[0]), 999]],
                        dtype=torch.int64)
     for raw in (False, True):
-        et, ew = t_flat.candidates(idx, raw=raw)
-        et_ref, ew_ref = t_flat.candidates_ref(idx, raw=raw)
-        assert torch.equal(et, et_ref) and torch.equal(ew, ew_ref)
-        for use_native in (True, False):
-            gt, gw = t_cmp.candidates(idx, use_native=use_native, raw=raw)
-            assert torch.equal(gt, et) and torch.equal(gw, ew)
+        nt, nw = t_cmp.candidates(idx, use_native=True, raw=raw)
+        rt, rw = t_cmp.candidates(idx, use_native=False, raw=raw)
+        assert torch.equal(nt, rt) and torch.equal(nw, rw)
 
     rt, _ = t_cmp.candidates(idx, raw=True)
     assert int(rt[0, 0, 1, 0]) == 100 + dup_idx_a * 4
     assert int(rt[0, 1, 1, 0]) == 100 + dup_idx_b * 4
+    assert int(rt[0, 2, 1, 0]) == 100
+    assert int(rt[0, 3, 1, 0]) == 0
 
 
-def _minimal_order1_flat_arrays(vocab=256, k=8):
+def _minimal_order1_arrays(vocab=256, k=8):
     from count_table import EMPTY, history_keys
 
     good_keys = np.sort(history_keys((np.arange(1, 11, dtype=np.int64) + 1)[:, None], 1).reshape(-1))
@@ -885,76 +875,65 @@ def _minimal_order1_flat_arrays(vocab=256, k=8):
     return vocab, 0, k, good_keys, good_toks, good_scs
 
 
-def test_compact_v2_packer_rejects_invalid_flat_inputs(tmp_path):
-    from count_table import COMPACT_FORMAT, EMPTY, pack_count_table
+def test_compact_v2_builder_and_encoder_reject_invalid_inputs(tmp_path):
+    vocab, bos, k, good_keys, good_toks, good_scs = _minimal_order1_arrays()
 
-    vocab, bos, k, good_keys, good_toks, good_scs = _minimal_order1_flat_arrays()
-
-    d_bad_empty = tmp_path / "bad_empty_tok"
     t_bad = good_toks.copy()
     t_bad[3, 2] = 7
-    _write_synthetic_flat_table(d_bad_empty, vocab=vocab, bos=bos, k=k, order_data={1: (good_keys, t_bad, good_scs)})
     with pytest.raises(ValueError, match="EMPTY"):
-        pack_count_table(d_bad_empty, tmp_path / "out_bad_empty")
+        _write_synthetic_compact_table(
+            tmp_path / "out_bad_empty", vocab=vocab, bos=bos, k=k, order_data={1: (good_keys, t_bad, good_scs)},
+        )
 
-    d_gap = tmp_path / "bad_gap"
     t_gap, s_gap = good_toks.copy(), good_scs.copy()
     t_gap[2, 2] = 9
     s_gap[2, 2] = 12
-    _write_synthetic_flat_table(d_gap, vocab=vocab, bos=bos, k=k, order_data={1: (good_keys, t_gap, s_gap)})
     with pytest.raises(ValueError, match="EMPTY"):
-        pack_count_table(d_gap, tmp_path / "out_bad_gap")
+        _write_synthetic_compact_table(
+            tmp_path / "out_bad_gap", vocab=vocab, bos=bos, k=k, order_data={1: (good_keys, t_gap, s_gap)},
+        )
 
-    d_k64 = tmp_path / "bad_k64"
-    _write_synthetic_flat_table(
-        d_k64, vocab=vocab, bos=bos, k=64,
-        order_data={1: (good_keys, np.zeros((10, 64), dtype=np.uint16), np.full((10, 64), EMPTY, dtype=np.uint8))},
-    )
-    with pytest.raises(ValueError, match="63"):
-        pack_count_table(d_k64, tmp_path / "out_k64")
     with pytest.raises(ValueError, match="63"):
         build_from_tokens(
             np.array([0, 1, 2, 3], dtype=np.uint16), tmp_path / "direct_k64",
-            vocab=vocab, bos=bos, floor=1, k=64, format=COMPACT_FORMAT,
+            vocab=vocab, bos=bos, floor=1, k=64,
         )
 
-    d_unsorted = tmp_path / "bad_unsorted"
     k_unsorted = good_keys.copy()
     k_unsorted[4], k_unsorted[5] = k_unsorted[5], k_unsorted[4]
-    _write_synthetic_flat_table(d_unsorted, vocab=vocab, bos=bos, k=k, order_data={1: (k_unsorted, good_toks, good_scs)})
     with pytest.raises(ValueError, match="sorted"):
-        pack_count_table(d_unsorted, tmp_path / "out_unsorted_in_chunk")
+        _write_synthetic_compact_table(
+            tmp_path / "out_unsorted_in_chunk", vocab=vocab, bos=bos, k=k,
+            order_data={1: (k_unsorted, good_toks, good_scs)},
+        )
     with pytest.raises(ValueError, match="sorted"):
-        pack_count_table(d_unsorted, tmp_path / "out_unsorted_cross_chunk", chunk=5)
+        _write_synthetic_compact_table(
+            tmp_path / "out_unsorted_cross_chunk", vocab=vocab, bos=bos, k=k,
+            order_data={1: (k_unsorted, good_toks, good_scs)}, chunk=5,
+        )
 
-    d_low16 = tmp_path / "bad_low16"
     k_low16 = good_keys.copy()
     k_low16[0] = k_low16[0] | np.int64(1)
-    _write_synthetic_flat_table(d_low16, vocab=vocab, bos=bos, k=k, order_data={1: (k_low16, good_toks, good_scs)})
     with pytest.raises(ValueError, match="low 16"):
-        pack_count_table(d_low16, tmp_path / "out_low16")
+        _write_synthetic_compact_table(
+            tmp_path / "out_low16", vocab=vocab, bos=bos, k=k,
+            order_data={1: (k_low16, good_toks, good_scs)},
+        )
 
-    d_good_flat = tmp_path / "good_flat"
-    d_good_cmp = tmp_path / "good_cmp"
-    _write_synthetic_flat_table(d_good_flat, vocab=vocab, bos=bos, k=k, order_data={1: (good_keys, good_toks, good_scs)})
-    pack_count_table(d_good_flat, d_good_cmp)
-
+    d_exists = tmp_path / "already_exists"
+    build_from_tokens(np.array([0, 1, 2, 3], dtype=np.uint16), d_exists, vocab=vocab, bos=bos, floor=1)
     with pytest.raises(ValueError, match="already exists"):
-        pack_count_table(d_good_flat, d_good_cmp)
-    with pytest.raises(ValueError, match="flat-v1"):
-        pack_count_table(d_good_cmp, tmp_path / "repack_cmp")
+        build_from_tokens(np.array([0, 1, 2, 3], dtype=np.uint16), d_exists, vocab=vocab, bos=bos, floor=1)
 
 
 def test_compact_v2_loader_rejects_corrupt_tables(tmp_path):
     import json
     import struct
-    from count_table import COMPACT_BLOCK_BASE_BYTES, COMPACT_BLOCK_BYTES, history_keys, pack_count_table
+    from count_table import COMPACT_BLOCK_BASE_BYTES, COMPACT_BLOCK_BYTES, history_keys
 
-    vocab, bos, k, good_keys, good_toks, good_scs = _minimal_order1_flat_arrays()
-    d_good_flat = tmp_path / "good_flat"
+    vocab, bos, k, good_keys, good_toks, good_scs = _minimal_order1_arrays()
     d_good_cmp = tmp_path / "good_cmp"
-    _write_synthetic_flat_table(d_good_flat, vocab=vocab, bos=bos, k=k, order_data={1: (good_keys, good_toks, good_scs)})
-    pack_count_table(d_good_flat, d_good_cmp)
+    _write_synthetic_compact_table(d_good_cmp, vocab=vocab, bos=bos, k=k, order_data={1: (good_keys, good_toks, good_scs)})
 
     def clone_cmp(name):
         dst = tmp_path / name
@@ -1006,6 +985,10 @@ def test_compact_v2_loader_rejects_corrupt_tables(tmp_path):
     (c_bb / "manifest.json").write_text(json.dumps(m_bb))
     with pytest.raises(ValueError, match="unsupported"):
         CountTable(c_bb)
+    m_bb.pop("format")
+    (c_bb / "manifest.json").write_text(json.dumps(m_bb))
+    with pytest.raises(ValueError, match="unsupported"):
+        CountTable(c_bb)
 
     c_blk_shape = clone_cmp("corrupt_blk_shape")
     np.save(c_blk_shape / "blocks1.npy", np.zeros((2, COMPACT_BLOCK_BYTES), dtype=np.uint8))
@@ -1047,10 +1030,8 @@ def test_compact_v2_loader_rejects_corrupt_tables(tmp_path):
     scs3[:, 0] = 16
     toks3[:, 1] = 11
     scs3[:, 1] = 32
-    d_3flat = tmp_path / "flat_3blk"
     d_3cmp = tmp_path / "cmp_3blk"
-    _write_synthetic_flat_table(d_3flat, vocab=vocab, bos=bos, k=k, order_data={1: (keys3, toks3, scs3)})
-    pack_count_table(d_3flat, d_3cmp)
+    _write_synthetic_compact_table(d_3cmp, vocab=vocab, bos=bos, k=k, order_data={1: (keys3, toks3, scs3)})
     blk3 = np.load(d_3cmp / "blocks1.npy").copy()
     mid_base = int(struct.unpack_from("<Q", blk3[1].tobytes(), 0)[0])
     blk3[1, :COMPACT_BLOCK_BASE_BYTES] = np.frombuffer(struct.pack("<Q", mid_base + 1), dtype=np.uint8)
@@ -1061,7 +1042,7 @@ def test_compact_v2_loader_rejects_corrupt_tables(tmp_path):
 
 def test_compact_v2_bucket_bits_and_wide_bucket_parity(tmp_path, monkeypatch):
     import count_table
-    from count_table import COMPACT_FORMAT, EMPTY, _compact_bucket_bits, history_keys, pack_count_table
+    from count_table import EMPTY, _compact_bucket_bits, history_keys, score_levels
 
     expected = {
         0: 0,
@@ -1085,31 +1066,22 @@ def test_compact_v2_bucket_bits_and_wide_bucket_parity(tmp_path, monkeypatch):
         with pytest.raises(ValueError):
             _compact_bucket_bits(bad)
 
+    levels = score_levels()
     vocab, bos, k = 16384, 16380, 8
     stream = _synthetic_stream(vocab, bos, seed=31)
     for bbits in (17, 22):
         monkeypatch.setattr(count_table, "_compact_bucket_bits", lambda rows, b=bbits: b if rows else 0)
-        flat_dir = tmp_path / f"flat_b{bbits}"
-        packed_dir = tmp_path / f"packed_b{bbits}"
         direct_dir = tmp_path / f"direct_b{bbits}"
-        build_from_tokens(stream, flat_dir, vocab=vocab, bos=bos, floor=4, parts=2, workers=1)
-        m_packed = pack_count_table(flat_dir, packed_dir)
-        m_direct = build_from_tokens(
-            stream, direct_dir, vocab=vocab, bos=bos, floor=4, parts=2, workers=1, format=COMPACT_FORMAT,
-        )
-        assert m_packed["bucket_bits"][1] == bbits
+        m_direct = build_from_tokens(stream, direct_dir, vocab=vocab, bos=bos, floor=4, parts=2, workers=1)
         assert m_direct["bucket_bits"][1] == bbits
 
-        t_flat = CountTable(flat_dir)
         idx = torch.tensor(stream[:128].astype(np.int64)).view(2, 64)
-        for d in (packed_dir, direct_dir):
-            t_cmp = CountTable(d)
-            for raw in (False, True):
-                for last in (False, True):
-                    et, ew = t_flat.candidates(idx, raw=raw, last=last)
-                    for use_native in (True, False):
-                        gt, gw = t_cmp.candidates(idx, use_native=use_native, raw=raw, last=last)
-                        assert torch.equal(gt, et) and torch.equal(gw, ew)
+        t_cmp = CountTable(direct_dir)
+        for raw in (False, True):
+            for last in (False, True):
+                nt, nw = t_cmp.candidates(idx, use_native=True, raw=raw, last=last)
+                rt, rw = t_cmp.candidates(idx, use_native=False, raw=raw, last=last)
+                assert torch.equal(nt, rt) and torch.equal(nw, rw)
 
         shift = np.uint64(48 - bbits)
         a_grid = np.repeat(np.arange(1, 501, dtype=np.int64), 500)
@@ -1134,44 +1106,35 @@ def test_compact_v2_bucket_bits_and_wide_bucket_parity(tmp_path, monkeypatch):
         for i in range(len(shared_hits)):
             syn_toks[i, 0] = 10 + i
             syn_scs[i, 0] = 8 + i * 4
-        syn_flat = tmp_path / f"syn_flat_b{bbits}"
         syn_cmp = tmp_path / f"syn_cmp_b{bbits}"
-        _write_synthetic_flat_table(syn_flat, vocab=vocab, bos=bos, k=k, order_data={2: (syn_keys, syn_toks, syn_scs)})
-        pack_count_table(syn_flat, syn_cmp)
+        _write_synthetic_compact_table(syn_cmp, vocab=vocab, bos=bos, k=k, order_data={2: (syn_keys, syn_toks, syn_scs)})
         q_rows = [[a, b_tok] for _, a, b_tok in shared_hits] + [[shared_miss[1], shared_miss[2]]]
         q_idx = torch.tensor(q_rows, dtype=torch.int64)
-        et, ew = CountTable(syn_flat).candidates(q_idx, raw=True, last=True)
         t_syn = CountTable(syn_cmp)
-        for use_native in (True, False):
-            gt, gw = t_syn.candidates(q_idx, use_native=use_native, raw=True, last=True)
-            assert torch.equal(gt, et) and torch.equal(gw, ew)
+        nt, nw = t_syn.candidates(q_idx, use_native=True, raw=True, last=True)
+        rt, rw = t_syn.candidates(q_idx, use_native=False, raw=True, last=True)
+        assert torch.equal(nt, rt) and torch.equal(nw, rw)
+        for i in range(len(shared_hits)):
+            assert int(nt[i, 0, 2, 0]) == 10 + i
+            assert float(nw[i, 0, 2, 0]) == float(levels[8 + i * 4])
+        assert (nt[len(shared_hits), 0, 2, :] == 0).all()
+        assert (nw[len(shared_hits), 0, 2, :] == 0).all()
 
 
 def test_compact_v2_metadata_cannot_clobber_structural_fields(tmp_path):
-    from count_table import COMPACT_FORMAT, FLAT_FORMAT
+    from count_table import COMPACT_FORMAT
 
     vocab, bos = 256, 0
     stream = _synthetic_stream(vocab, bos, seed=37)
     cmp_dir = tmp_path / "meta_cmp"
     m_cmp = build_from_tokens(
         stream, cmp_dir, vocab=vocab, bos=bos, floor=4, parts=2, workers=1,
-        format=COMPACT_FORMAT,
-        metadata={"format": FLAT_FORMAT, "bucket_bits": {}, "entry_bytes": {}, "rows": {}, "note": "kept"},
+        metadata={"format": "other", "bucket_bits": {}, "entry_bytes": {}, "rows": {}, "note": "kept"},
     )
     assert m_cmp["format"] == COMPACT_FORMAT
     assert m_cmp["note"] == "kept"
     t_cmp = CountTable(cmp_dir)
     assert t_cmp.format == COMPACT_FORMAT
-
-    flat_dir = tmp_path / "meta_flat"
-    m_flat = build_from_tokens(
-        stream, flat_dir, vocab=vocab, bos=bos, floor=4, parts=2, workers=1,
-        format=FLAT_FORMAT,
-        metadata={"format": COMPACT_FORMAT, "bucket_bits": {1: 16}, "note": "kept_flat"},
-    )
-    assert m_flat["note"] == "kept_flat"
-    t_flat = CountTable(flat_dir)
-    assert t_flat.format == FLAT_FORMAT
 
 
 def test_compact_v2_ffi_validates_buffers():

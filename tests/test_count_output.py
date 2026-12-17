@@ -685,10 +685,6 @@ def test_default_off_bit_identity_and_cli_config_validation(tmp_path, monkeypatc
         GPT(GPTConfig(vocab_size=vocab, n_layer=2, n_embd=32, head_group=16, count_table=False, count_output=True))
     with pytest.raises(ValueError, match="count_table=True"):
         build("ours", vocab, _build_args(count_table=None, count_output=True), bos=BOS)
-    with pytest.raises(ValueError, match="original"):
-        build("original", vocab, argparse.Namespace(depth=2, count_output=True, count_table=str(table_dir)), bos=BOS)
-    with pytest.raises(ValueError, match="original"):
-        build("original", vocab, argparse.Namespace(depth=2, count_output_max_weight=0.5), bos=BOS)
     with pytest.raises(ValueError, match="count-output-max-weight"):
         build("ours", vocab, _build_args(count_table=str(table_dir), count_output=False, count_output_max_weight=0.5), bos=BOS)
     for bad_w in (-0.01, 1.0, 1.5, float("nan"), float("inf"), True):
@@ -699,7 +695,6 @@ def test_default_off_bit_identity_and_cli_config_validation(tmp_path, monkeypatc
     # 3. CLI parser validation in learn.main() exits with code 2.
     for bad_argv in (
         ["learn.py", "--count-output"],
-        ["learn.py", "--model", "original", "--count-table", str(table_dir), "--count-output"],
         ["learn.py", "--count-table", str(table_dir), "--count-output-max-weight", "0.5"],
         ["learn.py", "--count-table", str(table_dir), "--count-output", "--count-output-max-weight", "1.0"],
         ["learn.py", "--count-table", str(table_dir), "--count-output", "--count-output-max-weight", "-0.1"],
@@ -838,12 +833,11 @@ def test_checkpoint_scored_roundtrip_old_compat_and_write_generation(tmp_path, m
     assert bpb_mix < bpb_zero
 
 
-@pytest.mark.parametrize("table_format", ["flat-v1", "compact-v2"])
-def test_spread_multithreaded_count_table_mmap_parity_with_new_features(tmp_path, table_format):
+def test_spread_multithreaded_count_table_mmap_parity_with_new_features(tmp_path):
     vocab = 64
     stream = _quantization_overshoot_stream(vocab=vocab, bos=BOS)
-    table_dir = tmp_path / f"count_{table_format}"
-    build_from_tokens(stream, table_dir, vocab=vocab, bos=BOS, floor=4, parts=2, workers=1, format=table_format)
+    table_dir = tmp_path / "count_compact"
+    build_from_tokens(stream, table_dir, vocab=vocab, bos=BOS, floor=4, parts=2, workers=1)
     table = CountTable(table_dir, mmap=True)
     assert table.mmap is True
 

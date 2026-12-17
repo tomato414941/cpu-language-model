@@ -1,18 +1,15 @@
 import argparse
 import dataclasses
-import math
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
-import torch.nn.functional as F
 
 from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
 from learn import (FINDING_GROUPS, MODEL_FINDINGS, batch_losses, build, chosen_findings, cooling_scale, keep,
                    load_scored, next_point, parse_mix, planned_scale, save_scored, set_rates, spread)
-from original import OriginalConfig, OriginalGPT
 from parts import PARTS, Gate, mix, part_outputs
 from score import point_parts
 from test_mixing import small_mixture
@@ -152,38 +149,6 @@ def test_the_later_hybrids_recipe_builds_the_loops_model_with_the_changes_within
     assert model.config.n_head == 1 and model.windows == [1024] * 4
 
 
-def test_the_original_model_caps_its_logits_and_its_two_outputs_agree():
-    torch.manual_seed(0)
-    model = OriginalGPT(OriginalConfig(sequence_len=32, vocab_size=64, n_layer=4, n_head=2, n_kv_head=2, n_embd=64,
-                                       chunk_above=8))
-    model.init_weights()
-    with torch.no_grad():
-        model.lm_head.weight.normal_(0, 10.0)  # logits far beyond the cap
-        for block in model.transformer.h:
-            block.attn.c_proj.weight.normal_(0, 0.1)
-            block.mlp.c_proj.weight.normal_(0, 0.1)
-    x, y = torch.randint(0, 64, (2, 20)), torch.randint(0, 64, (2, 20))
-    logp = model(x)
-    assert torch.allclose(logp.exp().sum(-1), torch.ones(2, 20), atol=1e-5)
-    assert (logp.max(-1).values - logp.min(-1).values).max() <= 30 + 1e-4  # logits within [-15, 15]
-    assert math.isclose(model(x, y).item(), F.nll_loss(logp.view(-1, 64), y.view(-1)).item(), rel_tol=1e-5)
-
-
-def test_the_original_windows_halve_the_context_except_every_fourth_and_last_layer():
-    model = OriginalGPT(OriginalConfig(sequence_len=2048, vocab_size=64, n_layer=8, n_head=1, n_kv_head=1, n_embd=128))
-    assert model.windows == [1024, 1024, 1024, 2048, 1024, 1024, 1024, 2048]
-
-
-def test_the_original_models_depth_sets_its_width_as_the_original_does():
-    from argparse import Namespace
-    from learn import build
-    sizes = {depth: build("original", 8192, Namespace(depth=depth)) for depth in (2, 8)}
-    assert (sizes[2].config.n_embd, sizes[2].config.n_head) == (128, 1)
-    assert (sizes[8].config.n_embd, sizes[8].config.n_head) == (512, 4)
-    assert sum(p.numel() for p in sizes[2].parameters()) == 3_538_980
-    assert sum(p.numel() for p in sizes[8].parameters()) == 50_332_176
-
-
 def test_a_kept_checkpoint_stays_as_it_was_when_a_later_one_replaces_the_file_and_takes_no_second_copys_room(tmp_path):
     checkpoint, kept = tmp_path / "checkpoint.pt", tmp_path / "point" / "checkpoint.pt"
     kept.parent.mkdir()
@@ -279,16 +244,6 @@ def test_build_supports_mlp_hidden_on_hybrid_pairs():
     model = build("hybrid-pairs", 512, argparse.Namespace(**settings))
     assert model.config.mlp_hidden == 48
     assert model.transformer.h[0].mlp.c_fc.out_features == 96
-
-
-def test_original_model_refuses_mlp_hidden(monkeypatch):
-    import learn
-    with pytest.raises(ValueError, match="GPT recipe"):
-        build("original", 512, argparse.Namespace(depth=4, mlp_hidden=64))
-    monkeypatch.setattr(sys, "argv", ["learn.py", "--model", "original", "--mlp-hidden", "64"])
-    monkeypatch.setattr(learn.os, "makedirs", refuse_to_run)
-    with pytest.raises(SystemExit):
-        learn.main()
 
 
 @pytest.mark.parametrize("recipe, attr, flags", [
