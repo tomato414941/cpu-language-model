@@ -77,3 +77,31 @@ Run on 2026-11-29 on the same server: one run on all 8 processors with `--worker
 - In 16 hours alone on the server's 8 processors with `--workers 4`, a run reads 2.74 times the tokens of a run on two processors and gains 3.1% to 3.3% over it (2.7% in the form that writes). That is 2.3% for each doubling of the tokens, about what learning twice as long gained at this width.
 - For one run on 8 processors, one microbatch of 16 rows reads a third more than four of 4, for 2.4 GB more memory. On 2 or 4 processors it reads 5% more, which is within what two measurements differ by.
 - torch.compile shows no gain that these short measurements can tell from their own scatter, and reads a third less on 8 processors. The line does not use it.
+
+## Shared-memory multi-process microbatch spread on 16 vCPU (2026-12-17 to 2026-12-18)
+
+Measured on a 16-vCPU `30 GiB` RAM Linux server (`AMD EPYC-Rome`) with `hybrid-pairs` `w384-l10` (`mlp_hidden = 192`), `v2x16k`, a real `6.26 GB` mmap 8B `compact-v2` COUNT table (`count-v2x16k-8b-f6-step3-compact`), and `--count-output`. Single-process threaded `--workers 4` plateaus around 8 threads on 16 cores due to Python/autograd thread contention and cross-CCX OpenMP overhead, so commit `51118a4` added shared-memory multi-process microbatch spread (`process_spread.py`, `learn.py --processes`).
+
+### Real-8B-COUNT steady-state benchmark
+
+| configuration | mean `tok/s` | median `tok/s` | vs `single_mlp192_8t` | parent peak RSS | system peak used RAM | `/dev/shm` peak | `step40_loss` (`step60`) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `single_mlp192_8t` (`--workers 4`, `OMP=8`) | 7,854.3 | 7,876.5 | 1.000x | 13,005 MiB | — | — | 4.4424 |
+| `single_mlp384_8t` (`--workers 4`, `OMP=8`) | 6,563.2 | 6,525.0 | 0.836x | 13,426 MiB | — | — | — |
+| `dual_mlp192` (`2x` 8-core `--workers 4`, `taskset 0-7` / `8-15`) | 11,234.5 (`5,612.8 + 5,621.8`) | — | 1.430x | 13,003 / 12,991 MiB | — | — | — |
+| `--processes 4` (`OMP=8`) | 10,006.4 | 9,821.0 | 1.274x | 4,241 MiB | 11,287 MiB | 1,384 MiB | 4.4423 |
+| `--processes 8` (`OMP=8`) | 11,005.0 | 10,973.0 | 1.401x | 4,986 MiB | 12,966 MiB | 2,141 MiB | 4.4423 |
+| `--processes 16` (`OMP=8`) | 11,014.4 | 10,688.0 | 1.402x | 7,710 MiB | 16,348 MiB | 3,654 MiB | 4.4423 |
+| `--processes 16` (`OMP=16`) | 11,661.1 | 11,937.0 | 1.485x | 7,710 MiB | 16,318 MiB | 3,654 MiB | 4.4423 (4.2690) |
+| **`--processes 8` (`OMP=16`, winner)** | **12,111.7** | **12,307.5** | **1.542x** | **4,995 MiB** | **12,942 MiB** | **2,141 MiB** | **4.4423 (4.2690)** |
+
+- Every `--processes` sweep recorded `0` swap growth (`10 MiB` pre-existing system swap throughout) and matched `single_mlp192_8t` loss (`4.4423` vs `4.4424` at step 40; `4.2690` at step 60 across `P=8` and `P=16`).
+- `--processes 8` with `OMP=16` beat `--processes 16` by `+451 tok/s` while using `3.4 GiB` less system RAM, and beat running two independent 8-core processes (`11,234.5 tok/s` aggregate) on a single model.
+
+### 24-hour sustained validation
+
+In a full 24-hour run (`scale-24h-16vcpu-step3-mix-count8b`, `--processes 8`, `OMP=16`, `MemoryMax=26G`), throughput sustained above the short benchmark with zero worker or `/dev/shm` leaks and zero swap growth:
+
+- `8.0h`: `23,266` steps, `381,190,144` tokens (`381.19M`), parent peak RSS `5,085 MiB`.
+- `16.0h`: `46,571` steps, `763,019,264` tokens (`763.02M`), parent peak RSS `5,091 MiB`.
+- **`24.0h`**: **`68,795` steps, `1,127,137,280` tokens (`1.127B`), `13,046 tok/s` sustained average** (`+57.4%` tokens vs the 8-vCPU 24-hour `--workers 4` run's `716.18M` tokens), parent peak RSS `5,091 MiB`, `0` swap growth.

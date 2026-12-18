@@ -659,3 +659,62 @@ Before launching the next training ablation, we ran three zero-training diagnost
 3. **Same-run `8h + 16h + 24h` checkpoint ensemble (`mixing.py models`)**:
    - Within `scale-24h-8vcpu-rc16-count8b-f6-compact`, mid-run un-decayed checkpoints lagged the decayed `24h` endpoint (`qa 1.7447`, `math 1.0247`, `code 0.9942`, `text 1.2913`) by `-4.91%` cached / `-5.86%` alone at `16h` (independent own-cache: `qa 1.7990`, `math 1.1032`, `code 1.0963`, `text 1.3428`) and `-8.42%` cached / `-10.20%` alone at `8h` (independent own-cache: `qa 1.8103`, `math 1.1726`, `code 1.1969`, `text 1.3843`).
    - Ensembling `h24 + h16 + h8` scored `qa 1.7384`, `math 1.0241`, `code 0.9946`, `text 1.2922` (**`+0.02%`** vs `h24` cached), showing that free same-run checkpoint ensembling under linear LR decay does not match ensembling two independently decayed runs (`scale16h_8b + scale24h_8b`, `+0.68%` over `scale24h_8b`).
+
+## 16-vCPU 24-hour Step 3 mix rebalancing & pure-code 8B COUNT (`2026-12-18` — mix rejected)
+
+Run on a 16-vCPU `30 GiB` RAM Linux host (`AMD EPYC-Rome`, commit `51118a4`) to test a rebalanced 24-slot 10-source corpus mix paired with a 100% pure-code `common-pile` (`Markdown = 0`) and a matched 10-source 8B `compact-v2` COUNT table, executed via the new shared-memory multi-process spread (`--processes 8`, `OMP=16`; see [update-speed.md](update-speed.md)).
+
+### Setup and build summary
+
+- **Architecture and schedule**: `hybrid-pairs` `w384-l10`, `mlp_hidden = 192`, `v2x16k`, `--rate 0.25 --decay-over 24 --until 24 --eval-at 8 16 24 --average 0.998 --count-table-mmap --count-output --processes 8` (`OMP=16`).
+- **Pure-code `common-pile`**: 16 shards (`stack-edu-0018` through `stack-edu-0090`, excluding Markdown shards `0000..0017` per `d24d6b7`), audited across 200 sampled documents per shard (`Markdown = 0` in all 16 shards).
+- **Matched 10-source 8B `compact-v2` COUNT table (`count-v2x16k-8b-f6-step3-compact`)**: `8,000,000,000` tokens (`common-pile 1.333B`, `finemath-4plus 666.7M`, `infiwebmath-4plus 666.7M`, `wikipedia 666.7M`, `pes2o 1.000B`, `stackexchange 666.7M`, `project-gutenberg 333.3M`, `cccc 666.7M`, `news 45.2M`, and `fineweb-edu 1.955B` via `--fill-from-last`), `392,266,236` rows (`16,366` / `19,517,292` / `105,094,695` / `146,140,065` / `121,497,818` for orders `1..5`), `6,259,967,551` bytes (`6,260.0 MB`), built in `5,049.5 s` (`2,896.5 s` tokenization + `2,153.0 s` counting).
+- **Step 3 24-slot training mix**: `fineweb-edu:5, common-pile:4, finemath-4plus:2, infiwebmath-4plus:2, pes2o:3, wikipedia:2, stackexchange:2, cccc:2, project-gutenberg:1, news:1` (`math + code = 8/24 = 33.3%`, reduced from `12/24 = 50%` in the 8-vCPU 24h baseline).
+- **Training progression (`scale-24h-16vcpu-step3-mix-count8b`)**: `8h` (`23,266` steps, `381.19M` tokens, parent peak RSS `5,085 MiB`), `16h` (`46,571` steps, `763.02M` tokens, `5,091 MiB`), **`24h` (`68,795` steps, `1,127,137,280` tokens = `1.127B`, `13,046 tok/s` avg, `+57.4%` vs `scale24h_base` `716.18M` tokens, parent peak RSS `5,091 MiB`, `0` swap growth)**.
+- **Learned gates at 24h**: `count_gates = [0.6760, 0.4115, 0.0444]`, `count_out_gate` `feat_mean_abs = 0.6516`, `hidden_mean_abs = 0.0714`, `bias = [4.0187, -2.3729, -1.6995, -0.6837, -0.0343, 0.1540, 0.1217]`.
+
+### `score.py` summary (`selection-05cd62cea5a690b1`, `context = 2048`)
+
+| Eval configuration | `qa_bpb` | `math_bpb` | `code_bpb` | `val_bpb` | `qa_rc` (4-choice) | Wall time (s) |
+|---|---:|---:|---:|---:|---:|---:|
+| Plain | 1.7444 | 1.0512 | 1.0143 | 1.1353 | **34.40%** (`0.3440`) | 479.0 (`rc`: 861.8) |
+| + post-hoc IC (`max_weight = 0.45`) | 1.7338 | 1.0503 | 1.0148 | 1.1339 | **34.45%** (`0.3445`) | 542.7 (`rc`: 870.4) |
+
+4-choice `qa_rc` jumped `+2.88 pp` plain / `+2.43 pp` `+IC` over `scale24h_base` (`31.52% / 32.02%`) and `+1.39 pp` plain / `+1.24 pp` `+IC` even over `mlp384_24h` (`33.01% / 33.21%`, [model-size.md](model-size.md)).
+
+### Canonical `knowledge-en-part-2` (`mixing.py models`, independent own-cache and alone)
+
+Exact `evaluation.improvement()` compared against the 8-vCPU 24h baseline (`scale24h_base`, `mlp_hidden = 192`, `716.18M` tokens, original 24-slot mix) and the 8-vCPU 24h flagship (`mlp384_24h`, `591.43M` tokens, [model-size.md](model-size.md)):
+
+| Split / Model | `qa_bpb` (`stem / nonstem / gen`) | `math` | `code` | Paloma `text` | KE2 vs `scale24h_base` (same mode) | KE2 vs `mlp384_24h` (same mode) |
+|---|---|---:|---:|---:|---:|---:|
+| **Selection (`05cd62cea5a690b1`)** | | | | | | |
+| `scale24h_base` (alone, ref) | 1.7520 (1.9242 / 1.7004 / 1.4155) | 1.0253 | 0.9994 | 1.2950 | base | -0.87% |
+| `mlp384_24h` (alone, ref) | 1.7292 (1.8899 / 1.6872 / 1.3961) | 1.0136 | 0.9926 | 1.2875 | +0.87% | base |
+| `step3_24h` (alone) | 1.7444 (1.9023 / 1.6930 / 1.4426) | 1.0512 | 1.0143 | 1.2988 | **-0.58%** | **-1.46%** |
+| `scale24h_base` (own-cached, ref) | 1.7435 (1.9182 / 1.6958 / 1.3981) | 1.0246 | 0.9934 | 1.2911 | base | -0.82% |
+| `step3_24h` (own-cached) | 1.7382 (1.8996 / 1.6921 / 1.4200) | 1.0499 | 1.0073 | 1.2936 | **-0.52%** | **-1.33%** |
+| **Reserve (`3932ab426d85aebc`)** | | | | | | |
+| `scale24h_base` (alone, ref) | 1.7483 (1.9160 / 1.6920 / 1.4135) | 1.0236 | 1.0118 | 1.2968 | base | -0.94% |
+| `mlp384_24h` (alone, ref) | 1.7203 (1.8741 / 1.6735 / 1.3990) | 1.0108 | 1.0031 | 1.2890 | +0.94% | base |
+| `step3_24h` (alone) | 1.7286 (1.8757 / 1.6818 / 1.4264) | 1.0474 | 1.0165 | 1.3004 | **-0.24%** | **-1.19%** |
+| `scale24h_base` (own-cached, ref) | 1.7429 (1.9090 / 1.6923 / 1.4014) | 1.0227 | 1.0059 | 1.2926 | base | -0.88% |
+| `step3_24h` (own-cached) | 1.7240 (1.8712 / 1.6847 / 1.4067) | 1.0463 | 1.0106 | 1.2949 | **-0.16%** | **-1.02%** |
+
+Paloma domain breakdown for `step3_24h` (`alone / own-cached`):
+- **Selection**: `web 1.3367 / 1.3295`, `encyclopedia 1.4179 / 1.4034`, `papers 1.1283 / 1.1149`, `posts 1.7553 / 1.7698`, `books 1.3217 / 1.3194`, `news 1.4994 / 1.4662`.
+- **Reserve**: `web 1.3401 / 1.3320`, `encyclopedia 1.3552 / 1.3423`, `papers 1.1633 / 1.1485`, `posts 1.7673 / 1.7815`, `books 1.4480 / 1.4457`, `news 1.4661 / 1.4335`.
+
+Per-category alone BPB deltas vs `scale24h_base` (`selection / reserve`, negative is better):
+- **Improved**: `stem_qa` (`-1.14% / -2.11%`), `nonstem_qa` (`-0.43% / -0.60%`), `papers` (`-1.99% / -1.33%`), `encyclopedia` (`-1.12% / -1.27%`), `news` (`-0.61% / -0.44%`), `books` (`-0.03% / +0.03%`, flat).
+- **Regressed**: `math` (`+2.52% / +2.32%`), `web` (`+2.31% / +2.26%`), `posts` (`+1.76% / +1.74%`), `gen_qa` (`+1.91% / +0.92%`), `code` (`+1.49% / +0.47%`).
+
+### Closed-loop generation (`generation_check.py`, `T=1.0`, 20 Paloma prefixes, 256 tokens)
+
+- `human_bpb 1.2965` (worse than `1.2868` base and `1.2800` `mlp384_24h`), `zlib_ratio 1.0876`, `zlib_ratio_min 0.8807` (`max 1.2442`, zero repetition loops, down from `0.9281` base / `0.9531` `mlp384_24h`), `self_bpb 1.2845`, `self_vs_human_bpb 0.9907`, `self_bpb_late_ratio 0.9922`, `eos_rate 0.10`, `65.6 tok/s`, peak RSS `4,364 MiB`, `zero_prob_targets = 0`, `non_finite_steps = 0`, `max_logprob_norm_err = 9.02e-7`.
+
+### Findings and verdict
+
+- **Step 3 24-slot mix rebalancing is REJECTED.** Even with `+57.4%` more training tokens (`1.127B` vs `716.18M`), cutting `math` (`6 -> 4`), `code` (`6 -> 4`), and `fineweb-edu` (`6 -> 5`) tripped the pre-registered `> 1–2%` regression guardrail (`math +2.52% / +2.32%`, `web +2.31% / +2.26%`, `code +1.49% / +0.47%`) and regressed overall canonical KE2 (`-0.58%` selection / `-0.24%` reserve alone) as well as closed-loop `generation_check` (`human_bpb 1.2965`, `zlib_ratio_min 0.8807`). Under KE2's weights (`text` = 50%, `math` = 10%, `code` = 10%), shrinking `fineweb-edu`, `math`, and `code` cannot be offset by boosting `pes2o`, `wikipedia`, `stackexchange`, and `cccc`.
+- **Two separately validated positives**: (1) `--processes 8` (`OMP=16`) ran cleanly for 24 hours at `13,046 tok/s` (`1.127B` tokens, `0` swap growth, `5,091 MiB` parent RSS), and (2) heavier `pes2o`/`wikipedia` coverage combined with token scale drove a sharp 4-choice `qa_rc` jump to `34.45%` (`+2.43 pp` vs base, `+1.24 pp` vs `mlp384_24h`) alongside strong `stem_qa`/`papers`/`encyclopedia` gains.
+- **Next step**: preserve the original winning 24-slot balance (`fineweb-edu:6, common-pile:6 [pure code], finemath-4plus:3, infiwebmath-4plus:3, 1 each of wikipedia/pes2o/stackexchange/project-gutenberg/cccc/news`) with a matched 9-source 23-slot pure-code 8B `compact-v2` COUNT table for the next 16-vCPU flagship run once the `mlp_hidden = 768` control completes.
