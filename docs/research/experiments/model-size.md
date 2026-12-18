@@ -172,3 +172,45 @@ All three runs had `zero_prob_targets=0` and `non_finite_steps=0` in `generation
 - **Arm A (`--heads 4`) is rejected**: it regressed every category (`-0.87%` cached / `-1.09%` alone paired KE2), read 1.7% fewer tokens (42.09M vs 42.81M), and raised peak RSS by +422 MiB (6,850 vs 6,428 MiB). The `--heads` CLI flag was removed in Wave 1B (`0dff704`).
 - **Arm B (`w256-l10`) wins at the 4-hour budget via throughput**: reading **+74.4% more tokens** (74.68M vs 42.81M) at **-840 MiB** lower peak RSS (5,588 vs 6,428 MiB), it gained **+0.86% cached / +1.13% alone** paired KE2 (`math` -2.89%, `code` -2.41%, Paloma `text` -0.96%, `qa` flat). Mixing `w256-l10 + rc_base` gained a further +1.12% over `w256-l10` (+2.89% over `heads4` in a 3-way mix).
 - **Flagship 16h–24h width stays `w384-l10`**: consistent with the 4h → 16h → 32h → 128h scaling curves above, narrower models win at short wall-clock budgets by reading more tokens, while `w384` pulls decisively ahead at 16h and longer. We therefore keep `w384-l10` as the 16h–24h flagship baseline rather than shrinking width from a 4-hour single-seed run.
+
+## 24-hour MLP hidden width control on 8B real-code COUNT (`2026-12-18`)
+
+Run on the same 8-vCPU `22 GiB` RAM AVX2 Linux host to test widening the per-block MLP hidden dimension (`--mlp-hidden 192 -> 384`, from `0.5x` to `1.0x` model width) as a single-variable ablation on top of the 24-hour 8B real-code COUNT flagship (`scale-24h-8vcpu-rc16-count8b-f6-compact`, [count-table.md](count-table.md)). All other settings were held identical (`hybrid-pairs` `w384-l10`, `v2x16k`, 24-slot mix, 8B `f=6` `compact-v2` COUNT table, `--rate 0.25 --decay-over 24 --until 24 --eval-at 8 16 24 --average 0.998 --count-table-mmap --count-output --workers 4`).
+
+### Training, compute, and standalone `score.py` results (`selection-05cd62cea5a690b1`, `context = 2048`)
+
+| run | `mlp_hidden` | dense params | FLOPs / tok | steps (24h) | tokens | avg `tok/s` | peak RSS | `qa_bpb` (plain / `+IC`) | `math_bpb` (plain / `+IC`) | `code_bpb` (plain / `+IC`) | `val_bpb` (plain / `+IC`) | `qa_rc` (plain / `+IC`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|---|---|
+| `scale24h_base` | 192 | 49,583,703 | 5.212e+07 | 43,712 | 716.18M | ~8,289 | 13,207 MiB | 1.7520 / 1.7417 | 1.0253 / 1.0247 | 0.9994 / 0.9998 | — / 1.1110 | 31.52% / 32.02% |
+| **`mlp384_24h`** | **384** | **51,795,543** (+4.5%) | **6.539e+07** (+25.5%) | **36,098** | **591.43M** (-17.4%) | **~6,845** | **13,637 MiB** (+430 MiB) | **1.7292 / 1.7206** | **1.0136 / 1.0132** | **0.9926 / 0.9930** | **1.1048 / 1.1038** | **33.01% / 33.21%** |
+
+Checkpoint progression for `scale-24h-8vcpu-rc16-count8b-f6-compact-mlp384`: `8h` (`11,953` steps, `195.84M` tokens), `16h` (`23,742` steps, `388.99M` tokens), `24h` (`36,098` steps, `591.43M` tokens, peak RSS `13,637 MiB`).
+
+### Paired `knowledge-en-part-2` (`mixing.py models`, selection and `--reserve`)
+
+| split | model | `qa_bpb` (`stem / nonstem / gen`) | `math_bpb` | `code_bpb` | Paloma `text` | KE2 vs `scale24h_base` (same mode) |
+|---|---|---|---|---|---|---:|
+| Selection | `scale24h_base` (alone) | 1.7520 (1.9242 / 1.7004 / 1.4155) | 1.0253 | 0.9994 | 1.2950 | base |
+| Selection | **`mlp384_24h` (alone)** | **1.7292 (1.8899 / 1.6872 / 1.3961)** | **1.0136** | **0.9926** | **1.2875** | **+0.87%** |
+| Selection | `scale24h_base` (cached) | 1.7447 (1.9200 / 1.6971 / 1.3972) | 1.0247 | 0.9942 | 1.2913 | base |
+| Selection | **`mlp384_24h` (cached)** | **1.7223 (1.8848 / 1.6839 / 1.3817)** | **1.0128** | **0.9877** | **1.2843** | **+0.82%** |
+| Selection | `scale24h_base + mlp384_24h` (cached) | 1.7091 (1.8747 / 1.6669 / 1.3713) | 0.9984 | 0.9670 | 1.2726 | +1.85% (+1.04% vs `mlp384`) |
+| Reserve | `scale24h_base` (alone) | 1.7483 (1.9160 / 1.6920 / 1.4135) | 1.0236 | 1.0118 | 1.2968 | base |
+| Reserve | **`mlp384_24h` (alone)** | **1.7203 (1.8741 / 1.6735 / 1.3990)** | **1.0108** | **1.0031** | **1.2890** | **+0.94%** |
+| Reserve | `scale24h_base` (cached) | 1.7437 (1.9103 / 1.6925 / 1.4021) | 1.0229 | 1.0064 | 1.2928 | base |
+| Reserve | **`mlp384_24h` (cached)** | **1.7173 (1.8690 / 1.6753 / 1.3909)** | **1.0098** | **0.9983** | **1.2857** | **+0.88%** |
+| Reserve | `scale24h_base + mlp384_24h` (cached) | 1.7056 (1.8623 / 1.6594 / 1.3783) | 0.9953 | 0.9802 | 1.2740 | +1.87% (+1.00% vs `mlp384`) |
+
+Paloma domain breakdown for `mlp384_24h` (`alone / cached`):
+- **Selection**: `web 1.2996 / 1.2968`, `encyclopedia 1.4282 / 1.4160`, `papers 1.1396 / 1.1266`, `posts 1.7303 / 1.7485`, `books 1.3119 / 1.3105`, `news 1.4925 / 1.4588`.
+- **Reserve**: `web 1.3030 / 1.2997`, `encyclopedia 1.3664 / 1.3560`, `papers 1.1677 / 1.1535`, `posts 1.7427 / 1.7606`, `books 1.4400 / 1.4383`, `news 1.4554 / 1.4225`.
+
+### Closed-loop generation (`generation_check.py`, `T=1.0`, 20 Paloma prefixes, 256 tokens)
+
+- `mlp384_24h`: `human_bpb 1.2800` (improved vs `1.2868` base), `zlib_ratio 1.0998`, `zlib_ratio_min 0.9531` (improved vs `0.9281` base; zero repetition collapse across all 20 prompts, max `1.2626`), `self_bpb 1.5262`, `self_vs_human_bpb 1.1923`, `self_bpb_late_ratio 1.0832`, `eos_rate 0.10`, `115.1 tok/s`, peak RSS `4,298 MiB`, `zero_prob_targets = 0`, `non_finite_steps = 0`, `max_logprob_norm_err = 1e-6`.
+
+### Takeaways
+
+- **Decisive win across every adoption gate.** Widening `--mlp-hidden` from `192` to `384` passed the `>= +0.4%` alone KE2 gate by more than 2x (**`+0.87%` alone / `+0.82%` cached on selection**), generalized even more strongly to unseen reserve (**`+0.94%` alone / `+0.88%` cached**, `transfer_ratio = 1.08`), lifted 4-choice `qa_rc` by **`+1.49 pp` plain (`33.01%`) / `+1.19 pp` `+IC` (`33.21%`)**, and improved closed-loop generation (`human_bpb 1.2800`, `zlib_ratio_min 0.9531`).
+- **Wins all 6/6 KE2 categories despite `-17.4%` fewer tokens.** Even with `591.43M` vs `716.18M` tokens at the same 24-hour budget, `mlp384` improved `stem_qa` (`-1.78%` selection / `-2.19%` reserve), `nonstem_qa` (`-0.78% / -1.09%`), `gen_qa` (`-1.37% / -1.03%`), `math` (`-1.14% / -1.25%`), `code` (`-0.68% / -0.86%`), and Paloma `text` (`-0.58% / -0.60%`). Once an 8B COUNT table supplies n-gram recall, the `0.5x`-width MLP (`192`) is capacity-bound for knowledge and reasoning.
+- **Adopted as the new 24h flagship architecture** (`w384-l10`, `mlp_hidden = 384`), opening an immediate follow-up question of whether further MLP widening (`576`–`768`) continues to pay at 24 hours.
