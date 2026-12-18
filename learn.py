@@ -301,6 +301,41 @@ def next_point(eval_at, every, after):
             return point
 
 
+_PAIR_HASH_MULTIPLIERS = (1_000_003, 1_000_033)
+
+
+def _is_prime(n):
+    if n < 2:
+        return False
+    if n < 4:
+        return True
+    if n % 2 == 0 or n % 3 == 0:
+        return False
+    d = 5
+    while d * d <= n:
+        if n % d == 0 or n % (d + 2) == 0:
+            return False
+        d += 6
+    return True
+
+
+def scaled_pair_buckets(buckets, scale):
+    """Scale each pair table's rows by `scale` to distinct primes avoiding pair_rows's hash multipliers."""
+    if scale == 1:
+        return tuple(buckets)
+    used = set(_PAIR_HASH_MULTIPLIERS)
+    scaled = []
+    for b in buckets:
+        n = max(2, b * scale)
+        if n > 2 and n % 2 == 0:
+            n += 1
+        while not _is_prime(n) or n in used:
+            n += 2 if n > 2 else 1
+        used.add(n)
+        scaled.append(n)
+    return tuple(scaled)
+
+
 def build(name, vocab, args, bos=0):
     recipe = RECIPES[name]
     count_output = bool(getattr(args, "count_output", False))
@@ -308,6 +343,11 @@ def build(name, vocab, args, bos=0):
     count_output_max_weight = (DEFAULT_COUNT_OUTPUT_MAX_WEIGHT if raw_count_out_max_weight is None
                                else raw_count_out_max_weight)
     raw_mlp_hidden = getattr(args, "mlp_hidden", None)
+    raw_pair_scale = getattr(args, "pair_scale", 1)
+    if raw_pair_scale is None:
+        raw_pair_scale = 1
+    if isinstance(raw_pair_scale, bool) or not isinstance(raw_pair_scale, int) or raw_pair_scale < 1:
+        raise ValueError("--pair-scale must be an integer >= 1")
     if raw_count_out_max_weight is not None and not count_output:
         raise ValueError("--count-output-max-weight requires --count-output")
     # heads of 128 dimensions of the model's width (or as wide as the recipe says), one head below that
@@ -324,6 +364,16 @@ def build(name, vocab, args, bos=0):
         if architecture.get("mlp", GPTConfig.mlp) != "swiglu":
             raise ValueError("--mlp-hidden requires a SwiGLU MLP recipe")
         architecture["mlp_hidden"] = raw_mlp_hidden
+    if raw_pair_scale > 1:
+        buckets = architecture.get("pair_buckets", ())
+        if not buckets:
+            raise ValueError("--pair-scale requires a recipe with pair tables")
+        if args.width % (len(buckets) * raw_pair_scale):
+            raise ValueError(
+                f"--pair-scale {raw_pair_scale} does not divide width {args.width} across {len(buckets)} pair tables"
+            )
+        architecture["pair_buckets"] = scaled_pair_buckets(buckets, raw_pair_scale)
+        architecture["pair_dim"] = args.width // (len(buckets) * raw_pair_scale)
     if args.window_pattern:
         architecture.update(window_pattern=args.window_pattern, long_window=args.long_window)
     # windows shorter than a row are attended in chunks of 128 queries above the recipe's row length
@@ -375,6 +425,9 @@ def main():
     parser.add_argument("--width", type=int, default=128, help="the line's model's width")
     parser.add_argument("--mlp-hidden", type=int, default=None,
                         help="SwiGLU MLP hidden width override (default: recipe's)")
+    parser.add_argument("--pair-scale", type=int, default=1,
+                        help="divide per-table pair width by this factor and multiply each pair table's rows by it "
+                             "(rounded up to distinct primes), projecting back to --width")
     parser.add_argument("--length", type=int, default=None,
                         help="tokens per training row (default: the recipe's), with as many tokens per update")
     parser.add_argument("--window-pattern", default=None,
@@ -461,6 +514,16 @@ def main():
             parser.error("--mlp-hidden must be at least 1")
         if architecture.get("mlp", GPTConfig.mlp) != "swiglu":
             parser.error("--mlp-hidden requires a SwiGLU MLP recipe")
+    if args.pair_scale < 1:
+        parser.error("--pair-scale must be at least 1")
+    if args.pair_scale > 1:
+        buckets = architecture.get("pair_buckets", ())
+        if not buckets:
+            parser.error("--pair-scale requires a recipe with pair tables")
+        if args.width % (len(buckets) * args.pair_scale):
+            parser.error(
+                f"--pair-scale {args.pair_scale} does not divide width {args.width} across {len(buckets)} pair tables"
+            )
     if args.count_table_mmap and not args.count_table:
         parser.error("--count-table-mmap requires --count-table")
     if args.count_output_max_weight is not None and not args.count_output:

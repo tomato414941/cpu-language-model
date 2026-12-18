@@ -10,7 +10,7 @@ from learn import held_weights
 from process_spread import ProcessSpread, partition_microbatches
 
 
-def _make_hybrid_pairs(vocab=64, count_table=False, count_output=False):
+def _make_hybrid_pairs(vocab=64, count_table=False, count_output=False, pair_buckets=(61, 67), pair_dim=0):
     cfg = GPTConfig(
         sequence_len=64,
         vocab_size=vocab,
@@ -25,7 +25,8 @@ def _make_hybrid_pairs(vocab=64, count_table=False, count_output=False):
         mlp="swiglu",
         mlp_hidden=16,
         head_group=16,
-        pair_buckets=(61, 67),
+        pair_buckets=pair_buckets,
+        pair_dim=pair_dim,
         attention_local=True,
         attention_norm=True,
         mlp_norm=True,
@@ -245,3 +246,22 @@ def test_partition_and_constructor_validation():
     model = _make_hybrid_pairs(count_table=True)
     with pytest.raises(ValueError, match="count_table_dir"):
         ProcessSpread(model, 2, accumulation=4, batch=2, length=16)
+
+
+def test_process_spread_matches_sequential_with_projected_narrow_pair_tables():
+    torch.manual_seed(29)
+    model = _make_hybrid_pairs(pair_buckets=(241, 251), pair_dim=4)
+    microbatches = [(torch.randint(0, 64, (2, 16)), torch.randint(0, 64, (2, 16))) for _ in range(4)]
+
+    expected_loss, expected_grads = _sequential_grads(model, microbatches)
+
+    with ProcessSpread(model, 4, accumulation=4, batch=2, length=16, threads_per_process=1) as pool:
+        assert len(pool._sparse_val) == 1 and pool._sparse_val[0].size(-1) == 4
+        got_loss = pool(microbatches)
+        got_grads = _collect_grads(model)
+
+    assert got_loss == pytest.approx(expected_loss, abs=1e-6)
+    assert got_grads.keys() == expected_grads.keys()
+    assert "pairs.weight" in got_grads and "pairs_proj.weight" in got_grads
+    for name in expected_grads:
+        assert torch.allclose(got_grads[name], expected_grads[name], atol=1e-6), f"mismatch on {name}"

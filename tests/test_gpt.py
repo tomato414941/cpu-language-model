@@ -203,3 +203,64 @@ def test_gpt_rejects_invalid_head_configurations(changes):
     with pytest.raises(ValueError):
         GPT(GPTConfig(sequence_len=64, vocab_size=64, n_layer=2, n_embd=32, short_window=8, train_length=16,
                       head_group=16, **changes))
+
+
+def test_narrow_pair_tables_project_into_embedding_start_silent_and_learn_both_table_and_projection():
+    torch.manual_seed(0)
+    model = GPT(GPTConfig(sequence_len=64, vocab_size=64, n_embd=32, short_window=8, train_length=16, head_group=16,
+                          **{**PAIRS, "pair_buckets": (241, 251), "pair_dim": 4}))
+    model.init_weights()
+    assert tuple(model.pairs.weight.shape) == (241 + 251, 4) and not model.pairs.weight.any()
+    assert tuple(model.pairs_proj.weight.shape) == (32, 8) and model.pairs_proj.weight.abs().sum() > 0
+    assert any(p is model.pairs_proj.weight for p in model.dense_parameters())
+    assert all(p is not model.pairs.weight for p in model.dense_parameters())
+
+    optimizer = model.setup_optimizer(unembedding_lr=0.004, embedding_lr=0.3, matrix_lr=0.08, weight_decay=0.2,
+                                      adam_betas=(0.8, 0.95), scalar_lr=0.5, router_lr_scale=2.0, equilibrate=True)
+    x = torch.tensor([[1, 2, 3, 1, 2, 3, 4, 5]])
+    first = model(x[:, :-1], x[:, 1:]).item()
+
+    # Step 1: pairs starts silent so pairs gets non-zero sparse grad, unlocking pairs_proj on step 2.
+    model(x[:, :-1], x[:, 1:]).backward()
+    assert model.pairs.weight.grad.is_sparse and model.pairs.weight.grad._values().abs().sum() > 0
+    optimizer.step()
+    model.zero_grad(set_to_none=True)
+
+    # Step 2: both the sparse table and the dense projection receive non-zero gradients.
+    model(x[:, :-1], x[:, 1:]).backward()
+    assert model.pairs.weight.grad._values().abs().sum() > 0
+    assert model.pairs_proj.weight.grad.abs().sum() > 0
+    optimizer.step()
+    model.zero_grad(set_to_none=True)
+
+    for _ in range(28):
+        model(x[:, :-1], x[:, 1:]).backward()
+        optimizer.step()
+        model.zero_grad(set_to_none=True)
+    assert model(x[:, :-1], x[:, 1:]).item() < first - 0.5
+    used = pair_rows(x[:, :-1], (241, 251), 64).unique()
+    changed = model.pairs.weight.detach().abs().sum(1).nonzero()[:, 0]
+    assert torch.equal(changed, used)
+
+
+def test_narrow_pair_tables_step_matches_forward():
+    model = tiny(**{**MEMORY, "pair_buckets": (241, 251), "pair_dim": 4}).eval()
+    x = torch.randint(0, 64, (1, 40))
+    with torch.no_grad():
+        whole, hidden = model(x, hidden=True)
+    cache = {}
+    for t in range(40):
+        log_probs, state = model.step(int(x[0, t]), cache)
+        assert torch.allclose(log_probs, whole[0, t], atol=1e-4), t
+        assert torch.allclose(state, hidden[0, t], atol=1e-4), t
+
+
+@pytest.mark.parametrize("changes", [
+    dict(pair_buckets=(61, 67), pair_dim=-1),
+    dict(pair_buckets=(61, 67), pair_dim=True),
+    dict(pair_buckets=(), pair_dim=4),
+])
+def test_gpt_rejects_invalid_pair_dim(changes):
+    with pytest.raises(ValueError):
+        GPT(GPTConfig(sequence_len=64, vocab_size=64, n_layer=2, n_embd=32, short_window=8, train_length=16,
+                      head_group=16, **changes))

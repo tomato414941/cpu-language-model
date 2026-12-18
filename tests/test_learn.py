@@ -246,10 +246,54 @@ def test_build_supports_mlp_hidden_on_hybrid_pairs():
     assert model.transformer.h[0].mlp.c_fc.out_features == 96
 
 
+def test_build_supports_pair_scale_on_hybrid_pairs_and_round_trips_scored_point(tmp_path, monkeypatch):
+    import types
+
+    import score
+    from learn import _is_prime
+
+    base = build("hybrid-pairs", 512, argparse.Namespace(width=384, layers=2, window_pattern=None, long_window=0))
+    scaled = build(
+        "hybrid-pairs", 512, argparse.Namespace(width=384, layers=2, pair_scale=4, window_pattern=None, long_window=0)
+    )
+    assert scaled.config.pair_dim == 24
+    buckets = scaled.config.pair_buckets
+    assert len(buckets) == 4 and len(set(buckets)) == 4
+    assert all(b >= old * 4 and _is_prime(b) and b not in (1_000_003, 1_000_033)
+               for b, old in zip(buckets, base.config.pair_buckets))
+    assert tuple(scaled.pairs.weight.shape) == (sum(buckets), 24)
+    assert tuple(scaled.pairs_proj.weight.shape) == (384, 96)
+    assert abs(scaled.pairs.weight.numel() - base.pairs.weight.numel()) / base.pairs.weight.numel() < 1e-4
+
+    # Round-trip scored point (both averaged/shared and standalone) through save_scored -> score.load_point.
+    for shared in (True, False):
+        point_dir = tmp_path / f"shared_{shared}"
+        point_dir.mkdir()
+        torch.manual_seed(0)
+        small = build(
+            "hybrid-pairs", 512, argparse.Namespace(width=64, layers=2, pair_scale=4, window_pattern=None, long_window=0)
+        )
+        small.init_weights()
+        with torch.no_grad():
+            small.pairs.weight.normal_(0, 0.05)
+        if shared:
+            torch.save(dict(model=small.state_dict(), part_states={}), point_dir / "checkpoint.pt")
+        with torch.no_grad():
+            small.pairs_proj.weight.add_(0.05)
+        save_scored(point_dir, small, [], Gate(64, []), shared=shared, kind="hybrid-pairs", hours=1.0, cooldown=0.0)
+        monkeypatch.setattr(score.Tokenizer, "load", lambda path: types.SimpleNamespace(vocab=512, bos=0))
+        _, loaded, _, _, _ = score.load_point(point_dir)
+        x = torch.randint(0, 512, (1, 24))
+        assert torch.allclose(loaded(x), small(x), atol=1e-6)
+
+
 @pytest.mark.parametrize("recipe, attr, flags", [
     ("ours", dict(mlp_hidden=64), ["--model", "ours", "--width", "64", "--mlp-hidden", "64"]),
     ("ours", dict(mlp_hidden=0), ["--model", "ours", "--width", "64", "--mlp-hidden", "0"]),
     ("hybrid-pairs", dict(mlp_hidden=0), ["--model", "hybrid-pairs", "--width", "64", "--mlp-hidden", "0"]),
+    ("ours", dict(pair_scale=4), ["--model", "ours", "--width", "64", "--pair-scale", "4"]),
+    ("hybrid-pairs", dict(pair_scale=0), ["--model", "hybrid-pairs", "--width", "64", "--pair-scale", "0"]),
+    ("hybrid-pairs", dict(pair_scale=3), ["--model", "hybrid-pairs", "--width", "64", "--pair-scale", "3"]),
 ])
 def test_invalid_architecture_flags_are_rejected_by_build_and_main(recipe, attr, flags, monkeypatch):
     import learn
