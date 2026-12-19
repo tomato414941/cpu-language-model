@@ -76,3 +76,23 @@ Key findings:
 | **`+ --in-context-cache --alpha-table alpha-128m`** | **`1.4041`** | `1.0718` (`0.9725`) | `0.9587` | `1e-06` | `0 / 0` | `100.07` (`-8.0%`) | `2,227 MiB` (`+120`) |
 
 Prompt-only updates during generation preserved full closed-loop stability (no repetition loops, exact normalization, zero non-finite steps) while keeping stacked online IC + online alpha above `100 tok/s` thanks to target-only prefill.
+
+## Zero-training per-document residual calibration (`cal25`) on top of online IC (`2026-12-19`)
+
+Evaluated a zero-training, strictly causal per-document residual calibration mechanism (`g[j] = (0.65 + obs[j]) / (0.65 + cum[j])`, where `obs` is the exclusive prefix count of token `j` and `cum` is the exclusive prefix sum of predicted probabilities `p_0[j]`, reset at every BOS; `128 KB` state per document at `V = 16,384`) alongside an 8-expert causal Bayesian mixture over 10 prefix-defined match-length × confidence buckets. All seven arms were scored from a single base forward pass on the 24-hour 16-vCPU `hybrid-pairs` checkpoint across full canonical `knowledge-en-part-2` (`selection`: `26,669` windows / `9.65M` tokens; `--reserve`: `24,221` windows / `8.63M` tokens). Both `plain` (all 4 suites/text) and `ic_existing` (all 3 OLMES suites) matched prior reference runs to `0.000000` BPB.
+
+| Arm | Selection vs `plain` | Selection vs `ic` | Selection (`qa / math / code / text`) | Reserve vs `plain` | Reserve vs `ic` | Reserve (`qa / math / code / text`) |
+|---|---:|---:|---|---:|---:|---|
+| `plain` | `+0.000%` | `-0.256%` | `1.7444 / 1.0512 / 1.0143 / 1.2988` | `+0.000%` | `-0.179%` | `1.7286 / 1.0474 / 1.0165 / 1.3004` |
+| `ic_existing` | `+0.255%` | `+0.000%` | `1.7338 / 1.0503 / 1.0148 / 1.2961` | `+0.178%` | `+0.000%` | `1.7224 / 1.0466 / 1.0172 / 1.2978` |
+| `cal_only_p055` | `+0.195%` | `-0.061%` | `1.7433 / 1.0513 / 1.0127 / 1.2945` | `+0.221%` | `+0.042%` | `1.7271 / 1.0479 / 1.0131 / 1.2961` |
+| `cal_only_p025` | `+0.249%` | `-0.007%` | `1.7409 / 1.0493 / 1.0116 / 1.2950` | `+0.261%` | `+0.082%` | `1.7250 / 1.0457 / 1.0130 / 1.2966` |
+| **`ic_plus_cal25`** | **`+0.465%`** | **`+0.211%`** | **`1.7320 / 1.0486 / 1.0121 / 1.2927`** | **`+0.411%`** | **`+0.233%`** | **`1.7197 / 1.0451 / 1.0136 / 1.2944`** |
+| `hist_bayes_faithful` | `+0.379%` | `+0.124%` | `1.7364 / 1.0504 / 1.0138 / 1.2929` | `+0.308%` | `+0.130%` | `1.7231 / 1.0469 / 1.0156 / 1.2945` |
+| `hist_bayes_with_ic` | `+0.448%` | `+0.193%` | `1.7335 / 1.0492 / 1.0125 / 1.2921` | `+0.411%` | `+0.233%` | `1.7196 / 1.0457 / 1.0145 / 1.2938` |
+
+Key findings:
+
+- **Nearly orthogonal stacking with online IC (`~92–94%` additive).** `cal_only_p025` (`p_0 * g^0.25`, renormalized) alone adds `+0.249%` selection / `+0.261%` reserve—beating `ic_existing` on `--reserve` (`+0.082%`) and improving `code` (`-0.27% / -0.35%`) where exact suffix copy slightly hurts (`+0.05% / +0.06%`). Stacking `cal25` as the base distribution under online IC (`ic_plus_cal25`) more than doubles online IC's reserve gain (**`+0.411%` vs `plain`**, **`+0.233%` vs `ic_existing`**, **`transfer_ratio = 1.104`**), improving **12/12** categories on `--reserve` (`gen_qa -0.45%`, `code -0.35%`, `math -0.15%`, `text -0.26%`, `news -0.87%`, `encyclopedia -0.45%`, `papers -0.36%`, `stem_qa -0.04%`) and 11/12 on `selection` (`stem_qa +0.07%` noise).
+- **Complex Bayesian expert mixing pruned.** The 8-expert bucketed Bayesian mixer (`hist_bayes_faithful`, `+0.379% / +0.308%`) underperformed `ic_plus_cal25`, and `hist_bayes_with_ic` (`+0.448% / +0.411%`) never beat it despite needing 10 buckets, temperature experts, and last-match tables.
+- **Remaining gates before production integration.** The BPB gate passed cleanly on both `selection` and `--reserve`; `qa_rc` accuracy, closed-loop `generation_check.py`, and full-vocab inference latency overhead must still be verified before merging `cal25` into `in_context_cache.py` / `score.py` / `write.py`.

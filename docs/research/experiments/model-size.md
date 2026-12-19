@@ -214,3 +214,39 @@ Paloma domain breakdown for `mlp384_24h` (`alone / cached`):
 - **Decisive win across every adoption gate.** Widening `--mlp-hidden` from `192` to `384` passed the `>= +0.4%` alone KE2 gate by more than 2x (**`+0.87%` alone / `+0.82%` cached on selection**), generalized even more strongly to unseen reserve (**`+0.94%` alone / `+0.88%` cached**, `transfer_ratio = 1.08`), lifted 4-choice `qa_rc` by **`+1.49 pp` plain (`33.01%`) / `+1.19 pp` `+IC` (`33.21%`)**, and improved closed-loop generation (`human_bpb 1.2800`, `zlib_ratio_min 0.9531`).
 - **Wins all 6/6 KE2 categories despite `-17.4%` fewer tokens.** Even with `591.43M` vs `716.18M` tokens at the same 24-hour budget, `mlp384` improved `stem_qa` (`-1.78%` selection / `-2.19%` reserve), `nonstem_qa` (`-0.78% / -1.09%`), `gen_qa` (`-1.37% / -1.03%`), `math` (`-1.14% / -1.25%`), `code` (`-0.68% / -0.86%`), and Paloma `text` (`-0.58% / -0.60%`). Once an 8B COUNT table supplies n-gram recall, the `0.5x`-width MLP (`192`) is capacity-bound for knowledge and reasoning.
 - **Adopted as the new 24h flagship architecture** (`w384-l10`, `mlp_hidden = 384`), opening an immediate follow-up question of whether further MLP widening (`576`–`768`) continues to pay at 24 hours.
+
+## 4-hour narrower/wider pair-table ablation (`--pair-scale 4`, `flat4x`) on 16 vCPU (`2026-12-19`)
+
+Run on a 16-vCPU `30 GiB` RAM AVX2 Linux host to test trading per-table pair-embedding width for 4x more prime-sized rows plus a learned dense projection back to `n_embd` (`pair_dim = 96 -> 24`, `pair_buckets = (1049387, 1052419, 1056521, 1058059)`, `pairs_proj: 96 -> 384`, preserving total sparse table size at `101.19M` parameters). Both arms ran back-to-back as a single-variable 4-hour control with identical data and hyperparameters (`hybrid-pairs` `w384-l10`, `mlp_hidden = 384`, `v2x16k`, original 24-slot mix, pure-code 8B `f=6` `compact-v2` COUNT table, `--processes 8`, `OMP=16`, `--rate 0.25 --decay-over 4 --until 4 --eval-at 4 --average 0.998 --count-table-mmap --count-output`).
+
+### Training, compute, and standalone `score.py` results (`selection-05cd62cea5a690b1`, `context = 2048`)
+
+| arm | `pair_dim` | dense / sparse params | steps (4h) | tokens | avg `tok/s` | peak RSS | `qa_bpb` (plain / `+IC`) | `math_bpb` (plain / `+IC`) | `code_bpb` (plain / `+IC`) | `val_bpb` (plain / `+IC`) | `qa_rc` (plain / `+IC`) |
+|---|---:|---|---:|---:|---:|---:|---|---|---|---|---|
+| `base` (`--pair-scale 1`) | 96 | 51.80M / 101.19M | 9,550 | 156.47M | 10,866 | 5,226 MiB | **1.7652 / 1.7537** | 1.0782 / 1.0769 | 1.0650 / 1.0654 | 1.1525 / 1.1511 | **32.22% / 32.74%** |
+| `flat4x` (`--pair-scale 4`) | 24 | 51.83M / 101.19M | **10,639** | **174.31M** (+11.40%) | **12,105** | **5,183 MiB** (-43 MiB) | 1.7785 / 1.7673 | **1.0744 / 1.0730** | **1.0448 / 1.0452** | **1.1475 / 1.1462** | 31.91% / 32.28% |
+
+### Paired `knowledge-en-part-2` (`mixing.py models`, selection and `--reserve`)
+
+| split | model | `qa_bpb` (`stem / nonstem / gen`) | `math_bpb` | `code_bpb` | Paloma `text` | KE2 vs `base` (same mode) |
+|---|---|---|---|---|---|---:|
+| Selection | `base` (alone) | 1.7652 (1.9059 / 1.7361 / 1.4519) | 1.0782 | 1.0650 | 1.3407 | base |
+| Selection | `flat4x` (alone) | 1.7785 (1.9276 / 1.7380 / 1.4766) | 1.0744 | 1.0448 | 1.3369 | +0.075% |
+| Selection | `base` (cached) | 1.7544 (1.8988 / 1.7290 / 1.4311) | 1.0766 | 1.0499 | 1.3332 | base |
+| Selection | `flat4x` (cached) | 1.7657 (1.9206 / 1.7295 / 1.4477) | 1.0726 | 1.0385 | 1.3295 | +0.051% |
+| Selection | `base + flat4x` (cached) | 1.7414 (1.8926 / 1.7084 / 1.4213) | 1.0554 | 1.0236 | 1.3168 | +1.28% |
+| Reserve | `base` (alone) | 1.7608 (1.8883 / 1.7311 / 1.4600) | 1.0755 | 1.0775 | 1.3425 | base |
+| Reserve | `flat4x` (alone) | 1.7757 (1.9232 / 1.7298 / 1.4733) | 1.0708 | 1.0531 | 1.3385 | +0.154% |
+| Reserve | `base` (cached) | 1.7520 (1.8836 / 1.7258 / 1.4398) | 1.0738 | 1.0622 | 1.3346 | base |
+| Reserve | `flat4x` (cached) | 1.7676 (1.9191 / 1.7251 / 1.4533) | 1.0688 | 1.0461 | 1.3308 | +0.061% |
+| Reserve | `base + flat4x` (cached) | 1.7387 (1.8800 / 1.7031 / 1.4295) | 1.0523 | 1.0318 | 1.3181 | +1.33% |
+
+### Closed-loop generation (`generation_check.py`, `T=1.0`, 20 Paloma prefixes, 256 tokens)
+
+- `base`: `human_bpb 1.3500`, `self_bpb 1.5812` (`self_vs_human 1.1712`), `zlib_ratio 1.1074` (`min 0.9111`, 0 loops), `eos_rate 0.10`, `71.99 tok/s`, peak RSS `4,281 MiB`, `non_finite_steps = 0`.
+- `flat4x`: `human_bpb 1.3483`, `self_bpb 1.4676` (`self_vs_human 1.0884`), `zlib_ratio 1.1080` (`min 0.9743`, 0 loops), `eos_rate 0.05`, `73.05 tok/s`, peak RSS `4,331 MiB`, `non_finite_steps = 0`.
+
+### Takeaways
+
+- **Rejected and removed from `main` (reproducible at commit `b323d47`).** Despite reading **`+11.40%` more tokens** in 4 hours and slashing `code` BPB (`-1.90%` selection / `-2.26%` reserve alone), `math` (`-0.35% / -0.44%`), `text` (`-0.29% / -0.30%`), and `val_bpb` (`-0.43%`), aggregate KE2 barely moved (`+0.075%` alone / `+0.051%` cached selection; `+0.154%` / `+0.061%` reserve) because every QA metric regressed on both splits: `stem_qa` **`+1.14%` selection / `+1.85%` reserve** (`+1.15% / +1.89%` cached), `gen_qa` **`+1.70% / +0.91%`**, `qa_bpb` `+0.75% / +0.78%`, and 4-choice `qa_rc` **`-0.31 pp` plain / `-0.46 pp` `+IC`**.
+- **Mechanism and profiling takeaway.** Compressing the pair features through a 96-dim projection bottleneck (`4 × 24 -> 384`) while spreading updates across 4x more rows reduces syntactic bigram collisions (strongly helping code) but hurts lower-frequency QA knowledge capacity enough to erase almost the entire `+11.40%` throughput advantage per token. Separately, the `+11.40%` wall-clock speedup (`-43 MiB` RSS) from 4x narrower sparse pair rows reveals that `ProcessSpread` sparse-gradient IPC and `SparseAdam` account for roughly `~10%` of `--processes 8` step time—pointing to lossless sparse-IPC optimization without shrinking `pair_dim`.

@@ -80,7 +80,6 @@ class GPTConfig:
     conv_hidden: int = 0       # width of a CausalGatedConv (0: three quarters of n_embd)
     shared_decays: bool = False  # a CausalGatedConv's channels have the same eight decay rates, not eight each
     pair_buckets: tuple = ()   # rows of each hashed table of token pairs whose features join the input embedding
-    pair_dim: int = 0          # per-table pair feature width (0: n_embd // len(pair_buckets); >0: projected to n_embd)
     head_group: int = 512
     count_table: bool = False        # precomputed COUNT n-gram table hints (model.count), gated into the residual stream
     count_output: bool = False       # direct convex output probability mixture with the COUNT table (requires count_table)
@@ -1086,26 +1085,10 @@ class GPT(nn.Module):
         # Hashed tables of token pairs (the token before and the token), one after another in one table: each gives
         # its share of the features that are added to the token's embedding before it is normalized. They start at
         # zero and their gradients are sparse.
-        if isinstance(config.pair_dim, bool) or config.pair_dim < 0:
-            raise ValueError(f"pair_dim must be a non-negative integer, got {config.pair_dim!r}")
-        if config.pair_dim and not config.pair_buckets:
-            raise ValueError("pair_dim requires pair_buckets")
-        if config.pair_buckets:
-            if config.pair_dim:
-                pair_width = config.pair_dim
-                pair_total = len(config.pair_buckets) * pair_width
-                self.pairs = nn.Embedding(sum(config.pair_buckets), pair_width, sparse=True)
-                with torch.random.fork_rng(devices=[]):  # keep RNG alignment with baseline models
-                    self.pairs_proj = nn.Linear(pair_total, config.n_embd, bias=False)
-            else:
-                if config.n_embd % len(config.pair_buckets):
-                    raise ValueError(f"{len(config.pair_buckets)} tables of token pairs do not divide {config.n_embd}")
-                self.pairs = nn.Embedding(sum(config.pair_buckets), config.n_embd // len(config.pair_buckets),
-                                          sparse=True)
-                self.pairs_proj = None
-        else:
-            self.pairs = None
-            self.pairs_proj = None
+        if config.pair_buckets and config.n_embd % len(config.pair_buckets):
+            raise ValueError(f"{len(config.pair_buckets)} tables of token pairs do not divide {config.n_embd}")
+        self.pairs = (nn.Embedding(sum(config.pair_buckets), config.n_embd // len(config.pair_buckets), sparse=True)
+                      if config.pair_buckets else None)
         # The token that each token is spelled as, for the pair tables (each its own until configure sets them), and
         # a table of byte trigrams whose mean over each token's spelling is added to its embedding: both made from
         # the tokenizer's vocabulary (configure), and saved with the weights.
@@ -1186,10 +1169,6 @@ class GPT(nn.Module):
                     branch.reset_parameters()
         if self.pairs is not None:
             torch.nn.init.zeros_(self.pairs.weight)
-        if self.pairs_proj is not None:
-            s_pair = 3 ** 0.5 * self.pairs_proj.in_features ** -0.5
-            with torch.random.fork_rng(devices=[]):  # keep RNG alignment with baseline models
-                torch.nn.init.uniform_(self.pairs_proj.weight, -s_pair, s_pair)
         if self.spelling is not None:  # at zero: what the spellings add starts at nothing
             torch.nn.init.zeros_(self.spelling.weight)
         if self.count_embed is not None:
@@ -1261,8 +1240,6 @@ class GPT(nn.Module):
                  lr=scalar_lr, betas=(0.96, 0.95)),
         ]
         matrices = [p for name, p in self.transformer.h.named_parameters() if not small_block_weight(name)]
-        if self.pairs_proj is not None:
-            matrices.append(self.pairs_proj.weight)
         for shape in sorted({p.shape for p in matrices}):
             groups.append(dict(kind="muon", params=[p for p in matrices if p.shape == shape], lr=matrix_lr,
                                momentum=0.95, ns_steps=5, beta2=muon_beta2, weight_decay=weight_decay,
@@ -1339,10 +1316,7 @@ class GPT(nn.Module):
         if self.pairs is not None:
             read = self.pair_ids[pairs_of] if self.config.spelling_groups else pairs_of
             rows = pair_rows(read, self.config.pair_buckets, self.config.vocab_size)[:, -idx.size(1):]
-            pair_features = self.pairs(rows).flatten(-2)
-            if self.pairs_proj is not None:
-                pair_features = self.pairs_proj(pair_features)
-            x = x + pair_features
+            x = x + self.pairs(rows).flatten(-2)
         if self.spelling is not None:
             x = x + self._spelling_embed(idx)
         return norm(x)
