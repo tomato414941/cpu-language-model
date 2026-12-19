@@ -328,3 +328,25 @@ def test_write_prefill_target_only_path_for_online_ic():
             assert calls[given - 1] == (True, None), (name, calls[given - 1])
 
 
+def test_write_cached_vs_recompute_parity_with_residual_calibration():
+    vocab = 64
+    prompt = [0, 5, 6, 7, 5, 6, 7, 8, 5, 6, 0, 11, 12, 13, 11, 12, 13, 11, 12]
+    base = hybrid_model(mixers="MAMA", head_slope=True)
+    online_corpus = OnlineMixture(
+        Mixture(base, [], Gate(32, [])), 0.3,
+        corpus_indexes=[CorpusIndex.of(corpus(), vocab, 0)], corpus_index_prior=0.1,
+    )
+    for name, inner, tbl in [
+        ("ic+cal25", base, GateTable(max_order=8, max_weight=0.45, rate=2.0, init_bias=-1.0, cal_power=0.25)),
+        ("cal25-only", base, GateTable(max_order=8, max_weight=0.0, rate=0.0, cal_power=0.25)),
+        ("online+ic+cal25", online_corpus, GateTable(max_order=8, max_weight=0.45, rate=2.0, init_bias=-1.0, cal_power=0.25)),
+    ]:
+        predictor = InContextCachePredictor(inner, bos=0, gate_table=tbl, max_context=64).eval()
+        cached = list(write_steps(predictor, prompt, 12, context=64, temperature=0.0, cached=True))
+        recomp = list(write_steps(predictor, prompt, 12, context=64, temperature=0.0, cached=False))
+        assert [t for t, _ in cached] == [t for t, _ in recomp], name
+        for step_idx, ((_, lpc), (_, lpr)) in enumerate(zip(cached, recomp)):
+            torch.testing.assert_close(lpc, lpr, atol=1e-4, rtol=0, msg=f"{name} step {step_idx}")
+
+
+

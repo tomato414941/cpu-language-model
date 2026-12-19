@@ -95,4 +95,25 @@ Key findings:
 
 - **Nearly orthogonal stacking with online IC (`~92–94%` additive).** `cal_only_p025` (`p_0 * g^0.25`, renormalized) alone adds `+0.249%` selection / `+0.261%` reserve—beating `ic_existing` on `--reserve` (`+0.082%`) and improving `code` (`-0.27% / -0.35%`) where exact suffix copy slightly hurts (`+0.05% / +0.06%`). Stacking `cal25` as the base distribution under online IC (`ic_plus_cal25`) more than doubles online IC's reserve gain (**`+0.411%` vs `plain`**, **`+0.233%` vs `ic_existing`**, **`transfer_ratio = 1.104`**), improving **12/12** categories on `--reserve` (`gen_qa -0.45%`, `code -0.35%`, `math -0.15%`, `text -0.26%`, `news -0.87%`, `encyclopedia -0.45%`, `papers -0.36%`, `stem_qa -0.04%`) and 11/12 on `selection` (`stem_qa +0.07%` noise).
 - **Complex Bayesian expert mixing pruned.** The 8-expert bucketed Bayesian mixer (`hist_bayes_faithful`, `+0.379% / +0.308%`) underperformed `ic_plus_cal25`, and `hist_bayes_with_ic` (`+0.448% / +0.411%`) never beat it despite needing 10 buckets, temperature experts, and last-match tables.
-- **Remaining gates before production integration.** The BPB gate passed cleanly on both `selection` and `--reserve`; `qa_rc` accuracy, closed-loop `generation_check.py`, and full-vocab inference latency overhead must still be verified before merging `cal25` into `in_context_cache.py` / `score.py` / `write.py`.
+
+### Remaining gate verification (`qa_rc` and closed-loop `generation_check`, `2026-12-19`)
+
+Evaluated the surviving `cal25` arms on the same 24-hour 16-vCPU `hybrid-pairs` checkpoint across all 83 OLMES `qa_rc` tasks (`34,001` windows, `13.94M` tokens; single base forward pass, matching reference `score.py --rc` runs `0.344023` / `0.344461` to `0.000008`) and across Paloma closed-loop `generation_check` (`20` prompts × `256` tokens, `T=1.0`, `seed=0`):
+
+| Arm | `qa_rc` (83 tasks) | vs `plain` | vs `ic_existing` | Task W/T/L vs `ic` |
+|---|---:|---:|---:|---:|
+| `plain` | `34.401%` | `+0.000 pp` | `-0.044 pp` | — |
+| `ic_existing` | `34.445%` | `+0.044 pp` | `+0.000 pp` | — |
+| `cal_only_p025` | **`34.957%`** | **`+0.555 pp`** | **`+0.511 pp`** | `28W / 32T / 23L` |
+| **`ic_plus_cal25`** | **`34.876%`** | **`+0.474 pp`** | **`+0.430 pp`** | **`29W / 31T / 23L`** |
+
+| Closed-loop `generation_check` arm | `human_bpb` | `prompt_bpb` | `self_bpb` | `zlib_ratio` (`min`) | `self_bpb_late_ratio` | `eos_rate` | `max_norm_err` | `nf` | `tok/s` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `plain` | `1.2965` | `1.2965` | `1.2845` | `1.0876` (`0.8807`) | `0.9922` | `0.10` | `9.0e-07` | `0` | `80.46` |
+| `ic_existing` | `1.2950` | `1.2957` | `1.2930` | `1.0910` (`0.8807`) | `1.0049` | `0.10` | `9.0e-07` | `0` | `76.27` |
+| **`ic_plus_cal25` (prompt-only, adopted)** | **`1.2917`** | **`1.2934`** | `1.3082` | `1.0990` (**`0.9394`**) | `1.0621` | `0.05` | `2.2e-07` | `0` | **`75.71`** (`-0.7%`) |
+| `ic_plus_cal25` (closed-loop self-update, rejected) | `1.2917` | `1.2934` | `1.3147` | `1.0707` (`0.9568`) | `1.1535` | `0.25` | `2.2e-07` | `0` | `71.93` |
+
+- **All gates passed; minimal production integration merged.** Prompt-only `ic_plus_cal25` added `+0.474 pp` on `qa_rc` (`+0.430 pp` over online IC alone), improved both `human_bpb` (`-0.0048`) and worst-case `zlib_ratio_min` (`0.8807 -> 0.9394`) with zero repetition loops or non-finite steps, and cost only `0.7%` generation throughput (`75.71` vs `76.27 tok/s`) because `log(g^0.25)` freezes after prompt prefill.
+- **Closed-loop self-update rejected.** Updating `cal25` on self-generated tokens inflated second-half `self_bpb_late_ratio` (`1.1535`) and premature EOS rate (`0.25` vs `0.05–0.10`), confirming that `write.py`'s prompt-only adaptation rule must be preserved.
+- **CLI surface.** Exposed cleanly as opt-in `--in-context-cache-cal [POWER]` (omitting `POWER` uses `0.25`; default `0` preserves target-only fast scoring and exact existing `GateTable.fingerprint()` hashes) across `in_context_cache.py`, `score.py`, `write.py`, and `generation_check.py`. Pass `--in-context-cache --in-context-cache-max-weight 0 --in-context-cache-cal` for standalone `cal_only_p025`.

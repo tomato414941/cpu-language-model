@@ -22,6 +22,8 @@ DEFAULT_POSTHOC_MAX_WEIGHT = 0.45
 DEFAULT_ONLINE_RATE = 2.0
 DEFAULT_INIT_BIAS = -1.0
 DEFAULT_LOGIT_BOUND = 4.0
+DEFAULT_CAL_ALPHA = 0.65
+DEFAULT_CAL_POWER = 0.25
 
 ORDER_STRENGTH: tuple[float, ...] = (0.0, 0.03, 0.14, 0.30, 0.48, 0.62, 0.74, 0.84, 0.84, 0.95)
 
@@ -73,6 +75,24 @@ def _validate_init_bias(init_bias: float, logit_bound: float, rate: float, name:
         raise ValueError(f"{name} must be finite, got {init_bias!r}")
     if rate > 0.0 and abs(val) > logit_bound:
         raise ValueError(f"{name} must lie in [-logit_bound, logit_bound] ([-{logit_bound:g}, {logit_bound:g}]), got {val!r}")
+    return val
+
+
+def _validate_cal_power(power: float, name: str = "cal_power") -> float:
+    if isinstance(power, bool) or not isinstance(power, (int, float)):
+        raise ValueError(f"{name} must be a finite float >= 0.0, got {power!r}")
+    val = float(power)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0.0, got {power!r}")
+    return val
+
+
+def _validate_cal_alpha(alpha: float, name: str = "cal_alpha") -> float:
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)):
+        raise ValueError(f"{name} must be a finite float > 0.0, got {alpha!r}")
+    val = float(alpha)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0.0, got {alpha!r}")
     return val
 
 
@@ -220,6 +240,8 @@ class GateTable:
     rate: float | None = None
     init_bias: float | None = None
     logit_bound: float = DEFAULT_LOGIT_BOUND
+    cal_power: float = 0.0
+    cal_alpha: float = DEFAULT_CAL_ALPHA
     _lookup: torch.Tensor | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -231,11 +253,15 @@ class GateTable:
         default_bias = 0.0 if rate == 0.0 else DEFAULT_INIT_BIAS
         resolved_bias = default_bias if self.init_bias is None else self.init_bias
         init_bias = _validate_init_bias(resolved_bias, logit_bound, rate)
+        cal_power = _validate_cal_power(self.cal_power)
+        cal_alpha = _validate_cal_alpha(self.cal_alpha)
         object.__setattr__(self, "max_order", max_order)
         object.__setattr__(self, "max_weight", max_weight)
         object.__setattr__(self, "rate", rate)
         object.__setattr__(self, "logit_bound", logit_bound)
         object.__setattr__(self, "init_bias", init_bias)
+        object.__setattr__(self, "cal_power", cal_power)
+        object.__setattr__(self, "cal_alpha", cal_alpha)
         if self.gates is not None:
             if not isinstance(self.gates, dict):
                 raise ValueError(f"gates must be a mapping or None, got {type(self.gates).__name__}")
@@ -261,6 +287,9 @@ class GateTable:
             "init_bias": self.init_bias,
             "logit_bound": self.logit_bound,
         }
+        if self.cal_power > 0.0:
+            payload["cal_power"] = self.cal_power
+            payload["cal_alpha"] = self.cal_alpha
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()[:8]
 
@@ -465,11 +494,17 @@ class IncrementalInContextState:
         self.cache = IncrementalSuffixCache(gate_table.max_order, self.bos)
         self._learn = False
         self.bias = float(gate_table.init_bias)
+        self._cal_cum: torch.Tensor | None = None
+        self._cal_obs: torch.Tensor | None = None
+        self._cal_frozen_log_g: torch.Tensor | None = None
 
     def reset(self) -> None:
         self.cache.reset()
         self._learn = False
         self.bias = float(self.gate_table.init_bias)
+        self._cal_cum = None
+        self._cal_obs = None
+        self._cal_frozen_log_g = None
 
     def _effective_weight(self, state: MatchState) -> float:
         w0 = self.gate_table.weight(state.order, state.total, state.top_count)
@@ -506,6 +541,34 @@ class IncrementalInContextState:
         self._update_online(lam_eff, state, following, float(base_following_lp))
         return mixed_lp
 
+    def _calibrate_step(self, tok: int, following: int, base_logp: torch.Tensor, need_cal_lp: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        own_d = base_logp.detach().to(dtype=torch.float64)
+        vocab = own_d.shape[0]
+        if self._cal_cum is None or self._cal_cum.shape[0] != vocab:
+            self._cal_cum = torch.zeros(vocab, dtype=torch.float64, device=own_d.device)
+            self._cal_obs = torch.zeros(vocab, dtype=torch.float64, device=own_d.device)
+            self._cal_frozen_log_g = None
+        elif tok == self.bos:
+            self._cal_cum.zero_()
+            assert self._cal_obs is not None
+            self._cal_obs.zero_()
+            self._cal_frozen_log_g = None
+        if not need_cal_lp:
+            return base_logp, own_d
+        assert self._cal_obs is not None
+        if following < 0 and self._cal_frozen_log_g is not None:
+            log_g = self._cal_frozen_log_g
+        else:
+            alpha = self.gate_table.cal_alpha
+            log_g = self.gate_table.cal_power * (
+                torch.log(self._cal_obs + alpha) - torch.log(self._cal_cum + alpha)
+            )
+            if following < 0:
+                self._cal_frozen_log_g = log_g
+        raw = own_d + log_g
+        cal_lp = (raw - torch.logsumexp(raw, dim=-1)).to(torch.float32)
+        return cal_lp, own_d
+
     def step_mix(
         self,
         token: int,
@@ -517,14 +580,25 @@ class IncrementalInContextState:
         tok = int(token)
         if tok == self.bos:
             self.bias = float(self.gate_table.init_bias)
+        cal_active = self.gate_table.cal_power > 0.0
+        own_d: torch.Tensor | None = None
+        if cal_active:
+            need_cal_lp = need_logits or (following >= 0 and self.gate_table.rate > 0.0)
+            work_logp, own_d = self._calibrate_step(tok, following, base_logp, need_cal_lp)
+        else:
+            work_logp = base_logp
         state = self.cache.advance(tok, learn=self._learn)
         self._learn = following >= 0
         lam_eff = self._effective_weight(state)
         if following >= 0 and self.gate_table.rate > 0.0:
-            self._update_online(lam_eff, state, following, float(base_logp[following].item()))
-        if not need_logits:
-            return base_logp
-        return mix_vector_logprobs(base_logp, lam_eff, state.counts, state.total)
+            self._update_online(lam_eff, state, following, float(work_logp[following].item()))
+        out = work_logp if not need_logits else mix_vector_logprobs(work_logp, lam_eff, state.counts, state.total)
+        if cal_active and following >= 0:
+            assert self._cal_cum is not None and self._cal_obs is not None and own_d is not None
+            self._cal_cum.add_(own_d.exp())
+            self._cal_obs[following] += 1.0
+            self._cal_frozen_log_g = None
+        return out
 
 
 def _log_mix_smooth(base_d: torch.Tensor, eff_lam: torch.Tensor, prob_d: torch.Tensor) -> torch.Tensor:
@@ -634,6 +708,73 @@ def mix_target_logprob(
     return float(m + math.log1p(math.exp(-abs(a - b_term))))
 
 
+def calibrate_segment_logprobs(
+    seg_lp: torch.Tensor,
+    seg_following: torch.Tensor,
+    alpha: float = DEFAULT_CAL_ALPHA,
+    power: float = DEFAULT_CAL_POWER,
+) -> torch.Tensor:
+    """Strictly causal log-space residual calibration on one BOS-delimited segment.
+
+    Adjusts each position's base distribution `p_0 = exp(seg_lp)` by `((alpha + obs) / (alpha + cum)) ** power`
+    and renormalizes, where `obs` and `cum` are strictly exclusive prefix counts/expected counts over prior
+    positions with `seg_following >= 0`.
+    """
+    _validate_cal_alpha(alpha)
+    _validate_cal_power(power)
+    if seg_lp.ndim != 2:
+        raise ValueError(f"seg_lp must be 2D (length, vocab), got shape {tuple(seg_lp.shape)}")
+    M, V = seg_lp.shape
+    if seg_following.shape != (M,):
+        raise ValueError(f"seg_following must have shape ({M},), got {tuple(seg_following.shape)}")
+    src = seg_lp.detach().to(torch.float32)
+    if M == 0 or power == 0.0:
+        return src.clone()
+
+    p0 = src.exp()
+    update_mask = seg_following >= 0
+    cum = torch.zeros((M, V), dtype=torch.float32, device=src.device)
+    obs = torch.zeros((M, V), dtype=torch.float32, device=src.device)
+    if M > 1:
+        upd_prev = update_mask[:-1]
+        if bool(upd_prev.any()):
+            masked_p0 = torch.where(upd_prev.unsqueeze(-1), p0[:-1], torch.zeros_like(p0[:-1]))
+            torch.cumsum(masked_p0, dim=0, out=cum[1:])
+            valid_pos = torch.nonzero(upd_prev, as_tuple=False).squeeze(-1)
+            valid_toks = seg_following[:-1][valid_pos]
+            obs[1:].index_put_(
+                (valid_pos, valid_toks),
+                torch.ones(valid_pos.shape, dtype=torch.float32, device=src.device),
+                accumulate=True,
+            )
+            obs.cumsum_(dim=0)
+
+    log_g_pow = power * (torch.log(obs + alpha) - torch.log(cum + alpha))
+    return torch.nn.functional.log_softmax(src + log_g_pow, dim=-1)
+
+
+def calibrate_logprobs(
+    idx: torch.Tensor,
+    base_logp: torch.Tensor,
+    eff_following: torch.Tensor,
+    bos: int,
+    alpha: float = DEFAULT_CAL_ALPHA,
+    power: float = DEFAULT_CAL_POWER,
+) -> torch.Tensor:
+    """Apply `calibrate_segment_logprobs` independently to every BOS-delimited document segment in `(B, L)`."""
+    B, L = idx.shape
+    out = torch.empty_like(base_logp, dtype=torch.float32)
+    for b in range(B):
+        row_x = idx[b]
+        row_f = eff_following[b]
+        bos_positions = [0] + [t for t in range(1, L) if int(row_x[t].item()) == bos] + [L]
+        for s0, s1 in zip(bos_positions[:-1], bos_positions[1:]):
+            out[b, s0:s1] = calibrate_segment_logprobs(
+                base_logp[b, s0:s1], row_f[s0:s1], alpha=alpha, power=power
+            )
+    return out
+
+
 def mix_logprobs(
     idx: torch.Tensor,
     lam: torch.Tensor,
@@ -732,6 +873,60 @@ class InContextCachePredictor(nn.Module):
         base_kwargs = dict(kwargs)
         if following is not None and self._base_accepts_following:
             base_kwargs["following"] = following
+
+        if self.gate_table.cal_power > 0.0:
+            if targets is not None and reduction not in ("none", "sum", "mean"):
+                raise ValueError(f"unsupported reduction: {reduction!r}")
+            if targets is not None and idx.numel() == 0:
+                losses = torch.empty((0,), dtype=torch.float32)
+                if reduction == "none":
+                    return losses
+                if reduction == "sum":
+                    return losses.sum()
+                return losses.sum() / torch.tensor(0, dtype=torch.long)
+            base_logp = self.base(idx, **base_kwargs).float()
+            target_grid = targets.view(idx.shape) if targets is not None else None
+            eff_following = self._effective_following(idx, target_grid, following)
+            cal_logp = calibrate_logprobs(
+                idx,
+                base_logp,
+                eff_following,
+                self.bos,
+                alpha=self.gate_table.cal_alpha,
+                power=self.gate_table.cal_power,
+            )
+            if self.gate_table.max_weight > 0.0:
+                if self.gate_table.rate > 0.0:
+                    order, total, top, _, follow_prob, _, _ = scan_targets(
+                        idx, self.bos, self.gate_table.max_order, y=eff_following, learn_mask=learn_mask
+                    )
+                    lam_prior = self.gate_table.weights_tensor(order, total, top)
+                    safe_follow = eff_following.clamp(min=0)
+                    cal_follow_lp = cal_logp.detach().gather(-1, safe_follow.unsqueeze(-1)).squeeze(-1)
+                    lam = self._resolve_lam(idx, lam_prior, eff_following, cal_follow_lp, follow_prob)
+                else:
+                    order, total, top, _, _, _, _ = scan_targets(
+                        idx, self.bos, self.gate_table.max_order, learn_mask=learn_mask
+                    )
+                    lam_prior = self.gate_table.weights_tensor(order, total, top)
+                    lam = self._resolve_lam(idx, lam_prior)
+                mixed_logp = mix_logprobs(
+                    idx, lam, cal_logp, self.bos, self.gate_table.max_order, learn_mask=learn_mask
+                )
+            else:
+                mixed_logp = cal_logp
+            if targets is None:
+                return mixed_logp
+            assert target_grid is not None
+            valid = target_grid >= 0
+            safe_tgt = target_grid.clamp(min=0)
+            gathered = mixed_logp.gather(-1, safe_tgt.unsqueeze(-1)).squeeze(-1)
+            losses = torch.where(valid, -gathered, torch.zeros_like(gathered)).reshape(-1)
+            if reduction == "none":
+                return losses
+            if reduction == "sum":
+                return losses.sum()
+            return losses.sum() / valid.sum()
 
         if targets is None:
             base_logp = self.base(idx, **base_kwargs)

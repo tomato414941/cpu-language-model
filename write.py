@@ -26,6 +26,7 @@ import torch
 
 from gpt import GPT
 from in_context_cache import (
+    DEFAULT_CAL_POWER,
     DEFAULT_INIT_BIAS,
     DEFAULT_MAX_ORDER,
     DEFAULT_ONLINE_RATE,
@@ -74,13 +75,14 @@ class Reader:
         returns None."""
         self.read.append(token)
         ic_online = self.in_context is not None and self.in_context.gate_table.rate > 0.0 and following >= 0
-        needs_step_logits = (self.online is not None) or ic_online
+        ic_cal = self.in_context is not None and self.in_context.gate_table.cal_power > 0.0
+        needs_step_logits = (self.online is not None) or ic_online or (ic_cal and following >= 0)
         if not needs_step_logits and not need_logits:
             self.model.step(token, self.cache, logits=False)
             if self.ic_state is not None:
                 self.ic_state.advance(token, following)
             return None
-        if not need_logits and self.online is None and ic_online:
+        if not need_logits and self.online is None and ic_online and not ic_cal:
             target_lp, _ = self.model.step(token, self.cache, logits=False, target=following)
             if self.ic_state is not None:
                 self.ic_state.step_target(token, following, target_lp)
@@ -212,6 +214,9 @@ def main():
     parser.add_argument("--in-context-cache-bias", type=float, default=None,
                         help=f"initial log-odds bias for in-context cache at each document start "
                              f"(default: {DEFAULT_INIT_BIAS:g})")
+    parser.add_argument("--in-context-cache-cal", type=float, nargs="?", const=DEFAULT_CAL_POWER, default=None,
+                        help=f"causal per-document residual calibration power; omit value for {DEFAULT_CAL_POWER:g}, "
+                             f"0 disables (default: 0)")
     parser.add_argument("--recompute", action="store_true",
                         help="read the whole row again for each token instead of keeping each position's computation")
     args = parser.parse_args()
@@ -220,10 +225,11 @@ def main():
         or args.in_context_cache_max_weight is not None
         or args.in_context_cache_rate is not None
         or args.in_context_cache_bias is not None
+        or args.in_context_cache_cal is not None
     ) and not args.in_context_cache:
         parser.error(
             "--in-context-cache-order, --in-context-cache-max-weight, --in-context-cache-rate, "
-            "and --in-context-cache-bias require --in-context-cache"
+            "--in-context-cache-bias, and --in-context-cache-cal require --in-context-cache"
         )
     start = time.time()
     _, predictor, _, tokenizer, _ = predictor_of(
@@ -233,7 +239,8 @@ def main():
         in_context_cache=args.in_context_cache, in_context_cache_order=args.in_context_cache_order,
         in_context_cache_max_weight=args.in_context_cache_max_weight,
         in_context_cache_rate=args.in_context_cache_rate,
-        in_context_cache_bias=args.in_context_cache_bias)
+        in_context_cache_bias=args.in_context_cache_bias,
+        in_context_cache_cal=args.in_context_cache_cal)
     loaded = time.time()
     written = []
     for token in write(predictor, tokenizer.encode([args.prompt], bos=True)[0], args.tokens, args.context,

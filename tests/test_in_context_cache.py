@@ -16,6 +16,8 @@ import write as write_mod
 from corpus_index import CorpusIndex
 from gpt import GPT, GPTConfig
 from in_context_cache import (
+    DEFAULT_CAL_ALPHA,
+    DEFAULT_CAL_POWER,
     DEFAULT_INIT_BIAS,
     DEFAULT_MAX_ORDER,
     DEFAULT_MAX_WEIGHT,
@@ -26,6 +28,8 @@ from in_context_cache import (
     InContextCachePredictor,
     IncrementalInContextState,
     IncrementalSuffixCache,
+    calibrate_logprobs,
+    calibrate_segment_logprobs,
     default_gate_weight,
     gate_key,
     mix_target_logprob,
@@ -1168,3 +1172,109 @@ def test_online_ic_hedge_bos_reset_following_freeze_and_target_parity():
     valid_a = y_alt >= 0
     exp_a = torch.where(valid_a, -full_flw.gather(-1, y_alt.clamp(min=0)[..., None])[..., 0], torch.zeros_like(nll_fallback))
     assert torch.allclose(nll_fallback, exp_a, atol=1e-5)
+
+
+def test_residual_calibration_validation_causality_bos_reset_and_parity(tmp_path, monkeypatch):
+    # Validation & fingerprint stability
+    base_tbl = GateTable()
+    assert base_tbl.cal_power == 0.0
+    assert base_tbl.cal_alpha == DEFAULT_CAL_ALPHA
+    assert base_tbl.fingerprint() == GateTable(cal_power=0.0).fingerprint()
+    cal_tbl = GateTable(cal_power=DEFAULT_CAL_POWER)
+    assert cal_tbl.fingerprint() != base_tbl.fingerprint()
+
+    for bad_kwargs in (
+        {"cal_power": -0.1},
+        {"cal_power": math.nan},
+        {"cal_power": math.inf},
+        {"cal_power": True},
+        {"cal_alpha": 0.0},
+        {"cal_alpha": -1.0},
+        {"cal_alpha": math.nan},
+        {"cal_alpha": False},
+    ):
+        with pytest.raises(ValueError):
+            GateTable(**bad_kwargs)
+
+    # Exact parity vs float64 direct reference, normalization, and strict causality
+    vocab = 64
+    base = _small_gpt(vocab=vocab)
+    doc_a = [BOS, 5, 11, 17, 5, 11, 23, 5, 11, 17, 29, 5, 11, 17]
+    doc_b = [BOS, 7, 13, 19, 7, 13, 27, 7, 13, 19, 31]
+    combo = torch.tensor(doc_a + doc_b, dtype=torch.long)
+    cx, cy = combo[:-1], combo[1:]
+    with torch.no_grad():
+        seg_lp = base(cx[: len(doc_a)].unsqueeze(0))[0].float()
+
+    cal_lp = calibrate_segment_logprobs(seg_lp, cy[: len(doc_a)], alpha=DEFAULT_CAL_ALPHA, power=DEFAULT_CAL_POWER)
+    p0 = seg_lp.double().exp()
+    m_len = len(doc_a)
+    cum = torch.zeros_like(p0)
+    cum[1:] = torch.cumsum(p0[:-1], dim=0)
+    obs = torch.zeros_like(p0)
+    obs[1:].scatter_add_(1, cy[: m_len - 1].unsqueeze(1), torch.ones((m_len - 1, 1), dtype=torch.float64))
+    obs.cumsum_(dim=0)
+    q_ref = p0 * ((obs + DEFAULT_CAL_ALPHA) / (cum + DEFAULT_CAL_ALPHA)).pow(DEFAULT_CAL_POWER)
+    cal_ref = torch.log(q_ref / q_ref.sum(dim=-1, keepdim=True)).float()
+    assert float((cal_lp - cal_ref).abs().max().item()) <= 1e-5
+    assert float(torch.logsumexp(cal_lp.double(), dim=-1).abs().max().item()) <= 1e-5
+
+    # Strict causality: perturbing future targets/logits must leave prefix bitwise identical
+    t_cut = 6
+    y_pert = cy[:m_len].clone()
+    y_pert[t_cut:] = (y_pert[t_cut:] + 3) % (vocab - 1) + 1
+    lp_pert = seg_lp.clone()
+    lp_pert[t_cut + 1 :] = F.log_softmax(torch.randn_like(lp_pert[t_cut + 1 :]), dim=-1)
+    cal_pert = calibrate_segment_logprobs(lp_pert, y_pert, alpha=DEFAULT_CAL_ALPHA, power=DEFAULT_CAL_POWER)
+    assert torch.equal(cal_lp[:t_cut], cal_pert[:t_cut])
+
+    # Multi-BOS reset & forward(idx) vs forward(idx, targets) parity for both cal_only and ic_plus_cal25
+    for tbl in (
+        GateTable(max_order=8, max_weight=0.0, rate=0.0, cal_power=DEFAULT_CAL_POWER),
+        GateTable(max_order=8, max_weight=0.45, rate=2.0, init_bias=-1.0, cal_power=DEFAULT_CAL_POWER),
+    ):
+        pred = InContextCachePredictor(base, bos=BOS, gate_table=tbl, max_context=64).eval()
+        with torch.no_grad():
+            full_lp = pred(cx.unsqueeze(0))[0].float()
+            y_masked = cy.clone()
+            y_masked[:4] = -1
+            nll = pred(cx.unsqueeze(0), y_masked.unsqueeze(0), reduction="none")
+            expected = torch.where(
+                y_masked >= 0,
+                -full_lp.gather(-1, y_masked.clamp(min=0).unsqueeze(-1)).squeeze(-1),
+                torch.zeros_like(nll),
+            )
+            assert torch.allclose(nll, expected, atol=1e-5)
+
+            # Prompt-only following freezes calibration after prompt
+            flw = torch.full_like(cx, -1)
+            flw[:10] = cx[1:11]
+            full_flw = pred(cx.unsqueeze(0), following=flw.unsqueeze(0))[0].float()
+            nll_flw = pred(cx.unsqueeze(0), y_masked.unsqueeze(0), reduction="none", following=flw.unsqueeze(0))
+            exp_flw = torch.where(
+                y_masked >= 0,
+                -full_flw.gather(-1, y_masked.clamp(min=0).unsqueeze(-1)).squeeze(-1),
+                torch.zeros_like(nll_flw),
+            )
+            assert torch.allclose(nll_flw, exp_flw, atol=1e-5)
+
+            # BOS reset on second document using identical base logits
+            base_all = base(cx.unsqueeze(0))[0].float()
+            b0 = len(doc_a)
+            solo_cal = calibrate_segment_logprobs(base_all[b0:], cy[b0:], alpha=tbl.cal_alpha, power=tbl.cal_power)
+            comb_cal = calibrate_logprobs(
+                cx.unsqueeze(0), base_all.unsqueeze(0), cy.unsqueeze(0), BOS, alpha=tbl.cal_alpha, power=tbl.cal_power
+            )[0, b0:]
+            assert float((solo_cal - comb_cal).abs().max().item()) <= 1e-6
+
+    # score.predictor_of wires in_context_cache_cal and rejects it without in_context_cache
+    tok = types.SimpleNamespace(vocab=vocab, bos=BOS)
+    point = tmp_path / "point"
+    point.mkdir()
+    save_scored(point, base, [], Gate(32, []), shared=False, kind="ours", hours=1.0, cooldown=0.0)
+    monkeypatch.setattr(score.Tokenizer, "load", lambda path: tok)
+    with pytest.raises(ValueError, match="in_context_cache_cal"):
+        score.predictor_of(str(point), in_context_cache=False, in_context_cache_cal=0.25)
+    _, wrapped, _, _, _ = score.predictor_of(str(point), in_context_cache=True, in_context_cache_cal=0.25)
+    assert isinstance(wrapped, InContextCachePredictor)
+    assert wrapped.gate_table.cal_power == 0.25

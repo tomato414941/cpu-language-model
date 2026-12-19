@@ -29,6 +29,7 @@ from count_table import CountTable
 from corpus_index_server import open_corpus_index
 from gpt import GPT, GPTConfig
 from in_context_cache import (
+    DEFAULT_CAL_POWER,
     DEFAULT_INIT_BIAS,
     DEFAULT_MAX_ORDER,
     DEFAULT_ONLINE_RATE,
@@ -106,7 +107,7 @@ def predictor_of(point, data="data", names=None, online=0.0, continuous_caches=(
                  corpus_indexes=(), corpus_index_prior=0.05, corpus_index_lowest=1, corpus_index_discount=0.75,
                  count_table=None, in_context_cache=False, in_context_cache_order=None,
                  in_context_cache_max_weight=None,
-                 in_context_cache_rate=None, in_context_cache_bias=None):
+                 in_context_cache_rate=None, in_context_cache_bias=None, in_context_cache_cal=None):
     """A measured point's model as score.py scores it and write.py writes with it: with its parts `names` (all of the
     point's by default; [] for the model alone), and, when `online`, `continuous_caches` or corpus indexes that are
     not its parts are asked, those mixed in beside it under the mixing that goes on learning (parts.OnlineMixture).
@@ -127,10 +128,11 @@ def predictor_of(point, data="data", names=None, online=0.0, continuous_caches=(
         or in_context_cache_max_weight is not None
         or in_context_cache_rate is not None
         or in_context_cache_bias is not None
+        or in_context_cache_cal is not None
     ) and not in_context_cache:
         raise ValueError(
-            "in_context_cache_order, in_context_cache_max_weight, in_context_cache_rate, and "
-            "in_context_cache_bias require in_context_cache"
+            "in_context_cache_order, in_context_cache_max_weight, in_context_cache_rate, "
+            "in_context_cache_bias, and in_context_cache_cal require in_context_cache"
         )
     if in_context_cache:
         gate_table = GateTable(
@@ -142,6 +144,7 @@ def predictor_of(point, data="data", names=None, online=0.0, continuous_caches=(
             ),
             rate=in_context_cache_rate,
             init_bias=in_context_cache_bias,
+            cal_power=0.0 if in_context_cache_cal is None else in_context_cache_cal,
         )
         predictor = InContextCachePredictor(
             predictor,
@@ -195,16 +198,20 @@ def main():
     parser.add_argument("--in-context-cache-bias", type=float, default=None,
                         help=f"initial log-odds bias for in-context cache at each document start "
                              f"(default: {DEFAULT_INIT_BIAS:g})")
+    parser.add_argument("--in-context-cache-cal", type=float, nargs="?", const=DEFAULT_CAL_POWER, default=None,
+                        help=f"causal per-document residual calibration power; omit value for {DEFAULT_CAL_POWER:g}, "
+                             f"0 disables (default: 0)")
     args = parser.parse_args()
     if (
         args.in_context_cache_order is not None
         or args.in_context_cache_max_weight is not None
         or args.in_context_cache_rate is not None
         or args.in_context_cache_bias is not None
+        or args.in_context_cache_cal is not None
     ) and not args.in_context_cache:
         parser.error(
             "--in-context-cache-order, --in-context-cache-max-weight, --in-context-cache-rate, "
-            "and --in-context-cache-bias require --in-context-cache"
+            "--in-context-cache-bias, and --in-context-cache-cal require --in-context-cache"
         )
     saved, predictor, parts, tokenizer, corpus_indexes = predictor_of(
         args.point, args.data, [] if args.model_alone else args.parts, args.online, args.continuous_caches,
@@ -213,7 +220,8 @@ def main():
         in_context_cache=args.in_context_cache, in_context_cache_order=args.in_context_cache_order,
         in_context_cache_max_weight=args.in_context_cache_max_weight,
         in_context_cache_rate=args.in_context_cache_rate,
-        in_context_cache_bias=args.in_context_cache_bias)
+        in_context_cache_bias=args.in_context_cache_bias,
+        in_context_cache_cal=args.in_context_cache_cal)
     names, indexed = [part.name for part in parts], {}
     if corpus_indexes:
         indexed = dict(corpus_indexes=[corpus_index.name for corpus_index in corpus_indexes],
@@ -227,6 +235,8 @@ def main():
         ic_meta = dict(in_context_cache=True, in_context_cache_order=gt.max_order,
                        in_context_cache_max_weight=gt.max_weight, in_context_cache_rate=gt.rate,
                        in_context_cache_bias=gt.init_bias, in_context_cache_hash=ic_hash)
+        if gt.cal_power > 0.0:
+            ic_meta["in_context_cache_cal"] = gt.cal_power
         ic_suffix = f"-in-context-cache{gt.max_order}-w{gt.max_weight:g}-{ic_hash}"
     caches ="-".join(f"{sharpness:g}" for sharpness in args.continuous_caches)
     online = ((f"-online{args.online:g}" if args.online else "")

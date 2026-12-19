@@ -629,3 +629,72 @@ def test_cli_supports_online_ic(tmp_path, monkeypatch, capsys):
     assert meta["in_context_cache"] is True
     assert meta["in_context_cache_rate"] == 2.0
     assert meta["in_context_cache_bias"] == -1.0
+    assert "in_context_cache_cal" not in meta
+
+
+def test_cli_supports_online_ic_with_residual_calibration(tmp_path, monkeypatch, capsys):
+    tok = ByteTokenizer()
+    model = small_model(vocab=tok.vocab, seq_len=128)
+    point = tmp_path / "point"
+    point.mkdir()
+    save_scored(point, model, [], Gate(32, []), shared=False, kind="ours", hours=1.0, cooldown=0.0)
+    monkeypatch.setattr(score.Tokenizer, "load", lambda path: tok)
+
+    stories = tmp_path / "stories.txt"
+    stories.write_text(PROSE_A + "<|endoftext|>" + PROSE_B + "<|endoftext|>", encoding="utf-8")
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "generation_check.py",
+            str(point),
+            "--text",
+            str(stories),
+            "--prompts",
+            "2",
+            "--prefix-tokens",
+            "24",
+            "--tokens",
+            "32",
+            "--context",
+            "128",
+            "--in-context-cache",
+            "--in-context-cache-cal",
+        ],
+    )
+    generation_check.main()
+    cached_out = json.loads(capsys.readouterr().out)
+    assert cached_out["summary"]["prompts"] == 2
+    assert cached_out["summary"]["max_logprob_norm_err"] < 1e-4
+    assert cached_out["summary"]["non_finite_steps"] == 0
+    assert cached_out["meta"]["in_context_cache"] is True
+    assert cached_out["meta"]["in_context_cache_cal"] == 0.25
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "generation_check.py",
+            str(point),
+            "--text",
+            str(stories),
+            "--prompts",
+            "2",
+            "--prefix-tokens",
+            "24",
+            "--tokens",
+            "32",
+            "--context",
+            "128",
+            "--in-context-cache",
+            "--in-context-cache-cal",
+            "0.25",
+            "--recompute",
+        ],
+    )
+    generation_check.main()
+    recomp_out = json.loads(capsys.readouterr().out)
+    assert cached_out["summary"]["human_bpb"] == recomp_out["summary"]["human_bpb"]
+    assert cached_out["summary"]["self_bpb"] == recomp_out["summary"]["self_bpb"]
+    assert cached_out["summary"]["zlib_ratio"] == recomp_out["summary"]["zlib_ratio"]

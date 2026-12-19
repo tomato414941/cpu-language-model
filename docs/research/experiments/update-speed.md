@@ -105,3 +105,29 @@ In a full 24-hour run (`scale-24h-16vcpu-step3-mix-count8b`, `--processes 8`, `O
 - `8.0h`: `23,266` steps, `381,190,144` tokens (`381.19M`), parent peak RSS `5,085 MiB`.
 - `16.0h`: `46,571` steps, `763,019,264` tokens (`763.02M`), parent peak RSS `5,091 MiB`.
 - **`24.0h`**: **`68,795` steps, `1,127,137,280` tokens (`1.127B`), `13,046 tok/s` sustained average** (`+57.4%` tokens vs the 8-vCPU 24-hour `--workers 4` run's `716.18M` tokens), parent peak RSS `5,091 MiB`, `0` swap growth.
+
+### Per-phase micro-profile and parent-overhead screening (2026-12-19)
+
+To test whether parent-side sparse gradient IPC, optimizer work, or synchronous microbatch loading held meaningful lossless speedup on `--processes 8` (`OMP=16`), we profiled 30 steps (`10` warmup, `20` steady-state) on the same 16-vCPU `AMD EPYC-Rome` server with `w384-l10`, `--mlp-hidden 384`, a real 8B `compact-v2` mmap COUNT table, and `fineweb-edu`:
+
+- Steady-state mean step: `1,321.7 ms` (`12,396.2 tok/s`, median `1,268.0 ms`), parent peak RSS `5,111.8 MiB`, sparse `pairs` gradients coalesced from `52,659` raw entries to `45,488` unique rows per step.
+
+| phase | mean (`ms`) | share of step | notes |
+|---|---:|---:|---|
+| `worker_wait` | 1,059.9 | 80.19% | worker `min 987.0 / med 1,027.1 / max 1,059.8 ms` (spread `72.8 ms` / `5.51%`) |
+| `opt_muon` | 132.3 | 10.01% | 8 groups / 60 matrices = `68.78 GFLOPs` (~`520 GFLOP/s` effective in-loop) |
+| `data_load` | 52.3 | 3.96% | median `7.2 ms`, p95 `204.3 ms` on single-source `fineweb-edu` |
+| `dense_reduce` | 29.3 | 2.22% | ~`56.6 GB/s` aggregate RAM bandwidth across 8 shared gradient buffers |
+| `opt_sparse_adam` | 15.6 | 1.18% | parent `SparseAdam` step on `pairs.weight` |
+| `opt_adamw` | 12.5 | 0.95% | scalar/embedding/head AdamW step |
+| `sparse_coalesce` | 11.4 | 0.86% | parent-side dedup/sum of 8 worker sparse buffers |
+| `ema_lerp` | 7.1 | 0.54% | EMA weight update |
+| `zero_grad` | 0.7 | 0.05% | gradient buffer reset |
+| `shm_prep` | 0.4 | 0.03% | batch copy into `/dev/shm` |
+
+Every parent-side lossless optimization candidate was screened against a `>= 3.0%` wall-time speedup gate and **rejected**:
+
+1. **Custom C/OpenMP sparse IPC + `SparseAdam` kernel**: `sparse_coalesce + opt_sparse_adam` totals only `27.0 ms` (`2.04%` of step time). The earlier `+11.40%` speedup observed in the rejected `--pair-scale 4` (`flat4x`) A/B came from worker forward/backward work (`pair_dim 96 -> 24`), not from parent sparse IPC.
+2. **Thread-pooled Muon orthogonalization**: Standalone benchmarks confirmed MKL 16-thread GEMMs already saturate host FMA throughput (`164-193 ms` standalone / `132.3 ms` in-loop vs `276 ms` at 8t and `1,052 ms` at 1t). Dispatching the 8 groups across a `ThreadPoolExecutor` with `MKL_Set_Num_Threads_Local(1)` was slower (`180-203 ms`), and PyTorch's bundled `libtorch_cpu.so` does not export `cblas_ssyrk`.
+3. **Dense gradient reduction**: `29.3 ms` (`2.22%`) is already near the host memory-bandwidth ceiling (`56.6 GB/s`).
+4. **1-thread async microbatch prefetching on the real 23-slot gzip mixture**: Tested via an alternating 4-round A/B (`SYNC, PREFETCH, SYNC, PREFETCH`; 25 steps + 5 warmup per round; real 9-source 23-slot mixture + 8B `compact-v2` COUNT). Loss matched bit-for-bit (`max_loss_diff = 0.0`) and stream `consumed` counts matched identically across all 9 sources. Prefetching cut synchronous `data_load` wait from `35.1 / 33.7 ms` (`2.6%-2.7%` of step) to `2.4 / 2.2 ms`, yet overall step throughput changed by `+1.35%` in Pair 1 (`12,616.6 -> 12,786.3 tok/s`) and `-8.73%` in Pair 2 (`12,714.2 -> 11,603.7 tok/s`; mean `-3.71%`) because the background reader thread contended with the 8 active worker processes for CPU and memory bandwidth. Rejected; `learn.py` remains synchronous.

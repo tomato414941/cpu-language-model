@@ -38,6 +38,7 @@ from language_model_evaluation import definition, paloma
 
 import evaluation
 from in_context_cache import (
+    DEFAULT_CAL_POWER,
     DEFAULT_INIT_BIAS,
     DEFAULT_MAX_ORDER,
     DEFAULT_ONLINE_RATE,
@@ -777,6 +778,9 @@ def main() -> None:
     parser.add_argument("--in-context-cache-bias", type=float, default=None,
                         help=f"initial log-odds bias for in-context cache at each document start "
                              f"(default: {DEFAULT_INIT_BIAS:g})")
+    parser.add_argument("--in-context-cache-cal", type=float, nargs="?", const=DEFAULT_CAL_POWER, default=None,
+                        help=f"causal per-document residual calibration power; omit value for {DEFAULT_CAL_POWER:g}, "
+                             f"0 disables (default: 0)")
     parser.add_argument("--recompute", action="store_true",
                         help="recompute the full prefix at each step instead of KV-caching")
     parser.add_argument("--out", default=None, metavar="FILE",
@@ -798,10 +802,11 @@ def main() -> None:
         or args.in_context_cache_max_weight is not None
         or args.in_context_cache_rate is not None
         or args.in_context_cache_bias is not None
+        or args.in_context_cache_cal is not None
     ) and not args.in_context_cache:
         parser.error(
             "--in-context-cache-order, --in-context-cache-max-weight, --in-context-cache-rate, "
-            "and --in-context-cache-bias require --in-context-cache"
+            "--in-context-cache-bias, and --in-context-cache-cal require --in-context-cache"
         )
 
     with contextlib.redirect_stdout(sys.stderr):
@@ -823,6 +828,7 @@ def main() -> None:
             in_context_cache_max_weight=args.in_context_cache_max_weight,
             in_context_cache_rate=args.in_context_cache_rate,
             in_context_cache_bias=args.in_context_cache_bias,
+            in_context_cache_cal=args.in_context_cache_cal,
         )
         _check_full_vocab_parts(parts, beside)
         seconds_to_load = time.time() - load_start
@@ -858,6 +864,8 @@ def main() -> None:
             "in_context_cache_rate": gt.rate,
             "in_context_cache_bias": gt.init_bias,
         }
+        if gt.cal_power > 0.0:
+            ic_meta["in_context_cache_cal"] = gt.cal_power
 
     report["meta"] = {
         "point": os.path.basename(os.path.normpath(args.point)),
