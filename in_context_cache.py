@@ -750,7 +750,8 @@ def calibrate_segment_logprobs(
             obs.cumsum_(dim=0)
 
     log_g_pow = power * (torch.log(obs + alpha) - torch.log(cum + alpha))
-    return torch.nn.functional.log_softmax(src + log_g_pow, dim=-1)
+    raw = (src + log_g_pow).to(torch.float64)
+    return (raw - torch.logsumexp(raw, dim=-1, keepdim=True)).to(torch.float32)
 
 
 def calibrate_logprobs(
